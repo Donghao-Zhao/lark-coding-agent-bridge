@@ -10,7 +10,9 @@ import {
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import * as profileStore from '../../../src/config/profile-store';
 import { resolveAppPaths } from '../../../src/config/app-paths';
+import * as configPaths from '../../../src/config/paths';
 import { getSecret } from '../../../src/config/keystore';
+import { resolveAppSecret } from '../../../src/config/secret-resolver';
 import { secretKeyForApp } from '../../../src/config/schema';
 import { legacyLarkCliSourceOverlayPaths } from '../../../src/lark-cli/legacy-source-overlay';
 import { writeLarkCliSourceProjection } from '../../../src/lark-cli/profile-projection';
@@ -1186,6 +1188,7 @@ describe('service env-secret materialization', () => {
     for (const profile of ['first', 'second']) {
       const appId = `cli_${profile}`;
       expect(saved.profiles[profile].accounts.app.secret).toEqual(bridgeRef(appId));
+      expect(saved.profiles[profile]).not.toHaveProperty('secrets');
       const appPaths = resolveAppPaths({ rootDir: root, profile });
       expect(await getSecret(secretKeyForApp(appId), appPaths)).toBe(`synthetic-${profile}`);
       if (process.platform !== 'win32') {
@@ -1212,6 +1215,47 @@ describe('service env-secret materialization', () => {
 
     await expect(materializeEnvSecretForService({ config, profile: 'first' })).resolves.toBe(true);
     expect(JSON.parse(await readFile(config, 'utf8'))).toEqual(expected);
+  });
+
+  it('keeps a conflicting shared bridge provider usable by another profile', async () => {
+    const root = await tmpRoot();
+    const config = join(root, 'config.json');
+    const appPaths = resolveAppPaths({ rootDir: root, profile: 'first' });
+    const existingBridge = {
+      source: 'exec',
+      command: process.execPath,
+      args: ['-e', 'process.stdin.resume(); console.log(JSON.stringify({ values: { "app-cli_second": process.env.SHARED_TEST_VALUE } }))'],
+      env: { SHARED_TEST_VALUE: 'synthetic-second' },
+      passEnv: ['BRIDGE_TEST_PASSTHROUGH'],
+      noOutputTimeoutMs: 5000,
+      maxOutputBytes: 2048,
+    };
+    const sharedSecrets = {
+      providers: { files: fileProvider, bridge: existingBridge },
+      defaults: { file: 'files', exec: 'bridge' },
+    };
+    const other = { ...second, accounts: { app: { ...second.accounts.app, secret: bridgeRef('cli_second') } } };
+    await writeProfileRoot(root, 'second', { first, second: other }, { secrets: sharedSecrets });
+    vi.stubEnv('BRIDGE_TEST_FIRST', 'synthetic-first');
+
+    await expect(materializeEnvSecretForService({ config, profile: 'first' })).resolves.toBe(true);
+    const saved = JSON.parse(await readFile(config, 'utf8'));
+    expect(JSON.stringify(saved.secrets)).toBe(JSON.stringify(sharedSecrets));
+    expect(saved.activeProfile).toBe('second');
+    expect(saved.profiles.second).toEqual(other);
+
+    const expectedBridge = { source: 'exec', command: expectedSecretsGetter(root), args: [] };
+    expect(saved.profiles.first.secrets).toEqual({
+      providers: { files: fileProvider, bridge: expectedBridge }, defaults: sharedSecrets.defaults,
+    });
+    const target = profileStore.runtimeProfileConfig(saved, 'first');
+    const sibling = profileStore.runtimeProfileConfig(saved, 'second');
+    expect(target.accounts.app.secret).toEqual(bridgeRef('cli_first'));
+    expect(sibling.secrets?.providers?.bridge).toEqual(existingBridge);
+    // The CLI normally captures its home and getter path at module load.
+    vi.spyOn(configPaths, 'paths', 'get').mockReturnValue({ ...configPaths.paths, ...appPaths });
+    await expect(resolveAppSecret(target, appPaths)).resolves.toBe('synthetic-first');
+    await expect(resolveAppSecret(sibling, resolveAppPaths({ rootDir: root, profile: 'second' }))).resolves.toBe('synthetic-second');
   });
 
   it('selects the active profile after acquiring the config lock', async () => {

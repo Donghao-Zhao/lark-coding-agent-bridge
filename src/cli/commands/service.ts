@@ -276,24 +276,24 @@ async function waitForServiceConnect(
   runtime: ProfileRuntime,
   beforePids: ReadonlySet<number>,
   classicAdapter?: ServiceAdapter,
+  previousMainPid?: number,
 ): Promise<ProcessEntry | undefined> {
   const deadline = Date.now() + 30_000;
-  const requiresPid = classicAdapter && expectsMainPid(classicAdapter);
-  let sawPid = false;
+  let requiresPid = previousMainPid !== undefined || Boolean(classicAdapter && expectsMainPid(classicAdapter));
   while (Date.now() < deadline) {
     const running = !classicAdapter || classicAdapter.isRunning();
     const pid = classicAdapter && running ? serviceManagerStatus(classicAdapter).pid : undefined;
-    if (sawPid && !pid) {
-      throw connectionFailure(runtime.profile, '服务管理器已无法确认后台主进程，未确认 bot 连接。');
-    }
-    if (pid) sawPid = true;
-    if (running && (pid || !requiresPid)) {
+    // A restart can briefly have no main PID. Once an adapter supplies one,
+    // keep requiring manager PID evidence for the rest of this request.
+    if (pid) requiresPid = true;
+    const canCheckRegistry = pid ? pid !== previousMainPid : !requiresPid;
+    if (running && canCheckRegistry) {
       const entry = findConnectedEntry(runtime, { classic: Boolean(classicAdapter), pid, beforePids });
       if (entry) return entry;
     }
     await new Promise((r) => setTimeout(r, 500));
   }
-  if (requiresPid || sawPid) {
+  if (requiresPid) {
     throw connectionFailure(runtime.profile, '30 秒内未确认后台服务进程的 bot 连接。');
   }
   return undefined;
@@ -318,6 +318,8 @@ async function reportConnectAfter(
       .map((e) => e.pid),
   );
 
+  // The old daemon can publish its registry row after the snapshot.
+  const previousMainPid = !webUi && verb === 'restarted' ? serviceManagerStatus(adapter).pid : undefined;
   const r = await (verb === 'started' ? adapter.start() : adapter.restart());
   if (!r.ok) {
     printServiceFailure(verb, r.stderr);
@@ -327,7 +329,7 @@ async function reportConnectAfter(
   const action = verb === 'started' ? '正在等待 bot 连接...' : '正在等待 bot 重新连接...';
   console.log(action);
 
-  const entry = await waitForServiceConnect(runtime, beforePids, webUi ? undefined : adapter);
+  const entry = await waitForServiceConnect(runtime, beforePids, webUi ? undefined : adapter, previousMainPid);
   if (entry) {
     const verbZh = verb === 'started' ? '已启动' : '已重启';
     const agent = agentDisplay(entry.agentKind);

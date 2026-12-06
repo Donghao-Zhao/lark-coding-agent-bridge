@@ -548,20 +548,62 @@ describe('profile-aware service commands', () => {
       expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('foreground-entry'));
     });
 
-    it.each(['missing PID', 'stopped service'])('fails promptly on restart after PID loss (%s)', async cause => {
+    it.each([true, false])('lets launchd restart through a PID gap (old row already registered: %s)', async registered => {
+      const old = { ...connected, pid: 10001, id: 'old-entry', botName: 'Old Bot' };
+      const foreground = { ...connected, pid: 23456, id: 'foreground-entry', botName: 'Foreground Bot' };
       vi.mocked(mocks.adapter.isRunning).mockReturnValue(true);
-      if (cause === 'missing PID') {
-        vi.mocked(mocks.adapter.parseStatus).mockReturnValueOnce({ pid: '12345' }).mockReturnValue({});
-      } else {
+      let managerPid: number | undefined = old.pid;
+      vi.mocked(mocks.adapter.parseStatus).mockImplementation(() => ({ pid: managerPid?.toString() }));
+      mocks.readAndPrune.mockReturnValue(registered ? [old] : []);
+      vi.mocked(mocks.adapter.restart).mockImplementation(() => {
+        mocks.readAndPrune.mockReturnValue([old, foreground]);
+        return { ok: true, stderr: '' };
+      });
+
+      const result = Promise.allSettled([runServiceRestart({ profile })]);
+      await vi.advanceTimersByTimeAsync(0);
+      managerPid = undefined;
+      await vi.advanceTimersByTimeAsync(500);
+      managerPid = connected.pid;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('✓ 已重启'));
+      mocks.readAndPrune.mockReturnValue([old, foreground, connected]);
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect(await result).toEqual([{ status: 'fulfilled', value: undefined }]);
+      expect(console.log).toHaveBeenCalledWith('✓ 已重启  bot: Service Bot (cli_codex)  agent: Codex CLI (codex)  进程: service-entry');
+      expect(mocks.adapter.restart).toHaveBeenCalledOnce();
+    });
+
+    it.each(['no new PID', 'stopped service', 'optional PID lost'])('waits for the restart deadline before rejecting (%s)', async cause => {
+      const old = { ...connected, pid: 10001 };
+      const foreground = { ...connected, pid: 23456 };
+      vi.mocked(mocks.adapter.isRunning).mockReturnValue(true);
+      if (cause === 'optional PID lost') {
+        mocks.adapter = { ...mocks.adapter, platformName: 'Task Scheduler (Windows)' };
+        mocks.getServiceAdapter.mockReturnValue(mocks.adapter);
+      }
+      const status = vi.mocked(mocks.adapter.parseStatus);
+      status.mockReturnValue(cause === 'optional PID lost' ? {} : { pid: String(old.pid) });
+      vi.mocked(mocks.adapter.restart).mockImplementation(() => {
+        status.mockReturnValueOnce({ pid: String(cause === 'no new PID' ? old.pid : connected.pid) })
+          .mockReturnValue({});
+        return { ok: true, stderr: '' };
+      });
+      if (cause === 'stopped service') {
         vi.mocked(mocks.adapter.isRunning).mockReturnValueOnce(true).mockReturnValueOnce(true).mockReturnValue(false);
       }
-      mocks.readAndPrune.mockReturnValueOnce([]).mockReturnValueOnce([])
-        .mockReturnValue([{ ...connected, pid: 23456 }]);
+      mocks.readAndPrune.mockReturnValueOnce([old]).mockReturnValue([old, foreground]);
+      const settled = vi.fn();
       const result = Promise.allSettled([runServiceRestart({ profile })]);
-      await vi.advanceTimersByTimeAsync(500);
+      void result.then(settled);
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
       expect(await result).toMatchObject([{
-        status: 'rejected', reason: expect.objectContaining({ message: expect.stringContaining('无法确认后台主进程') }),
+        status: 'rejected', reason: expect.objectContaining({ message: expect.stringContaining('30 秒') }),
       }]);
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('✓ 已重启'));
       expect(mocks.adapter.restart).toHaveBeenCalledOnce();
     });
 

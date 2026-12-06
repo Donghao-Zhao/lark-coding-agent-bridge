@@ -1,5 +1,6 @@
 import { mkdir, readFile, realpath } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import * as p from '@clack/prompts';
 import { runRegistrationWizard } from '../bot/wizard';
 import { detectInstalledAgents, type DetectedAgent } from '../cli/agent-detection';
@@ -40,7 +41,7 @@ import {
   type RootConfig,
 } from '../config/profile-schema';
 import { permissionsToLegacySandbox } from '../config/permissions';
-import type { AppConfig, SecretInput, SecretsConfig, TenantBrand } from '../config/schema';
+import type { AppConfig, SecretInput, TenantBrand } from '../config/schema';
 import { isComplete, isSecretRef, secretKeyForApp } from '../config/schema';
 import { resolveAppSecret } from '../config/secret-resolver';
 import {
@@ -564,17 +565,26 @@ export async function materializeEnvSecretForService(
       await resolveAppSecret(cfg, appPaths),
       appPaths,
     );
+    const incoming = encrypted.secrets?.providers ?? {};
+    const sharedProviders = { ...root?.secrets?.providers };
+    let needsLocalSecrets = !root || target.secrets !== undefined;
+    for (const [name, provider] of Object.entries(incoming)) {
+      if (!Object.hasOwn(sharedProviders, name)) {
+        sharedProviders[name] = provider;
+      } else if (!isDeepStrictEqual(sharedProviders[name], provider)) {
+        needsLocalSecrets = true;
+      }
+    }
+
     target.accounts.app.secret = encrypted.accounts.app.secret;
-    if (root) root.secrets = addServiceSecretProvider(root.secrets, encrypted);
-    // A profile-level secrets block takes precedence over the shared one.
-    if (!root || target.secrets) target.secrets = addServiceSecretProvider(target.secrets, encrypted);
+    if (root) root.secrets = { ...root.secrets, providers: sharedProviders };
+    if (needsLocalSecrets) {
+      // Local secrets replace the entire shared block, including its defaults.
+      target.secrets = { ...cfg.secrets, providers: { ...cfg.secrets?.providers, ...incoming } };
+    }
     await writeFileAtomic(configPath, `${JSON.stringify(stored, null, 2)}\n`, { mode: 0o600 });
     return true;
   });
-}
-
-function addServiceSecretProvider(existing: SecretsConfig | undefined, encrypted: AppConfig): SecretsConfig {
-  return { ...existing, providers: { ...existing?.providers, ...encrypted.secrets?.providers } };
 }
 
 function formatAmbiguousAgentSelectionError(
