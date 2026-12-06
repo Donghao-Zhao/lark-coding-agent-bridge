@@ -15,6 +15,7 @@ import { createDefaultProfileConfig } from '../../../src/config/profile-schema.j
 import { createRuntimeAgent } from '../../../src/runtime/agent-runtime.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
+import { writeCp4OrcaAgent } from '../../helpers/cp4-orca-cli.js';
 import { createTmpProfile } from '../../helpers/tmp-profile.js';
 
 const sdk = vi.hoisted(() => ({ channel: undefined as ReturnType<typeof fakeChannel> | undefined }));
@@ -61,7 +62,7 @@ vi.mock('../../../src/bot/orca-ledger.js', async importOriginal => {
   };
 });
 
-const fixture = fileURLToPath(new URL('../../fixtures/cp4-acceptance-orca.cjs', import.meta.url));
+const checkout = process.cwd();
 const dm = 'oc_cp4_dm';
 const group = 'oc_cp4_group';
 const user = 'ou_cp4_allowed';
@@ -151,16 +152,20 @@ async function createHome(scenario = 'normal', waitDelayMs = 0): Promise<Home> {
     session: 'orca_session_id:' + randomUUID() };
   await mkdir(home.dir);
   await Promise.all([
+    writeCp4OrcaAgent(home.root),
     writeFile(join(home.dir, 'scenario.json'), JSON.stringify({ session: home.session, scenario, waitDelayMs })),
     writeFile(join(home.dir, 'receipts.json'), '{}'),
     writeFile(join(home.dir, 'history.json'), JSON.stringify([{ kind: 'message', role: 'assistant', text: 'CP4 baseline' }])),
   ]);
+  process.chdir(home.root);
+  cleanups.push(async () => { process.chdir(checkout); });
   return home;
 }
 async function start(home: Home, auditFile?: string) {
   vi.stubEnv('HOME', home.root);
+  vi.stubEnv('USERPROFILE', home.root);
   vi.stubEnv('LARK_CHANNEL_HOME', join(home.root, 'bridge'));
-  vi.stubEnv('ORCA_CLI_COMMAND', fixture);
+  vi.stubEnv('ORCA_CLI_COMMAND', process.execPath);
   vi.stubEnv('CP4_FAKE_ORCA_DIR', home.dir);
   const appPaths = resolveAppPaths({ profile: 'cp4' });
   await mkdir(appPaths.profileDir, { recursive: true });
@@ -268,7 +273,7 @@ async function checkPair(caseName: 'C2' | 'C3', home: Home, ch: Channel, a: Norm
   const traceDir = process.env.CP4_TRACE_DIR?.trim();
   if (traceDir) {
     expect(isAbsolute(traceDir), 'CP4_TRACE_DIR must identify an external absolute path').toBe(true);
-    const rel = relative(process.cwd(), traceDir);
+    const rel = relative(checkout, traceDir);
     expect(isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep), 'trace outside checkout').toBe(true);
     await mkdir(traceDir, { recursive: true });
     const emit = startedTrace ? appendFile : writeFile;
@@ -484,13 +489,14 @@ function diskRecord(filePath: string, src: NormalizedMessage): DiskRecord {
 }
 async function crashAfterPersistence(cut: Cut, home: Home, src: NormalizedMessage, audit: string) {
   const vitest = join(dirname(createRequire(import.meta.url).resolve('vitest/package.json')), 'vitest.mjs');
-  const testFile = relative(process.cwd(), fileURLToPath(import.meta.url));
+  const testFile = relative(checkout, fileURLToPath(import.meta.url));
   // A real process owns the ledger/Home locks. Its only Vitest worker is a
   // thread, so the reported PID must equal the process we actually terminate.
-  const child = spawn(process.execPath, [vitest, 'run', testFile, '-t', '^' + cut + ' ',
+  const child = spawn(process.execPath, [vitest, 'run', '--root', checkout, testFile, '-t', '^' + cut + ' ',
     '--pool=threads', '--poolOptions.threads.singleThread', '--no-cache'], {
-    env: { ...process.env, HOME: home.root, CP4_ACCEPTANCE_CRASH: cut, CP4_ACCEPTANCE_HOME: JSON.stringify(home),
-      CP4_FAKE_ORCA_DIR: home.dir, ORCA_CLI_COMMAND: fixture, LARK_CHANNEL_HOME: join(home.root, 'bridge') },
+    cwd: home.root,
+    env: { ...process.env, HOME: home.root, USERPROFILE: home.root, CP4_ACCEPTANCE_CRASH: cut, CP4_ACCEPTANCE_HOME: JSON.stringify(home),
+      CP4_FAKE_ORCA_DIR: home.dir, ORCA_CLI_COMMAND: process.execPath, LARK_CHANNEL_HOME: join(home.root, 'bridge') },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';

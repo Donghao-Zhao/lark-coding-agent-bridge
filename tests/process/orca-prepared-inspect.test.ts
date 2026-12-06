@@ -1,8 +1,9 @@
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, lstat, mkdtemp, mkdir, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { access, lstat, mkdtemp, mkdir, readFile, readdir, readlink, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { build } from 'tsup';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import { writeFileAtomic } from '../../src/platform/atomic-write';
@@ -12,6 +13,7 @@ let out: string;
 let dir: string;
 let prepared: OrcaPrepared;
 let lock: string;
+const probes = new Set<ChildProcess>();
 beforeAll(async () => {
   out = await mkdtemp(join(process.cwd(), 'node_modules', '.orca-prepared-inspect-'));
   await build({ entry: { probe: 'tests/fixtures/orca-prepared-inspect.ts' }, config: false,
@@ -34,15 +36,23 @@ beforeEach(async () => {
   await writeFile(join(dir, 'orca-calls'), '');
 });
 afterEach(async () => {
+  // A failed assertion can leave an owner or barrier probe holding this cwd.
+  await Promise.all([...probes].map(async proc => {
+    const closed = once(proc, 'close');
+    proc.kill('SIGKILL');
+    await closed;
+  }));
   try { expect(await readFile(join(dir, 'orca-calls'), 'utf8')).toBe(''); }
   finally { await rm(dir, { recursive: true, force: true }); }
 });
 function child(mode: string, name = '') {
   return new Promise<{ code: number | string | undefined; value?: string; diagnostic: string }>(resolve => {
-    execFile(process.execPath, [join(out, 'probe.mjs'), mode, name], { cwd: dir, timeout: 10_000,
+    const proc = execFile(process.execPath, [join(out, 'probe.mjs'), mode, name], { cwd: dir, timeout: 10_000,
       env: { ...process.env, HOME: dir, USERPROFILE: dir, LARK_CHANNEL_HOME: join(dir, 'profile'), ORCA_CLI_COMMAND: process.execPath } },
     (err, stdout, diagnostic) => resolve({ code: err ? err.code ?? undefined : 0, diagnostic,
       value: stdout.trim() ? JSON.parse(stdout) : undefined }));
+    probes.add(proc);
+    proc.once('close', () => probes.delete(proc));
   });
 }
 async function inspect(name = '') {
@@ -87,6 +97,22 @@ it('recognizes explicit relinquishment by a still-live PID and follows its publi
     expect((await next).code).toBe(44);
     expect(await inspect()).toBe('orphaned');
   } finally { await writeFile(join(dir, 'exit-A'), ''); await first; }
+});
+
+it('inspects and releases a lease whose junction target ends in a directory separator', async () => {
+  const owner = child('own', 'A');
+  await waitFile('held-A');
+  const target = await readlink(lock);
+  // Windows junctions already expose this spelling. Exercise it on POSIX too.
+  if (!target.endsWith(sep)) {
+    await unlink(lock);
+    await symlink(target + sep, lock, 'junction');
+  }
+  const state = await inspect();
+  await command('A', 'release');
+  const released = await owner;
+  expect({ state, exitCode: released.code }).toEqual({ state: 'live', exitCode: 0 });
+  await expect(lstat(lock)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 it('returns unknown when a successor arrives during inspection of its dead predecessor', async () => {

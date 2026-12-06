@@ -147,9 +147,12 @@ describe('local Orca message ledger', () => {
     expect(send).toHaveBeenCalledOnce();
     expect(wait).toHaveBeenCalledOnce();
     expect(JSON.parse((await child('inspect')).stdout)).toEqual({ status: 'send_accepted', requestId: accepted.requestId });
-    const { filePath } = openLedger();
-    expect((await stat(filePath)).mode & 0o777).toBe(0o600);
-    expect((await stat(dirname(filePath))).mode & 0o777).toBe(0o700);
+    // Windows stat does not expose POSIX owner/group permission bits.
+    if (process.platform !== 'win32') {
+      const { filePath } = openLedger();
+      expect((await stat(filePath)).mode & 0o777).toBe(0o600);
+      expect((await stat(dirname(filePath))).mode & 0o777).toBe(0o700);
+    }
   }, 15_000);
 
   it('accepts the original receipt without optional chat evidence', async () => {

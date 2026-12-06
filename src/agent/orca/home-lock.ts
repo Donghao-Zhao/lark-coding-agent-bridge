@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, readFile, readdir, readlink, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { writeFileAtomic } from '../../platform/atomic-write';
 import { canonicalizeJcs } from '../../session/jcs';
@@ -34,7 +34,9 @@ async function optionalFile(file: string) {
 }
 
 async function currentLease(paths: HomePaths) {
-  const dir = await readlink(paths.lock);
+  const target = await readlink(paths.lock);
+  // Windows junctions include a trailing separator in their readlink target.
+  const dir = target.endsWith(sep) ? target.slice(0, -1) : target;
   if (dirname(dir) !== paths.parent || !dir.startsWith(paths.prefix)) throw unresolved();
   return dir;
 }

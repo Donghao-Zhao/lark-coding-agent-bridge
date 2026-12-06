@@ -96,7 +96,7 @@ it('passes global-looking text through the compiled Commander entry', async () =
   } finally {
     await rm(outDir, { recursive: true, force: true });
   }
-});
+}, process.platform === 'win32' ? 20_000 : undefined); // Includes a clean build and five CLI startups.
 
 it.each([
   ['nonzero with accepted output', JSON.stringify(accepted), 1],

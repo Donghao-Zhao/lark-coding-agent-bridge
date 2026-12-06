@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { OrcaAdapter } from '../../../src/agent/orca/adapter';
 import { startChannel, type BridgeChannel } from '../../../src/bot/channel';
@@ -17,6 +16,7 @@ import { createRuntimeAgent } from '../../../src/runtime/agent-runtime';
 import { resolveProfileRuntime } from '../../../src/runtime/profile-runtime';
 import { SessionStore } from '../../../src/session/store';
 import { WorkspaceStore } from '../../../src/workspace/store';
+import { writeCp4OrcaAgent } from '../../helpers/cp4-orca-cli';
 import { syntheticOrcaPreparation } from '../../helpers/orca-preparation';
 import { createTmpProfile } from '../../helpers/tmp-profile';
 
@@ -24,7 +24,7 @@ const { createLarkChannel } = vi.hoisted(() => ({ createLarkChannel: vi.fn() }))
 vi.mock('@larksuite/channel', async original => ({
   ...await original<typeof import('@larksuite/channel')>(), createLarkChannel,
 }));
-const fixture = fileURLToPath(new URL('../../fixtures/cp4-acceptance-orca.cjs', import.meta.url));
+const checkout = process.cwd();
 const session = 'orca_session_id:offline_private_fixture';
 const appId = 'cli_offline_test';
 const botIdentity = { openId: 'ou_bot', name: 'Test Bot' };
@@ -40,7 +40,9 @@ beforeEach(async () => {
   vi.stubEnv('HOME', tmp.root);
   vi.stubEnv('USERPROFILE', tmp.root);
   vi.stubEnv('LARK_CHANNEL_HOME', join(tmp.root, 'bridge'));
-  vi.stubEnv('ORCA_CLI_COMMAND', fixture);
+  await writeCp4OrcaAgent(tmp.root);
+  process.chdir(tmp.root);
+  vi.stubEnv('ORCA_CLI_COMMAND', process.execPath);
   vi.stubEnv('CP4_FAKE_ORCA_DIR', tmp.profile);
   vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', '');
   vi.stubEnv('DM_TEST_SECRET', 'synthetic-test-value');
@@ -55,6 +57,7 @@ afterEach(async () => {
   try { await bridge?.disconnect(); }
   finally {
     bridge = undefined;
+    process.chdir(checkout);
     await tmp.cleanup();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();

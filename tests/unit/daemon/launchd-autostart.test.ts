@@ -9,6 +9,11 @@ vi.mock('node:child_process', async (importOriginal) => ({
   spawnSync: mocks.spawnSync,
 }));
 
+vi.mock('node:os', async importOriginal => {
+  const os = await importOriginal<typeof import('node:os')>();
+  return { ...os, userInfo: () => ({ uid: 501, gid: 20, username: 'fixture', homedir: '/Users/fixture', shell: '/bin/zsh' }) };
+});
+
 const { getServiceAdapter } = await import('../../../src/daemon/service-adapter');
 const { launchAgentLabel } = await import('../../../src/daemon/paths');
 
@@ -45,8 +50,8 @@ describe('launchd autostart lifecycle', () => {
     // bootout alone is session-scoped — without the disable, launchd
     // re-bootstraps the plist at login and the daemon "reconnects" itself.
     expect(launchctlCalls()).toEqual([
-      expect.stringMatching(new RegExp(`^bootout gui/\\d+/${label}$`)),
-      expect.stringMatching(new RegExp(`^disable gui/\\d+/${label}$`)),
+      `bootout gui/501/${label}`,
+      `disable gui/501/${label}`,
     ]);
   });
 
@@ -68,8 +73,8 @@ describe('launchd autostart lifecycle', () => {
 
     // Order matters: bootstrapping a disabled job leaves it loaded but dead.
     expect(launchctlCalls()).toEqual([
-      expect.stringMatching(new RegExp(`^enable gui/\\d+/${label}$`)),
-      expect.stringMatching(new RegExp(`^bootstrap gui/\\d+ .*${label}\\.plist$`)),
+      `enable gui/501/${label}`,
+      expect.stringMatching(new RegExp(`^bootstrap gui/501 .*${label}\\.plist$`)),
     ]);
   });
 
@@ -78,7 +83,7 @@ describe('launchd autostart lifecycle', () => {
 
     adapter?.disableAutostart();
 
-    expect(launchctlCalls()).toEqual([expect.stringMatching(/^disable gui\/\d+\//)]);
+    expect(launchctlCalls()).toEqual([`disable gui/501/${launchAgentLabel('supervisor')}`]);
   });
 
   it('plain stop (used when bouncing during start) leaves autostart intact', () => {

@@ -10,6 +10,7 @@ import { createDefaultProfileConfig } from '../../src/config/profile-schema';
 import { createRootConfig, markPermissionDefaultsMigration, saveRootConfig } from '../../src/config/profile-store';
 import { checkRuntimeLock } from '../../src/runtime/locks';
 import { readAndPrune } from '../../src/runtime/registry';
+import { writeCp4OrcaAgent } from '../helpers/cp4-orca-cli';
 import { createTmpProfile } from '../helpers/tmp-profile';
 
 const codexApp = 'cli_synthetic_codex';
@@ -37,8 +38,7 @@ beforeEach(async () => {
   // Codex uses "exec" in the workspace. Orca uses "agent" in the bridge cwd.
   await Promise.all([
     copyFile('tests/fixtures/coexistence-codex.cjs', join(tmp.workspace, 'exec')),
-    writeFile(join(tmp.root, 'agent'), "process.argv.splice(2, 0, 'agent'); require(" +
-      JSON.stringify(resolve('tests/fixtures/cp4-acceptance-orca.cjs')) + ");"),
+    writeCp4OrcaAgent(tmp.root),
     writeFile(join(tmp.root, 'scenario.json'), JSON.stringify({ session, scenario: 'success' })),
     writeFile(join(tmp.root, 'history.json'), JSON.stringify([{ kind: 'message', role: 'assistant', text: 'ready' }])),
     writeFile(join(tmp.root, 'receipts.json'), '{}'),
