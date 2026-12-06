@@ -169,6 +169,21 @@ describe('topic message quote handling', () => {
     });
   });
 
+  it('threads ordinary group messages and command replies when the profile requests it', async () => {
+    const h = await createHarness({
+      chatMode: 'group',
+      agentEvents: [{ type: 'text', delta: 'hello' }, { type: 'done', terminationReason: 'normal' }],
+    });
+    h.profileConfig.preferences.threadGroupReplies = true;
+    await startTestBridge(h);
+    const input = { messageId: 'om_group', rootId: '', parentId: '', content: 'hello' };
+    await h.channel.handlers.message?.(message(input));
+    await waitFor(() => h.channel.streams.length > 0);
+    expect(h.channel.streams[0]?.options).toMatchObject({ replyTo: 'om_group', replyInThread: true });
+    await h.channel.handlers.message?.(message({ ...input, messageId: 'om_command', content: '/help' }));
+    expect(h.channel.sent.at(-1)?.options).toMatchObject({ replyTo: 'om_command', replyInThread: true });
+  });
+
   it('does not thread the reply when a topic-group event has no recoverable threadId', async () => {
     // Backfill lookup returns nothing → degrade gracefully to chat-level
     // routing rather than crashing or blocking the run.

@@ -92,6 +92,10 @@ export interface AppAccess {
 export interface AppPreferences {
   /** Reply rendering mode for IM (group/p2p) messages. Default 'card'. */
   messageReply?: MessageReplyMode;
+  /** Reply in the source thread for ordinary group messages as well as topics. */
+  threadGroupReplies?: boolean;
+  /** Add the working reaction even when a card or progress message is displayed. */
+  alwaysShowTyping?: boolean;
   /**
    * Internal marker: pre-0.1.27 the value `'text'` meant "lightweight
    * streaming markdown card" (what's now called `'markdown'`). On upgrade

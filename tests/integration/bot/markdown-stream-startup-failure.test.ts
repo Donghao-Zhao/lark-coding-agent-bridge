@@ -82,6 +82,17 @@ afterEach(async () => {
 });
 
 describe('markdown stream startup failures', () => {
+  it('acknowledges card runs with a working reaction when enabled', async () => {
+    const h = await createHarness({ messageReply: 'card' });
+    h.profileConfig.preferences.alwaysShowTyping = true;
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_card', 'hello'));
+    await waitFor(() => h.agent.runOptions.length === 1);
+    expect(h.channel.rawClient.im.v1.messageReaction.create).toHaveBeenCalledWith(
+      expect.objectContaining({ path: { message_id: 'om_card' }, data: { reaction_type: { emoji_type: 'Typing' } } }),
+    );
+  });
+
   it('does not leave the IM queue blocked when the agent exits before stream producer starts', async () => {
     const h = await createHarness();
     await startTestBridge(h);

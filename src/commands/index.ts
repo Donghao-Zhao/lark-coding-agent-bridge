@@ -7,6 +7,7 @@ import { claudeCapability, codexCapability } from '../agent/capability';
 import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
+import { imReplyOptions } from '../bot/reply-options';
 import {
   accountCurrentCard,
   accountFailureCard,
@@ -298,10 +299,8 @@ async function reply(ctx: CommandContext, markdown: string): Promise<void> {
 }
 
 function commandReplyOptions(ctx: CommandContext): { replyTo: string; replyInThread?: true } {
-  return {
-    replyTo: ctx.msg.messageId,
-    ...(ctx.chatMode === 'topic' && ctx.msg.threadId ? { replyInThread: true as const } : {}),
-  };
+  return imReplyOptions(ctx.msg, ctx.controls.profileConfig.preferences.threadGroupReplies,
+    ctx.chatMode === 'topic' ? ctx.msg.threadId : undefined);
 }
 
 function isMessageAuditReject(err: unknown): boolean {

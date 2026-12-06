@@ -71,6 +71,7 @@ import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { lookupMessageThreadId } from './thread-id';
 import { addWorkingReaction, removeReaction } from './reaction';
+import { imReplyOptions } from './reply-options';
 import { fetchKnownChats } from './lark-info';
 import type { AppPaths } from '../config/app-paths';
 import {
@@ -616,18 +617,21 @@ function startKnownChatsRefreshTimer(
   };
 }
 
-async function sendNonAllowedGroupHint(
+const deniedGroupHint =
+  '当前群尚未加入响应列表，所以 bot 不会处理消息。\n' +
+  'Bot owner/管理员可在本群发 /invite group 加入白名单。';
+
+async function sendIntakeHint(
   channel: LarkChannel,
-  chatId: string,
-  replyToMessageId: string,
+  msg: NormalizedMessage,
+  text: string,
+  threadGroupReplies: boolean | undefined,
 ): Promise<void> {
-  const text =
-    '当前群尚未加入响应列表，所以 bot 不会处理消息。\n' +
-    'Bot owner/管理员可在本群发 /invite group 加入白名单。';
   try {
-    await channel.send(chatId, { text }, { replyTo: replyToMessageId });
-  } catch {
-    await channel.send(chatId, { text });
+    await channel.send(msg.chatId, { text }, imReplyOptions(msg, threadGroupReplies));
+  } catch (err) {
+    if (threadGroupReplies === true) throw err;
+    await channel.send(msg.chatId, { text });
   }
 }
 
@@ -650,20 +654,9 @@ function isForwardFetchFailed(msg: NormalizedMessage): boolean {
   );
 }
 
-async function sendForwardFetchFailedHint(
-  channel: LarkChannel,
-  chatId: string,
-  replyToMessageId: string,
-): Promise<void> {
-  const text =
-    '这条合并转发的内容没能从飞书拉取到（上游超时/网络抖动，已自动重试仍失败），' +
-    '所以我没收到里面的消息。麻烦稍后重新转发一次。';
-  try {
-    await channel.send(chatId, { text }, { replyTo: replyToMessageId });
-  } catch {
-    await channel.send(chatId, { text });
-  }
-}
+const forwardFetchFailedHint =
+  '这条合并转发的内容没能从飞书拉取到（上游超时/网络抖动，已自动重试仍失败），' +
+  '所以我没收到里面的消息。麻烦稍后重新转发一次。';
 
 interface IntakeDeps {
   appId: string;
@@ -749,7 +742,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       reason: accessDecision.reason,
     });
     if (!deps.orca && msg.chatType !== 'p2p' && accessDecision.reason === 'denied-chat' && msg.mentionedBot) {
-      void sendNonAllowedGroupHint(channel, msg.chatId, msg.messageId).catch((err) =>
+      void sendIntakeHint(channel, msg, deniedGroupHint, controls.profileConfig.preferences.threadGroupReplies).catch((err) =>
         log.warn('intake', 'non-allowed-hint-failed', { err: String(err) }),
       );
     }
@@ -846,7 +839,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       msgId: emsg.messageId,
       chatType: emsg.chatType,
     });
-    await sendForwardFetchFailedHint(channel, emsg.chatId, emsg.messageId).catch((err) =>
+    await sendIntakeHint(channel, emsg, forwardFetchFailedHint, controls.profileConfig.preferences.threadGroupReplies).catch((err) =>
       log.warn('intake', 'forward-fetch-failed-hint-failed', { err: String(err) }),
     );
     return;
@@ -1029,10 +1022,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // For topic groups: thread the reply so it lands in the same topic as the
   // user's message. Otherwise the SDK posts at top level and the user's
   // topic discussion breaks visually.
-  const sendOpts = {
-    replyTo: lastMsg.messageId,
-    ...(mode === 'topic' && threadId ? { replyInThread: true } : {}),
-  };
+  const sendOpts = imReplyOptions(lastMsg, controls.profileConfig.preferences.threadGroupReplies,
+    mode === 'topic' ? threadId : undefined);
   log.info('flush', 'reply-target', {
     scope,
     mode,
@@ -1167,8 +1158,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // a first streamed token (markdown mode) or the whole run ends (text mode).
   // Add a "Typing" reaction to the triggering message as an instant ack, but
   // never let that outbound API call block agent event draining.
-  const reactionPromise =
-    cotEnabled || replyMode === 'card' ? undefined : addWorkingReaction(channel, lastMsg.messageId);
+  const showReaction = controls.profileConfig.preferences.alwaysShowTyping === true || (!cotEnabled && replyMode !== 'card');
+  const reactionPromise = showReaction ? addWorkingReaction(channel, lastMsg.messageId) : undefined;
 
   try {
     if (cotEnabled) {

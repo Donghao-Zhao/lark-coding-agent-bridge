@@ -17,8 +17,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Enable pnpm
-        run: corepack enable
+      - name: Install the project's pnpm version
+        uses: pnpm/action-setup@v4
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -37,3 +37,17 @@ jobs:
 
       - name: Build
         run: pnpm build
+
+      - name: Install and run the distribution tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          install_dir=$(mktemp -d)
+          expected_version=$(node -p "require('./package.json').version")
+          npm pack --ignore-scripts --pack-destination "$install_dir" --silent
+          cd "$install_dir"
+          npm install --no-audit --no-fund ./*.tgz
+          actual_version=$(./node_modules/.bin/lark-channel-bridge --version)
+          test "$actual_version" = "$expected_version"
+          ./node_modules/.bin/lark-channel-bridge profile create --help
+          node --input-type=module -e "import { renderText } from 'lark-channel-bridge'; if (typeof renderText !== 'function') process.exit(1)"
