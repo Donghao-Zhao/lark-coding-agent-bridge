@@ -35,11 +35,12 @@ export class OrcaImDispatcher {
     this.target = opts.session.slice('orca_session_id:'.length);
   }
 
-  async receive(msg: NormalizedMessage, scopeId: string, chatType: ChatMode): Promise<void> {
+  async receive(msg: NormalizedMessage, scopeId: string, chatType: ChatMode, senderIdType?: OrcaLedgerSource['senderIdType']): Promise<void> {
     const source: OrcaLedgerSource = {
       appId: this.opts.appId, messageId: msg.messageId, chatId: msg.chatId,
       replyToMessageId: msg.messageId, threadId: msg.threadId,
       chatType: msg.chatType === 'group' && chatType === 'topic' ? 'topic' : msg.chatType, senderId: msg.senderId,
+      ...(senderIdType ? { senderIdType } : {}),
     };
     const input = { source, scopeId, inboundText: msg.content, orcaSessionId: this.target };
     // SDK 0.6.0 releases its delivery lock even when the handler throws.
@@ -165,7 +166,7 @@ export class OrcaImDispatcher {
           // static notice; redelivery must never execute it or repeat it.
           const denied = await ledger.recordRunOutcome(record.key, record.revision,
             { kind: 'terminal', phase: 'send', reasonCode: 'terminal' });
-          if (denied.applied) await replyToOrcaSource(this.opts.channel, record.source,
+          if (denied.applied && this.opts.allowed(record.source)) await replyToOrcaSource(this.opts.channel, record.source,
             '此 Orca 会话支持普通文字提问。', record.dispatchToken).catch(() => log.warn('orca', 'notice-unconfirmed'));
           return;
         }

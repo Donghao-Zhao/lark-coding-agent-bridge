@@ -2,6 +2,7 @@ import type {
   LarkChannel,
   LarkChannelOptions,
   NormalizedMessage,
+  RawMessageEvent,
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
 import { createHash } from 'node:crypto';
@@ -64,7 +65,7 @@ import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
 import { PendingQueue } from './pending-queue';
 import { OrcaImDispatcher } from './orca-im-dispatcher';
-import { createOrcaMessageLedger } from './orca-ledger';
+import { createOrcaMessageLedger, type OrcaLedgerSource } from './orca-ledger';
 import { createOrcaSdkCache } from './orca-sdk-cache';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
@@ -294,7 +295,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       deps.appPaths?.rootDir ?? dirname(controls.configPath), 'orca-inbox',
       createHash('sha256').update(appId).digest('hex'),
     ) }),
-    allowed: ({ chatType, chatId, senderId }) => !!senderId && imAccess(controls, chatType, chatId, senderId).ok,
+    allowed: source => !!source.senderId && imAccess(controls, source).ok,
   }) : undefined;
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 
@@ -367,6 +368,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       if (orca && transportClosed) return;
       const intake = () => withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
+          appId,
           channel,
           agent,
           sessions,
@@ -664,6 +666,7 @@ async function sendForwardFetchFailedHint(
 }
 
 interface IntakeDeps {
+  appId: string;
   channel: LarkChannel;
   agent: AgentAdapter;
   sessions: SessionStore;
@@ -686,8 +689,29 @@ type LogThreadModeOverride = (input: {
   threadId: string;
 }) => void;
 
-function imAccess(controls: Controls, chatType: ChatMode, chatId: string, senderId: string): AccessDecision {
+type ImSource = Pick<OrcaLedgerSource, 'appId' | 'chatType' | 'chatId' | 'senderId' | 'senderIdType'>;
+
+function dmSenderIdType(msg: NormalizedMessage): ImSource['senderIdType'] {
+  if (msg.chatType !== 'p2p') return;
+  // The SDK falls back to user_id / union_id in senderId when open_id is missing.
+  const raw = msg.raw as RawMessageEvent | undefined;
+  const openId = raw?.sender?.sender_id?.open_id;
+  if (typeof openId === 'string' && openId.trim() && openId === msg.senderId &&
+      raw?.message?.message_id === msg.messageId && raw.message.chat_id === msg.chatId && raw.message.chat_type === 'p2p') {
+    return 'open_id';
+  }
+}
+
+function imAccess(controls: Controls, source: ImSource): AccessDecision {
   const cfg = controls.profileConfig;
+  const { chatType, chatId, senderId = '' } = source;
+  if (cfg.agentKind === 'orca' && cfg.orca?.dmOnly) {
+    if (chatType !== 'p2p') return { ok: false, reason: 'denied-chat' };
+    if (source.appId === cfg.accounts.app.id && source.senderIdType === 'open_id' && cfg.access.allowedUsers.includes(senderId)) {
+      return { ok: true, reason: 'allowed-user' };
+    }
+    return { ok: false, reason: 'denied-user' };
+  }
   if (chatType === 'p2p') return canUseDm(cfg, controls, senderId);
   const group = canUseGroup(cfg, controls, chatId, senderId);
   if (!group.ok || cfg.agentKind !== 'orca' || cfg.mode !== 'personal' || !cfg.access.allowedChats.length) return group;
@@ -714,7 +738,10 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     pool,
   } = deps;
   if (deps.orca && (msg.senderId === channel.botIdentity?.openId || msg.senderId === controls.profileConfig.accounts.app.id)) return;
-  const accessDecision = imAccess(controls, msg.chatType, msg.chatId, msg.senderId);
+  const senderIdType = deps.orca ? dmSenderIdType(msg) : undefined;
+  const accessDecision = imAccess(controls, {
+    appId: deps.appId, chatType: msg.chatType, chatId: msg.chatId, senderId: msg.senderId, senderIdType,
+  });
   if (!accessDecision.ok) {
     log.info('intake', 'skip-not-allowed-user', {
       chatId: msg.chatId,
@@ -804,7 +831,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       log.info('orca', 'skip-non-text');
       return;
     }
-    await deps.orca.receive(emsg, scope, chatMode);
+    await deps.orca.receive(emsg, scope, chatMode, senderIdType);
     return;
   }
 

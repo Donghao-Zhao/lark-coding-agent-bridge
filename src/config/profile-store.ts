@@ -6,6 +6,7 @@ import { resolveAppPaths } from './app-paths';
 import {
   isAgentKind,
   normalizeProfileConfig,
+  validateOrcaDmOnly,
   type AgentKind,
   type ProfileConfig,
   type RootConfig,
@@ -87,6 +88,7 @@ function serializeRootConfig(root: RootConfig): StoredRootConfig {
 }
 
 function serializeProfileConfig(profile: ProfileConfig): StoredProfileConfig {
+  validateOrcaDmOnly(profile.orca, profile.agentKind, profile.mode);
   return {
     schemaVersion: profile.schemaVersion,
     agentKind: profile.agentKind,

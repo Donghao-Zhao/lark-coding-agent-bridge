@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import * as lockfile from 'proper-lockfile';
 import type { AppPaths } from '../config/app-paths';
 import { isAgentKind, type AgentKind } from '../config/profile-schema';
+import { writeFileAtomic } from '../platform/atomic-write';
 
 export type RuntimeLockKind = 'profile' | 'app';
 
@@ -156,10 +157,12 @@ async function acquireRuntimeLock(
     startedAt: new Date().toISOString(),
   };
   const metaFile = runtimeLockMetaFile(meta.target);
-  await writeFile(metaFile, `${JSON.stringify(fullMeta, null, 2)}\n`, {
-    mode: 0o600,
-  });
-  await chmod(metaFile, 0o600);
+  try {
+    await writeFileAtomic(metaFile, `${JSON.stringify(fullMeta, null, 2)}\n`, { mode: 0o600 });
+  } catch (error) {
+    await release();
+    throw error;
+  }
 
   return {
     kind: meta.kind,

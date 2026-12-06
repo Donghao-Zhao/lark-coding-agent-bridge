@@ -20,6 +20,8 @@ export interface OrcaLedgerSource {
   threadId?: string;
   chatType: 'p2p' | 'group' | 'topic';
   senderId?: string;
+  /** Present only for a DM whose original raw open_id matched senderId at intake. */
+  senderIdType?: 'open_id';
 }
 
 export interface OrcaPrepared {
@@ -164,6 +166,7 @@ export function orcaLedgerKey(appId: string, sourceMessageId: string): string {
 
 function validSource(s: OrcaLedgerSource): boolean {
   return !!s && id(s.appId) && id(s.messageId) && id(s.chatId) && id(s.replyToMessageId) &&
+    (s.senderIdType === undefined || (s.senderIdType === 'open_id' && s.chatType === 'p2p' && id(s.senderId))) &&
     optionalId(s.threadId) && optionalId(s.senderId) && ['topic', 'group', 'p2p'].includes(s.chatType);
 }
 
@@ -541,19 +544,22 @@ export function createOrcaMessageLedger(options: {
     async recordInbound(input) {
       requireThat(input && validSource(input.source) && id(input.scopeId) && optionalId(input.orcaSessionId) &&
         typeof input.inboundText === 'string', 'invalid_input');
-      const { appId, messageId, chatId, replyToMessageId, threadId, chatType, senderId } = input.source;
+      const { appId, messageId, chatId, replyToMessageId, threadId, chatType, senderId, senderIdType } = input.source;
       const source = { appId, messageId, chatId, replyToMessageId, chatType,
         ...(threadId === undefined ? {} : { threadId }), ...(senderId === undefined ? {} : { senderId }) };
       const key = orcaLedgerKey(appId, messageId);
       let duplicate = false;
       const record = await transact(key, (r, at) => {
         if (r) {
-          requireThat(equal(r.source, source) && r.scopeId === input.scopeId && r.inboundText === input.inboundText &&
+          // Redelivery retains the first source's provenance, including its absence on CP4 rows.
+          const { senderIdType: _storedType, ...originalSource } = r.source;
+          requireThat(equal(originalSource, source) && r.scopeId === input.scopeId && r.inboundText === input.inboundText &&
             (!input.orcaSessionId || !r.orcaSessionId || r.orcaSessionId === input.orcaSessionId), 'conflict');
           duplicate = true;
           return !r.orcaSessionId && input.orcaSessionId ? change(r, at, { orcaSessionId: input.orcaSessionId }) : r;
         }
-        return { version: 1, key, appId, sourceMessageId: messageId, source, scopeId: input.scopeId,
+        return { version: 1, key, appId, sourceMessageId: messageId,
+          source: senderIdType ? { ...source, senderIdType } : source, scopeId: input.scopeId,
           inboundText: input.inboundText, orcaSessionId: input.orcaSessionId, dispatchToken: mintToken(),
           status: 'received', revision: 1, createdAt: at, updatedAt: at };
       });

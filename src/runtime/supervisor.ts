@@ -96,11 +96,11 @@ class ManagedProfile {
     // this.locks and gets released by the catch — otherwise it would leak and
     // a retry in the same process would fail to re-lock.
     this.locks = [];
-    this.locks.push(await acquireProfileRuntimeLock(this.appPaths, this.profileConfig.agentKind));
-    this.locks.push(
-      await acquireAppRuntimeLock(this.appPaths, this.appId, this.profileConfig.agentKind),
-    );
     try {
+      this.locks.push(await acquireProfileRuntimeLock(this.appPaths, this.profileConfig.agentKind));
+      this.locks.push(
+        await acquireAppRuntimeLock(this.appPaths, this.appId, this.profileConfig.agentKind),
+      );
       this.entry = await register({
         appId: this.appId,
         tenant: this.cfg.accounts.app.tenant,

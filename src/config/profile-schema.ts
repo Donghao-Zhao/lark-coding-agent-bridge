@@ -23,16 +23,32 @@ export function isAgentKind(kind: unknown): kind is AgentKind {
 export interface OrcaConfig {
   session: string;
   timeoutMs?: number;
+  /** Personal profiles only. Admit private messages from access.allowedUsers exclusively. */
+  dmOnly?: boolean;
 }
 
-export function normalizeOrcaConfig(input: unknown): OrcaConfig {
+export function validateOrcaDmOnly(input: unknown, agentKind: AgentKind, mode: unknown): void {
+  const value = (input as { dmOnly?: unknown } | undefined)?.dmOnly;
+  if (value === undefined || value === false) return;
+  if (value !== true) throw new Error('orca.dmOnly must be a boolean.');
+  if (agentKind !== 'orca' || (mode !== undefined && mode !== 'personal')) {
+    throw new Error('orca.dmOnly requires a personal Orca profile.');
+  }
+}
+
+export function normalizeOrcaConfig(input: unknown, mode?: unknown): OrcaConfig {
   const raw = input as Partial<OrcaConfig> | undefined;
   if (!raw || typeof raw.session !== 'string') throw new Error('Orca requires a configured local session (--orca-session).');
   validateOrcaSession(raw.session);
+  validateOrcaDmOnly(raw, 'orca', mode);
   if (raw.timeoutMs !== undefined && (!Number.isSafeInteger(raw.timeoutMs) || raw.timeoutMs <= 0 || raw.timeoutMs > 2_147_483_647)) {
     throw new Error('Invalid Orca timeoutMs.');
   }
-  return { session: raw.session, ...(raw.timeoutMs === undefined ? {} : { timeoutMs: raw.timeoutMs }) };
+  return {
+    session: raw.session,
+    ...(raw.timeoutMs === undefined ? {} : { timeoutMs: raw.timeoutMs }),
+    ...(raw.dmOnly === undefined ? {} : { dmOnly: raw.dmOnly }),
+  };
 }
 export type SandboxMode = CodexSandboxMode;
 export type { AccessMode, PermissionConfig, PermissionSource };
@@ -274,6 +290,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   if (!isAgentKind(raw.agentKind)) {
     throw new Error('agentKind must be claude, codex or orca');
   }
+  if (raw.agentKind !== 'orca') validateOrcaDmOnly(raw.orca, raw.agentKind, raw.mode);
   const accounts = normalizeAccounts(raw.accounts);
   if (raw.agentKind === 'codex' && !raw.codex) {
     throw new Error('codex profile requires codex configuration');
@@ -306,7 +323,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     sandbox,
     permissions,
     permissionSource,
-    ...(raw.agentKind === 'orca' ? { orca: normalizeOrcaConfig(raw.orca) } : {}),
+    ...(raw.agentKind === 'orca' ? { orca: normalizeOrcaConfig(raw.orca, raw.mode) } : {}),
     ...(raw.codex ? { codex: normalizeCodex(raw.codex) } : {}),
     attachments: {
       maxCount: numberOr(raw.attachments?.maxCount, 10),

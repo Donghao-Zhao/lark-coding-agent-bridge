@@ -256,6 +256,8 @@ async function withRegistryFileLock<T>(registryFile: string, fn: () => Promise<T
     realpath: false,
     stale: 30_000,
     update: 10_000,
+    // Independent profiles briefly serialize their registry writes at startup and shutdown.
+    retries: { retries: 10, minTimeout: 10, maxTimeout: 100 },
   });
   try {
     return await fn();

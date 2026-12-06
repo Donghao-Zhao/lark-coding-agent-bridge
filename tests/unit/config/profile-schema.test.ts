@@ -8,6 +8,7 @@ import {
   effectiveLarkCliIdentity,
   normalizeProfileConfig,
 } from '../../../src/config/profile-schema';
+import { canUseDm, canUseGroup } from '../../../src/policy/access';
 
 const app = {
   id: 'cli_test',
@@ -16,6 +17,28 @@ const app = {
 };
 
 describe('profile schema', () => {
+  it('validates explicit Orca DM-only values and requires a personal Orca profile for true', () => {
+    const base = { schemaVersion: 2, agentKind: 'orca', accounts: { app } };
+    const session = 'orca_session_id:offline_private_fixture';
+    for (const dmOnly of ['true', 'false', null, 0, 1, {}]) {
+      expect(() => normalizeProfileConfig({ ...base, orca: { session, dmOnly } })).toThrow(/dmOnly/);
+    }
+    expect(() => normalizeProfileConfig({ ...base, mode: 'team', orca: { session, dmOnly: true } })).toThrow(/dmOnly/);
+    const team = normalizeProfileConfig({ ...base, mode: 'team', orca: { session, dmOnly: false } });
+    expect(canUseGroup(team, { ownerRefreshState: 'unknown' }, 'oc_other', 'ou_other').ok).toBe(true);
+  });
+
+  it.each(['claude', 'codex'])('preserves default %s access and rejects an explicit unsupported opt-in', agentKind => {
+    const base = { schemaVersion: 2, agentKind, accounts: { app },
+      ...(agentKind === 'codex' ? { codex: { binaryPath: 'offline-codex' } } : {}) };
+    const profile = normalizeProfileConfig(base);
+    const controls = { ownerRefreshState: 'ok' as const, botOwnerId: 'ou_owner' };
+    expect(canUseDm(profile, controls, 'ou_owner').reason).toBe('owner');
+    expect(canUseGroup(profile, controls, 'oc_group', 'ou_owner').reason).toBe('owner');
+    expect(canUseDm(profile, controls, 'ou_unknown').ok).toBe(false);
+    expect(() => normalizeProfileConfig({ ...base, orca: { dmOnly: true } })).toThrow(/dmOnly/);
+  });
+
   it('defaults Claude sandbox to danger-full-access through canonical permissions', () => {
     const cfg = createDefaultProfileConfig({
       agentKind: 'claude',

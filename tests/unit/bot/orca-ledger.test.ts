@@ -88,6 +88,17 @@ afterEach(async () => {
 });
 
 describe('local Orca message ledger', () => {
+  it.each([false, true])('preserves initial open-ID evidence when a duplicate DM has different evidence (initially typed=%s)', async typed => {
+    const dm: OrcaLedgerSource = { appId: source.appId, messageId: source.messageId, replyToMessageId: source.messageId,
+      chatId: 'dm-1', chatType: 'p2p', senderId: 'sender-1' };
+    const proven: OrcaLedgerSource = { ...dm, senderIdType: 'open_id' };
+    const first = await openLedger().recordInbound({ ...input, source: typed ? proven : dm });
+    const duplicate = await openLedger().recordInbound({ ...input, source: typed ? dm : proven });
+    expect(first.record.source).toEqual(typed ? proven : dm);
+    expect(duplicate).toEqual({ duplicate: true, record: first.record });
+    expect(await openLedger().get(first.record.key)).toEqual(first.record);
+  });
+
   it('uses exactly app + NUL + message, preserving the first source, route, target and token', async () => {
     const ledger = openLedger();
     expect(key).toBe('test-app\0msg-1');

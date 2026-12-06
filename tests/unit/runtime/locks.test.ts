@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolveAppPaths } from '../../../src/config/app-paths';
-import { withProfileAndAppLocks } from '../../../src/runtime/locks';
+import { acquireProfileRuntimeLock, checkRuntimeLock, runtimeLockMetaFile, withProfileAndAppLocks } from '../../../src/runtime/locks';
 
 const roots: string[] = [];
 
@@ -20,6 +20,18 @@ afterEach(async () => {
 });
 
 describe('runtime locks', () => {
+  it('releases the acquired lock when publishing its metadata fails', async () => {
+    const paths = resolveAppPaths({ rootDir: await makeRoot(), profile: 'codex' });
+    const meta = runtimeLockMetaFile(paths.profileLockFile);
+    await mkdir(meta, { recursive: true }); // A directory cannot be replaced by the metadata file.
+    await expect(acquireProfileRuntimeLock(paths, 'codex')).rejects.toThrow();
+    expect(await checkRuntimeLock(paths.profileLockFile)).toEqual({ locked: false });
+    expect((await stat(meta)).isDirectory()).toBe(true);
+    await rm(meta, { recursive: true });
+    const retry = await acquireProfileRuntimeLock(paths, 'codex');
+    await retry.release();
+  });
+
   it('acquires profile lock before app lock and writes 0600 targets with metadata sidecars', async () => {
     const root = await makeRoot();
     const paths = resolveAppPaths({ rootDir: root, profile: 'claude' });
