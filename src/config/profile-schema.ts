@@ -27,6 +27,11 @@ export interface OrcaConfig {
   dmOnly?: boolean;
 }
 
+/** Creation input only. The explicit list becomes access.allowedUsers in the saved profile. */
+export interface OrcaBootstrapConfig extends OrcaConfig {
+  allowedUsers?: string[];
+}
+
 export function validateOrcaDmOnly(input: unknown, agentKind: AgentKind, mode: unknown): void {
   const value = (input as { dmOnly?: unknown } | undefined)?.dmOnly;
   if (value === undefined || value === false) return;
@@ -241,16 +246,20 @@ export interface CreateDefaultProfileConfigInput {
   sandbox?: Partial<SandboxConfig>;
   permissions?: Partial<PermissionConfig>;
   codex?: CodexConfig;
-  orca?: OrcaConfig;
+  orca?: OrcaBootstrapConfig;
   secrets?: SecretsConfig;
 }
 
 export function createDefaultProfileConfig(
   input: CreateDefaultProfileConfigInput,
 ): ProfileConfig {
+  const allowedUsers = input.orca?.allowedUsers;
   return normalizeProfileConfig({
     schemaVersion: 2,
     ...input,
+    ...(allowedUsers !== undefined
+      ? { access: { ...(input.access ?? input.preferences?.access), allowedUsers } }
+      : {}),
   });
 }
 

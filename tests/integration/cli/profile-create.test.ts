@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Command } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runProfileCreate } from '../../../src/cli/commands/profile';
 import { resolveAppPaths } from '../../../src/config/app-paths';
@@ -21,6 +22,7 @@ const auth = vi.hoisted(() => ({
 vi.mock('../../../src/utils/feishu-auth', () => ({
   validateAppCredentials: auth.validateAppCredentials,
 }));
+vi.mock('../../../src/cli/commands/start', () => ({ runStart: vi.fn() }));
 
 const roots: string[] = [];
 
@@ -30,6 +32,29 @@ afterEach(async () => {
 });
 
 describe('profile create command', () => {
+  it('creates a DM-only profile from repeated --allow-user arguments', async () => {
+    const root = await makeRoot();
+    let program!: Command;
+    const parse = vi.spyOn(Command.prototype, 'parseAsync').mockImplementationOnce(async function (this: Command) {
+      program = this;
+      return this;
+    });
+    await import('../../../src/cli/index');
+    parse.mockRestore();
+    const create = program.commands.find(command => command.name() === 'profile')!
+      .commands.find(command => command.name() === 'create')!;
+    create.exitOverride().setOptionValue('rootDir', root);
+    const session = 'orca_session_id:fixture-private';
+    await program.parseAsync([
+      'profile', 'create', 'private', '--agent', 'orca', '--orca-session', session,
+      '--dm-only', '--allow-user', 'ou_first', '--allow-user', 'ou_second',
+      '--app-id', 'cli_fixture', '--app-secret', 'synthetic', '--workspace', root,
+    ], { from: 'user' });
+    const saved = JSON.parse(await readFile(join(root, 'config.json'), 'utf8')) as RootConfig;
+    expect(saved.profiles.private?.orca).toEqual({ session, dmOnly: true });
+    expect(saved.profiles.private?.access.allowedUsers).toEqual(['ou_first', 'ou_second']);
+  });
+
   it('creates a named profile from existing app credentials in an initialized root', async () => {
     const root = await makeRoot();
     const workspace = join(root, 'workspace');

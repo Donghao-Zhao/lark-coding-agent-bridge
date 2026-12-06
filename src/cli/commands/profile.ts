@@ -21,13 +21,14 @@ import { writeFileAtomic } from '../../platform/atomic-write';
 import { acquireProfileRuntimeLock, checkRuntimeLock } from '../../runtime/locks';
 import { readAndPrune } from '../../runtime/registry';
 import { listAllProfiles } from '../../runtime/profile-discovery';
-import { resolveProfileRuntime } from '../../runtime/profile-runtime';
+import { displayAgentKind, resolveProfileRuntime } from '../../runtime/profile-runtime';
+import type { OrcaProfileCreateFlags } from '../profile-bootstrap';
 
 export interface ProfileCommandOptions {
   rootDir?: string;
 }
 
-export interface ProfileCreateOptions extends ProfileCommandOptions {
+export interface ProfileCreateOptions extends ProfileCommandOptions, OrcaProfileCreateFlags {
   agent?: string;
   orcaSession?: string;
   workspace?: string;
@@ -107,7 +108,7 @@ export async function runProfileCreate(
 ): Promise<void> {
   const rootDir = opts.rootDir ?? paths.rootDir;
   const configFile = resolveAppPaths({ rootDir }).configFile;
-  await withConfigFileLock(configFile, async () => {
+  const { profileConfig } = await withConfigFileLock(configFile, async () => {
     const root = await loadRootConfig(configFile);
     const existing = root?.profiles[name];
     if (existing) {
@@ -123,11 +124,13 @@ export async function runProfileCreate(
       throw new Error(`profile already exists: ${name}`);
     }
 
-    await resolveProfileRuntime({
+    return resolveProfileRuntime({
       config: configFile,
       profile: name,
       agent: opts.agent,
       orcaSession: opts.orcaSession,
+      dmOnly: opts.dmOnly,
+      allowUser: opts.allowUser,
       workspace: opts.workspace,
       appId: opts.appId,
       appSecret: opts.appSecret,
@@ -135,7 +138,10 @@ export async function runProfileCreate(
       allowBootstrap: true,
     });
   });
-  console.log(`已创建 profile: ${name}`);
+  console.log(`已创建 profile: ${name} (${displayAgentKind(profileConfig.agentKind)})`);
+  if (profileConfig.orca?.dmOnly) {
+    console.log(`仅允许名单内用户私聊（${profileConfig.access.allowedUsers.length} 人），应用 owner 也须在名单内。`);
+  }
 }
 
 export async function runProfileUse(

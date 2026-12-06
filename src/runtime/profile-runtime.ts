@@ -8,6 +8,7 @@ import {
   createBootstrapCodexConfig,
   createBootstrapProfileConfig,
   resolveBootstrapWorkspace,
+  type OrcaProfileCreateFlags,
 } from '../cli/profile-bootstrap';
 import { promptPassword } from '../cli/prompt';
 import { setSecret } from '../config/keystore';
@@ -53,7 +54,7 @@ import {
 } from '../lark-cli/legacy-source-overlay';
 import { validateAppCredentials } from '../utils/feishu-auth';
 
-export interface ResolveProfileRuntimeOptions {
+export interface ResolveProfileRuntimeOptions extends OrcaProfileCreateFlags {
   config?: string;
   profile?: string;
   agent?: string;
@@ -131,15 +132,21 @@ export async function resolveProfileRuntime(
   const configPath = opts.config ?? appPaths.configFile;
 
   const migrationAgent = resolveBootstrapAgent(requestedAgent, profile);
-  const needsMigration = await hasLegacyConfig(configPath);
+  const legacy = await readLegacyConfig(configPath);
+  const migrationOrca = legacy ? bootstrapOrcaConfig(migrationAgent, opts.orcaSession, opts) : undefined;
+  if (legacy && migrationOrca?.allowedUsers !== undefined) {
+    // Migration writes the requested profile before the existing-profile branch below.
+    const app = legacy.accounts?.app ?? legacy.app;
+    if (app) assertBootstrapAppMatchesExistingConfig(opts, profile, { accounts: { app } });
+  }
   await migrateV1ToV2WithActiveBridgeHandling({
     rootDir: appPaths.rootDir,
     profile: appPaths.profile,
     configFile: configPath,
     workspace: opts.workspace,
     ...(migrationAgent ? { agentKind: migrationAgent } : {}),
-    ...(needsMigration ? { orca: bootstrapOrcaConfig(migrationAgent, opts.orcaSession) } : {}),
-    ...(needsMigration && migrationAgent === 'codex'
+    orca: migrationOrca,
+    ...(legacy && migrationAgent === 'codex'
       ? { codex: await createBootstrapCodexConfig(undefined) }
       : {}),
   }, opts.handleActiveBridgeMigrationConflict);
@@ -194,7 +201,7 @@ export async function resolveProfileRuntime(
   const existing = await loadConfig(configPath);
   if (isComplete(existing)) {
     assertBootstrapAppMatchesExistingConfig(opts, profile, existing);
-    const orca = bootstrapOrcaConfig(requestedAgent, opts.orcaSession);
+    const orca = bootstrapOrcaConfig(requestedAgent, opts.orcaSession, opts);
     const cfg = await maybeMigratePlaintextSecret(existing, configPath, appPaths);
     const profileConfig = createRuntimeProfileConfig({
       agentKind: requestedAgent ?? 'claude',
@@ -215,7 +222,7 @@ export async function resolveProfileRuntime(
   }
   const bootstrapAgent = resolveBootstrapAgent(requestedAgent, profile) ?? 'claude';
   const workspace = opts.workspace;
-  const orca = bootstrapOrcaConfig(bootstrapAgent, opts.orcaSession);
+  const orca = bootstrapOrcaConfig(bootstrapAgent, opts.orcaSession, opts);
   const fresh = await resolveBootstrapAppConfig(opts);
   const encrypted = await encryptedConfigForProfile(fresh, appPaths);
   const profileConfig = await createBootstrapProfileConfig({
@@ -246,7 +253,7 @@ async function bootstrapProfileIntoExistingRoot(args: {
   const { rootConfig, profile, requestedAgent, opts, appPaths, configPath } = args;
   const bootstrapAgent = resolveBootstrapAgent(requestedAgent, profile) ?? 'claude';
   const workspace = opts.workspace;
-  const orca = bootstrapOrcaConfig(bootstrapAgent, opts.orcaSession);
+  const orca = bootstrapOrcaConfig(bootstrapAgent, opts.orcaSession, opts);
   const fresh = await resolveBootstrapAppConfig(opts);
   const encrypted = await encryptedConfigForProfile(fresh, appPaths);
   const profileConfig = await createBootstrapProfileConfig({
@@ -411,16 +418,18 @@ function resolveBootstrapAgent(
   return requestedAgent ?? (profile === 'codex' ? 'codex' : undefined);
 }
 
-async function hasLegacyConfig(configPath: string): Promise<boolean> {
+type LegacyBootstrapConfig = Partial<AppConfig> & { app?: AppConfig['accounts']['app']; schemaVersion?: unknown };
+
+async function readLegacyConfig(configPath: string): Promise<LegacyBootstrapConfig | undefined> {
   let raw: string;
   try {
     raw = await readFile(configPath, 'utf8');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw err;
   }
-  const parsed = JSON.parse(raw) as { schemaVersion?: unknown };
-  return parsed.schemaVersion !== 2;
+  const parsed = JSON.parse(raw) as LegacyBootstrapConfig;
+  return parsed.schemaVersion === 2 ? undefined : parsed;
 }
 
 async function migrateV1ToV2WithActiveBridgeHandling(
@@ -625,8 +634,9 @@ class UserCancelledError extends Error {
   }
 }
 
-function displayAgentKind(kind: AgentKind): string {
-  return kind === 'claude' ? 'Claude Code' : 'Codex CLI';
+export function displayAgentKind(kind: AgentKind): string {
+  const names: Record<AgentKind, string> = { claude: 'Claude Code', codex: 'Codex CLI', orca: 'Orca' };
+  return names[kind];
 }
 
 async function maybeMigrateRootPlaintextSecret(

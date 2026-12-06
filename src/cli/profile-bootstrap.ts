@@ -1,7 +1,7 @@
 import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AgentPreflightError } from '../agent/preflight';
-import { createDefaultProfileConfig, normalizeOrcaConfig, type OrcaConfig, type AgentKind, type ProfileConfig } from '../config/profile-schema';
+import { createDefaultProfileConfig, normalizeOrcaConfig, type OrcaBootstrapConfig, type AgentKind, type ProfileConfig } from '../config/profile-schema';
 import type { AppConfig } from '../config/schema';
 import { resolveWorkingDirectory } from '../policy/workspace';
 import { resolveExecutablePath } from './agent-detection';
@@ -14,7 +14,7 @@ export interface BootstrapProfileInput {
   workspace?: string;
   defaultWorkspace?: string;
   codexBinaryPath?: string;
-  orca?: OrcaConfig;
+  orca?: OrcaBootstrapConfig;
   profileDir?: string;
 }
 
@@ -50,10 +50,28 @@ export async function createBootstrapProfileConfig(
   return profile;
 }
 
-export function bootstrapOrcaConfig(kind: AgentKind | undefined, session: unknown): OrcaConfig | undefined {
-  if (kind === 'orca') return normalizeOrcaConfig({ session });
-  if (session !== undefined) throw new Error('--orca-session requires --agent orca.');
-  return undefined;
+export interface OrcaProfileCreateFlags {
+  dmOnly?: boolean;
+  allowUser?: readonly string[];
+}
+
+export function bootstrapOrcaConfig(
+  kind: AgentKind | undefined,
+  session: unknown,
+  { dmOnly, allowUser }: OrcaProfileCreateFlags = {},
+): OrcaBootstrapConfig | undefined {
+  if (kind !== 'orca') {
+    if (session !== undefined) throw new Error('--orca-session requires --agent orca.');
+    if (dmOnly) throw new Error('--dm-only requires --agent orca.');
+    if (allowUser !== undefined) throw new Error('--allow-user requires --agent orca.');
+    return undefined;
+  }
+  const orca = normalizeOrcaConfig({ session, dmOnly });
+  if (allowUser?.some(id => !/^ou_\S+$/u.test(id))) {
+    throw new Error('--allow-user requires a user open ID beginning with ou_.');
+  }
+  if (dmOnly || allowUser !== undefined) return { ...orca, allowedUsers: [...new Set(allowUser)] };
+  return orca;
 }
 
 export async function resolveBootstrapWorkspace(workspace: string): Promise<string> {
