@@ -1,6 +1,6 @@
 {
   "name": "lark-channel-bridge",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "private": true,
   "description": "Bridge Feishu/Lark with local Claude Code, Codex CLI or a dedicated Orca Home",
   "type": "module",

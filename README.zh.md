@@ -4,23 +4,23 @@
 
 ## 安装此分支
 
-**通过 GitHub Release 安装。** 从 [v0.8.0 发布页面](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/tag/v0.8.0)下载 [lark-channel-bridge-0.8.0.tgz](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.0/lark-channel-bridge-0.8.0.tgz)。预构建包需要 Node.js **≥20.12.0** 和 npm。在下载目录执行下面的命令。`./` 指向刚下载的本地文件，直接给 npm 同名包名会安装上游项目。
+**通过 GitHub Release 安装。** 从 [v0.8.1 发布页面](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/tag/v0.8.1)下载 [lark-channel-bridge-0.8.1.tgz](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.1/lark-channel-bridge-0.8.1.tgz)。预构建包需要 Node.js **≥20.12.0** 和 npm。在下载目录执行下面的命令。`./` 指向刚下载的本地文件，直接给 npm 同名包名会安装上游项目。
 
 ```sh
-npm install --global ./lark-channel-bridge-0.8.0.tgz
+npm install --global ./lark-channel-bridge-0.8.1.tgz
 lark-channel-bridge --version
 lark-channel-bridge --help
 ```
 
-**从源码安装。** 需要 Git、npm、**pnpm 10.33.0**，以及 **20.19.0 起的 Node 20.x 或 ≥22.12.0**（Vite 8 要求）。缺少 pnpm 时可执行 `npm install --global pnpm@10.33.0`。以下命令检出 0.8.0 发布标签，构建并安装生成的本地压缩包。
+**从源码安装。** 需要 Git、npm、**pnpm 10.33.0**，以及 **20.19.0 起的 Node 20.x 或 ≥22.12.0**（Vite 8 要求）。缺少 pnpm 时可执行 `npm install --global pnpm@10.33.0`。以下命令检出 0.8.1 发布标签，构建并安装生成的本地压缩包。
 
 ```sh
-git clone --branch v0.8.0 https://github.com/Donghao-Zhao/lark-coding-agent-bridge.git
+git clone --branch v0.8.1 https://github.com/Donghao-Zhao/lark-coding-agent-bridge.git
 cd lark-coding-agent-bridge
 pnpm install --frozen-lockfile
 pnpm build
 npm pack
-npm install --global ./lark-channel-bridge-0.8.0.tgz
+npm install --global ./lark-channel-bridge-0.8.1.tgz
 lark-channel-bridge --version
 ```
 
@@ -41,7 +41,7 @@ lark-channel-bridge --version
 2. 在本机选择已有的**结构化、非群组 Home**。先在其中完成一轮对话，再将它专用于此 bridge。复制它的 `orca_session_id:…` 地址。bridge 调用本地 CLI 的 `agent send`、`agent wait`、`agent read`，核对请求和答案后才回传。等待超时后，原任务可能仍在 Orca 中运行。
 3. 在应用后台启用机器人，配置长连接并订阅 `im.message.receive_v1`，给应用开通接收机器人私聊和以机器人身份回复的权限。发布应用版本，并把目标用户纳入可用范围。获取该用户**在此 App ID 下**的 `open_id`，例如该应用收到的消息事件中的 `sender.sender_id.open_id`。App Secret 校验成功只说明应用能获取租户令牌。
 
-先用 `lark-channel-bridge profile create --help` 查看是否包含下面两个访问控制参数。若缺少，请使用下方的手工配置步骤。0.8.0 中可用以下命令在终端创建个人 profile。把引号中的占位值换成 Home 地址、App ID 和发送者的 `open_id`，按隐藏输入提示填写 App Secret。Lark 国际版应用需加 `--tenant lark`。这两个参数属于 `profile create`。`--allow-user` 接受 `ou_` 开头的 ID，可以重复填写。仅加 `--allow-user` 时仍使用常规访问规则，同时开启 `--dm-only` 才会严格限定名单。
+先用 `lark-channel-bridge profile create --help` 查看是否包含下面两个访问控制参数。若缺少，请使用下方的手工配置步骤。0.8.1 中可用以下命令在终端创建个人 profile。把引号中的占位值换成 Home 地址、App ID 和发送者的 `open_id`，按隐藏输入提示填写 App Secret。Lark 国际版应用需加 `--tenant lark`。这两个参数属于 `profile create`。`--allow-user` 接受 `ou_` 开头的 ID，可以重复填写。仅加 `--allow-user` 时仍使用常规访问规则，同时开启 `--dm-only` 才会严格限定名单。
 
 ```sh
 lark-channel-bridge profile create orca --agent orca --orca-session 'orca_session_id:<home-id>' --app-id '<app-id>' --dm-only --allow-user 'ou_<sender-id>'

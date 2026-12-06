@@ -4,10 +4,10 @@ Feishu / Lark bots for local Claude Code, Codex CLI, or a dedicated Orca Home. [
 
 ## Install this fork
 
-**GitHub Release.** From the [v0.8.0 release](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/tag/v0.8.0), download [lark-channel-bridge-0.8.0.tgz](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.0/lark-channel-bridge-0.8.0.tgz). In the download directory, run the following with Node.js **≥20.12.0** and npm. The `./` selects the downloaded file. The bare npm package name resolves to the upstream project.
+**GitHub Release.** From the [v0.8.1 release](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/tag/v0.8.1), download [lark-channel-bridge-0.8.1.tgz](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.1/lark-channel-bridge-0.8.1.tgz). In the download directory, run the following with Node.js **≥20.12.0** and npm. The `./` selects the downloaded file. The bare npm package name resolves to the upstream project.
 
 ```sh
-npm install --global ./lark-channel-bridge-0.8.0.tgz
+npm install --global ./lark-channel-bridge-0.8.1.tgz
 lark-channel-bridge --version
 lark-channel-bridge --help
 ```
@@ -15,12 +15,12 @@ lark-channel-bridge --help
 **From source.** Use Git, npm, **pnpm 10.33.0** and Node **20.19.x or later in the 20.x line, or ≥22.12.0** (Vite 8). If pnpm is missing, install it with `npm install --global pnpm@10.33.0`. Clone the release tag, build it and install the resulting local archive.
 
 ```sh
-git clone --branch v0.8.0 https://github.com/Donghao-Zhao/lark-coding-agent-bridge.git
+git clone --branch v0.8.1 https://github.com/Donghao-Zhao/lark-coding-agent-bridge.git
 cd lark-coding-agent-bridge
 pnpm install --frozen-lockfile
 pnpm build
 npm pack
-npm install --global ./lark-channel-bridge-0.8.0.tgz
+npm install --global ./lark-channel-bridge-0.8.1.tgz
 lark-channel-bridge --version
 ```
 
@@ -41,7 +41,7 @@ Check the command on your PATH with `command -v lark-channel-bridge` (PowerShell
 2. Choose an existing **local, structured, non-group Home**. Complete one turn in it and reserve it for this bridge. Copy its `orca_session_id:…` address. The bridge uses the local CLI’s `agent send`, `agent wait` and `agent read` and checks the request and reply before delivery. A timeout can leave a turn running in Orca.
 3. In the app console, enable the bot, configure long-connection events for `im.message.receive_v1` and grant the app permission to receive DMs and reply as the bot. Publish the app version and make it available to the intended sender. Use the sender’s `open_id` **for this App ID**, for example `sender.sender_id.open_id` in the app’s received message event. A successful App Secret check only establishes that the app can obtain a tenant token.
 
-Check `lark-channel-bridge profile create --help` for the two access flags. If they are absent, use the manual setup below. For v0.8.0, create a personal profile in a terminal. Replace the three quoted placeholders and add `--tenant lark` for Lark global apps. Enter the App Secret at the hidden prompt. These flags belong to `profile create`. `--allow-user` takes an `ou_` ID and can be repeated. Only `--dm-only` makes the list exclusive.
+Check `lark-channel-bridge profile create --help` for the two access flags. If they are absent, use the manual setup below. For v0.8.1, create a personal profile in a terminal. Replace the three quoted placeholders and add `--tenant lark` for Lark global apps. Enter the App Secret at the hidden prompt. These flags belong to `profile create`. `--allow-user` takes an `ou_` ID and can be repeated. Only `--dm-only` makes the list exclusive.
 
 ```sh
 lark-channel-bridge profile create orca --agent orca --orca-session 'orca_session_id:<home-id>' --app-id '<app-id>' --dm-only --allow-user 'ou_<sender-id>'
