@@ -1,5 +1,6 @@
 import { Command } from 'commander';
 import pkg from '../../package.json';
+import { sendOrcaText } from '../agent/orca/send';
 import { formatAgentPreflightDiagnostic, getAgentPreflightDiagnostic } from '../agent/preflight';
 import { runMigrate } from './commands/migrate';
 import { runKillCli, runPs } from './commands/ps';
@@ -34,6 +35,16 @@ program
   .version(pkg.version, '-v, --version');
 
 // === process-level commands (work directly on bridge processes) ===
+
+program
+  .command('orca-send')
+  .description('Send text to a local Orca chat and print its acceptance receipt')
+  .requiredOption('--session <address>', 'explicit orca_session_id:<id> of a non-group chat')
+  .requiredOption('--text <text>', 'message text')
+  .allowExcessArguments(false)
+  .action(async (opts: { session: string; text: string }) => {
+    console.log(JSON.stringify(await sendOrcaText(opts.session, opts.text)));
+  });
 
 program
   .command('run')
@@ -259,6 +270,12 @@ secrets
     await runSecretsRemove(opts.appId, { profile: opts.profile });
   });
 
+if (process.argv[2] === 'orca-send') {
+  // Let --text consume even a root option like --version. Parser errors can contain raw argv.
+  program.enablePositionalOptions().configureOutput({
+    outputError: (_message, write) => write('Invalid orca-send arguments. See orca-send --help.\n'),
+  });
+}
 program.parseAsync(process.argv).catch((err: unknown) => {
   const diagnostic = getAgentPreflightDiagnostic(err);
   if (diagnostic) {

@@ -1,0 +1,99 @@
+import { execFile, type ExecFileException } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const executeFile = promisify(execFile);
+// Orca session-address grammar, excluding group sessions and reserved process handles.
+const sessionAddress = /^orca_session_id:((?!bot-group-|term_|structworker_)[A-Za-z0-9_-]{8,128})$/;
+const unknownOutcomes = new Set(['runtime_timeout', 'runtime_unavailable', 'operation_unknown']);
+
+function isRequestId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+interface OrcaResponse {
+  ok?: unknown;
+  result?: {
+    status?: unknown;
+    receipt?: { kind?: unknown; orcaSessionId?: unknown; requestId?: unknown; delivery?: unknown };
+  };
+  error?: { code?: unknown; data?: { orchestrationRequestId?: unknown } };
+}
+
+function parseResponse(stdout?: string): OrcaResponse | undefined {
+  if (!stdout) return;
+  try {
+    return JSON.parse(stdout);
+  } catch {
+    return undefined;
+  }
+}
+
+function sendFailure(error: ExecFileException & { stdout?: string }): Error {
+  // execFile's own message contains argv and stderr. Only surface known-safe fields.
+  if (error.code === 'ENOENT' || error.code === 'EACCES') {
+    return new Error(`Cannot start the local Orca CLI (${error.code}).`);
+  }
+  if (error.killed && error.signal === 'SIGKILL' && !error.code) {
+    return new Error('Orca send timed out. Send outcome unknown.');
+  }
+  if (typeof error.code === 'number') {
+    const response = parseResponse(error.stdout);
+    const failure = response?.error;
+    const id = failure?.data?.orchestrationRequestId;
+    if (response?.ok === false && typeof failure?.code === 'string' && unknownOutcomes.has(failure.code)) {
+      return new Error(isRequestId(id) ? `Orca send outcome unknown (request ID ${id}).` : 'Orca send outcome unknown.');
+    }
+    return new Error(`Orca CLI exited with code ${error.code}. Acceptance unconfirmed.`);
+  }
+  return new Error('Orca CLI failed. Send outcome unknown.');
+}
+
+export interface OrcaSendAccepted {
+  status: 'accepted';
+  receipt: {
+    kind: 'chat';
+    orcaSessionId: string;
+    requestId: string;
+    delivery: 'admitted_queued' | 'admitted_submitted';
+  };
+}
+
+export async function sendOrcaText(
+  session: string,
+  text: string,
+  timeoutMs = 65_000,
+): Promise<OrcaSendAccepted> {
+  const id = sessionAddress.exec(session)?.[1];
+  if (!id) throw new Error('Expected an explicit, non-group Orca session address.');
+  if (typeof text !== 'string' || !text.length || text.includes('\0')) {
+    throw new Error('Orca message text must be nonempty and contain no NUL.');
+  }
+
+  // Orca splits --flag=value at the first "=". Even "--help" stays in the text value.
+  const args = ['agent', 'send', `--id=${session}`, `--text=${text}`, '--environment=local', '--json'];
+  let response: OrcaResponse | undefined;
+  try {
+    const { stdout } = await executeFile(process.env.ORCA_CLI_COMMAND || 'orca', args, {
+      shell: false,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+    });
+    response = parseResponse(stdout);
+  } catch (error) {
+    throw sendFailure(error as ExecFileException & { stdout?: string });
+  }
+
+  const receipt = response?.result?.receipt;
+  if (
+    response?.ok !== true || response.result?.status !== 'accepted' ||
+    receipt?.kind !== 'chat' || receipt.orcaSessionId !== id || !isRequestId(receipt.requestId) ||
+    (receipt.delivery !== 'admitted_queued' && receipt.delivery !== 'admitted_submitted')
+  ) {
+    throw new Error('Missing or invalid Orca acceptance receipt for the requested session. Send outcome unknown.');
+  }
+  return {
+    status: 'accepted',
+    receipt: { kind: 'chat', orcaSessionId: id, requestId: receipt.requestId, delivery: receipt.delivery },
+  };
+}
