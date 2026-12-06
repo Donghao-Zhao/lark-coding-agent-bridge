@@ -1,5 +1,6 @@
 import { Command } from 'commander';
 import pkg from '../../package.json';
+import { askOrcaText } from '../agent/orca/ask';
 import { sendOrcaText } from '../agent/orca/send';
 import { formatAgentPreflightDiagnostic, getAgentPreflightDiagnostic } from '../agent/preflight';
 import { runMigrate } from './commands/migrate';
@@ -44,6 +45,26 @@ program
   .allowExcessArguments(false)
   .action(async (opts: { session: string; text: string }) => {
     console.log(JSON.stringify(await sendOrcaText(opts.session, opts.text)));
+  });
+
+program
+  .command('orca-ask')
+  .description('Ask a dedicated local Orca Home chat and print its verified answer')
+  .requiredOption('--session <address>', 'explicit orca_session_id:<id> of the dedicated Home chat')
+  .requiredOption('--text <text>', 'question text')
+  .option('--timeout-ms <milliseconds>', 'total time budget (default 120000)')
+  .allowExcessArguments(false)
+  .addHelpText('after', [
+    '',
+    'Use a dedicated Home with a completed turn. The owner must keep other writers out.',
+    'Success prints JSON with answer, requestId and orcaSessionId. An incomplete or ambiguous read exits 1.',
+    'A deadline stops local waiting. Check the original request ID with agent wait before another send.',
+    'An unresolved ask keeps ~/.lark-channel/registry/locks/orca-ask/<bare-session-id>.lock.',
+    'Remove that empty directory manually only after verifying the prior bridge process and request have ended.',
+  ].join('\n'))
+  .action(async (opts: { session: string; text: string; timeoutMs?: string }) => {
+    console.log(JSON.stringify(await askOrcaText(opts.session, opts.text,
+      opts.timeoutMs === undefined ? undefined : Number(opts.timeoutMs))));
   });
 
 program
@@ -270,10 +291,11 @@ secrets
     await runSecretsRemove(opts.appId, { profile: opts.profile });
   });
 
-if (process.argv[2] === 'orca-send') {
+const orcaCommand = process.argv[2];
+if (orcaCommand === 'orca-send' || orcaCommand === 'orca-ask') {
   // Let --text consume even a root option like --version. Parser errors can contain raw argv.
   program.enablePositionalOptions().configureOutput({
-    outputError: (_message, write) => write('Invalid orca-send arguments. See orca-send --help.\n'),
+    outputError: (_message, write) => write(`Invalid ${orcaCommand} arguments. See ${orcaCommand} --help.\n`),
   });
 }
 program.parseAsync(process.argv).catch((err: unknown) => {

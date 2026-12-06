@@ -1,0 +1,205 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { access, copyFile, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { build } from 'tsup';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
+
+const cwd = process.cwd();
+const business = '--environment=remote\n \t" `echo x` $(echo x) & | ;  ';
+const answer = '  固态\n\n\t第二行\r\n   ';
+const history = [{ kind: 'message', role: 'user', text: 'previous question' },
+  { kind: 'message', role: 'assistant', text: 'previous answer' }];
+let dir: string;
+let out: string;
+let id: string;
+const session = () => 'orca_session_id:' + id;
+
+beforeAll(async () => {
+  out = await mkdtemp(join(cwd, 'node_modules', '.bridge-orca-ask-'));
+  await build({ entry: { bridge: 'src/cli/index.ts' }, config: false, outDir: out, format: ['esm'],
+    outExtension: () => ({ js: '.mjs' }), loader: { '.html': 'text' }, silent: true });
+});
+afterAll(() => rm(out, { recursive: true, force: true }));
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'bridge-orca-ask-'));
+  id = randomUUID();
+  await copyFile(join(cwd, 'tests/fixtures/orca-ask-agent.cjs'), join(dir, 'agent'));
+  await writeFile(join(dir, 'calls.jsonl'), '');
+});
+afterEach(() => rm(dir, { recursive: true, force: true }));
+
+async function setup(scenario: string, entries: Array<typeof history[number] & { shortened?: boolean }> = history) {
+  await writeFile(join(dir, 'case.json'), JSON.stringify({ scenario, answer, history: entries, session: session() }));
+}
+function run(args = ['--session', session(), '--text', business], channelHome = 'bridge-state', cli = process.execPath) {
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LARK_CHANNEL_HOME: join(dir, channelHome),
+    ORCA_CLI_COMMAND: cli, ORCA_ENVIRONMENT: 'other-host' };
+  return new Promise<{ code: number | string | undefined; stdout: string; stderr: string }>(resolve => {
+    execFile(process.execPath, [join(out, 'bridge.mjs'), 'orca-ask', ...args],
+      { cwd: dir, env, encoding: 'utf8', timeout: 10_000 }, (error, stdout, stderr) => {
+        resolve({ code: error ? error.code ?? undefined : 0, stdout, stderr });
+      });
+  });
+}
+async function calls(): Promise<{ verb: string; args: string[] }[]> {
+  const log = await readFile(join(dir, 'calls.jsonl'), 'utf8');
+  return log.trimEnd().split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+function expectRefusal(result: Awaited<ReturnType<typeof run>>) {
+  expect(result.code).toBe(1);
+  expect(result.stdout).toBe('');
+  expect(result.stderr).not.toContain(business);
+  expect(result.stderr).not.toContain(answer);
+  expect(result.stderr).not.toContain('synthetic private child diagnostic');
+}
+
+it('returns the full answer twice for identical input, independently binding each send and its wait', async () => {
+  await setup('normal');
+  const nonces: string[] = [];
+  const ids: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const result = await run();
+    expect(result.code).toBe(0);
+    const receipt = JSON.parse(await readFile(join(dir, 'receipt.json'), 'utf8'));
+    expect(JSON.parse(result.stdout)).toEqual({ answer, requestId: receipt.requestId, orcaSessionId: id });
+    const last = (await calls()).slice(-4);
+    expect(last.map(x => x.verb)).toEqual(['read', 'send', 'wait', 'read']);
+    expect(last[2]?.args[0]).toBe(receipt.requestId);
+    const textArg = last[1]?.args.find(arg => arg.startsWith('--text='));
+    expect(textArg).toContain(business);
+    const nonce = textArg?.match(/\[bridge-reply ([0-9a-f-]{36})\]/)?.[1];
+    expect(nonce).toBeTruthy();
+    nonces.push(nonce!);
+    ids.push(receipt.requestId);
+  }
+  expect(new Set(nonces).size).toBe(2);
+  expect(new Set(ids).size).toBe(2);
+});
+
+it('uses the retained boundary even when read limited the old history', async () => {
+  const entries = Array.from({ length: 120 }, (_, i) => ({ ...history[i % 2]!, text: 'old ' + i }));
+  await setup('normal', entries);
+  const result = await run();
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout).answer).toBe(answer);
+});
+
+it('preserves the answer with explicit complete flags and a shortened entry confined to old history', async () => {
+  await setup('valid false flags', [{ ...history[0]!, shortened: true }, history[1]!]);
+  const result = await run();
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout).answer).toBe(answer);
+});
+
+it.each(['late B', 'interposed', 'before own user', 'duplicate user', 'extra candidate', 'duplicate frame',
+  'nested stale frame', 'wrong frame', 'trailing text', 'missing close', 'partial body', 'partial user',
+  'edited user', 'no assistant', 'lost baseline', 'replaced baseline', 'replayed baseline', 'stale nonce',
+  'pending approval', 'after working', 'read session', 'read runtime', 'absent meta', 'with tools', 'empty answer',
+  'blank answer',
+])('withholds the answer on an ambiguous or incomplete read: %s', async scenario => {
+  await setup(scenario);
+  expectRefusal(await run());
+  expect((await calls()).map(x => x.verb)).toEqual(['read', 'send', 'wait', 'read']);
+});
+
+it.each(['terminal', 'wrong source', 'missing state', 'missing limited', 'invalid entries', 'invalid role'])(
+  'rejects the %s baseline before sending', async scenario => {
+    await setup(scenario);
+    expectRefusal(await run());
+    expect((await calls()).map(x => x.verb)).toEqual(['read']);
+    await setup('normal');
+    expect((await run()).code).toBe(0);
+  });
+
+it.each(['send runtime', 'send unknown', 'wait runtime', 'wait session', 'wait id',
+  'fenced', 'unproven', 'permission', 'unknown outcome', 'unrecognized timeout', 'nonzero done'])(
+  'requires a matching successful own wait: %s', async scenario => {
+    await setup(scenario);
+    expectRefusal(await run());
+    const verbs = (await calls()).map(x => x.verb);
+    expect(verbs).toEqual(scenario.startsWith('send ') ? ['read', 'send'] : ['read', 'send', 'wait']);
+    expectRefusal(await run());
+    expect((await calls()).map(x => x.verb)).toEqual(verbs);
+  });
+
+it.each(['shared', 'failure', 'cancellation', 'refused'])(
+  'withholds delivery and releases the Home after confirmed terminal status %s', async scenario => {
+    await setup(scenario);
+    expectRefusal(await run());
+    expect((await calls()).map(x => x.verb)).toEqual(['read', 'send', 'wait']);
+    await setup('normal');
+    expect((await run()).code).toBe(0);
+  });
+
+it('releases the Home after a verified pre-admission Orca refusal', async () => {
+  await setup('send refused');
+  expectRefusal(await run());
+  expect((await calls()).map(x => x.verb)).toEqual(['read', 'send']);
+  await setup('normal');
+  expect((await run()).code).toBe(0);
+});
+
+it.skipIf(process.platform === 'win32')('releases the Home if the send executable disappeared after read', async () => {
+  await setup('missing CLI at send');
+  const disposableCli = join(dir, 'orca');
+  await symlink(process.execPath, disposableCli);
+  expectRefusal(await run(undefined, undefined, disposableCli));
+  expect((await calls()).map(x => x.verb)).toEqual(['read']);
+  await setup('normal');
+  expect((await run()).code).toBe(0);
+});
+
+it('continues a timed-out wait on its original request', async () => {
+  await setup('timeout once');
+  const result = await run();
+  expect(result.code).toBe(0);
+  const log = await calls();
+  expect(log.map(x => x.verb)).toEqual(['read', 'send', 'wait', 'wait', 'read']);
+  const { requestId } = JSON.parse(result.stdout);
+  expect(log.filter(x => x.verb === 'wait').map(x => x.args[0])).toEqual([requestId, requestId]);
+});
+
+it('stops at the total deadline and fences even a fresh process from sending again', async () => {
+  await setup('deadline');
+  const result = await run(['--session', session(), '--text', business, '--timeout-ms', '1500']);
+  expectRefusal(result);
+  const log = await calls();
+  const { requestId } = JSON.parse(await readFile(join(dir, 'receipt.json'), 'utf8'));
+  expect(result.stderr).toContain(requestId);
+  expect(log.filter(x => x.verb === 'wait').length).toBeGreaterThan(0);
+  expect(log.filter(x => x.verb === 'wait').every(x => x.args[0] === requestId)).toBe(true);
+  expect(log.filter(x => x.verb === 'send')).toHaveLength(1);
+  expectRefusal(await run());
+  expectRefusal(await run(['--session', session(), '--text', 'another question'], 'another-profile-root'));
+  expect(await calls()).toEqual(log);
+});
+
+it('refuses a second CLI process while the first holds the same Home', async () => {
+  await setup('hold');
+  const first = run();
+  try {
+    await expect.poll(async () => access(join(dir, 'waiting')).then(() => true, () => false),
+      { timeout: 2500 }).toBe(true);
+    const second = await run(undefined, 'another-profile-root');
+    expectRefusal(second);
+    expect(second.stderr).toMatch(/busy|locked/i);
+  } finally {
+    await writeFile(join(dir, 'resume'), '');
+    expect((await first).code).toBe(0);
+  }
+  expect((await calls()).filter(x => x.verb === 'send')).toHaveLength(1);
+});
+
+it('keeps global-looking text as data and parser errors private', async () => {
+  await setup('normal');
+  const result = await run(['--session', session(), '--text', '--version']);
+  expect(JSON.parse(result.stdout).answer).toBe(answer);
+  const invalid = await run(['--unknown=' + business, '--text', business]);
+  expectRefusal(invalid);
+  expect(invalid.stderr).not.toContain('--environment=remote');
+  expectRefusal(await run(['--session', session(), '--text', business, '--timeout-ms=NaN']));
+  expect((await calls()).filter(x => x.verb === 'send')).toHaveLength(1);
+});
