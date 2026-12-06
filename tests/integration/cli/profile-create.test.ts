@@ -32,6 +32,20 @@ afterEach(async () => {
 });
 
 describe('profile create command', () => {
+  it('keeps a sibling provider when adding a profile with an encrypted app secret', async () => {
+    const root = await makeRoot();
+    await writeProfiles(root, 'existing', ['existing']);
+    const path = join(root, 'config.json');
+    const original = JSON.parse(await readFile(path, 'utf8')) as RootConfig;
+    original.secrets = { providers: { bridge: { source: 'file', path: '/configured/provider' } } };
+    await writeJson(path, original);
+    await runProfileCreate('second', { rootDir: root, agent: 'claude', workspace: root,
+      appId: 'cli_second', appSecret: 'synthetic', tenant: 'feishu' });
+    const saved = (await loadRootConfig(path))!;
+    expect(saved.secrets).toEqual(original.secrets);
+    expect(saved.profiles.second?.secrets?.providers?.bridge?.source).toBe('exec');
+  });
+
   it('creates a DM-only profile from repeated --allow-user arguments', async () => {
     const root = await makeRoot();
     let program!: Command;

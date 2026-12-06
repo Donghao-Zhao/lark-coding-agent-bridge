@@ -272,9 +272,6 @@ async function bootstrapProfileIntoExistingRoot(args: {
   });
   const nextRoot: RootConfig = {
     ...rootConfig,
-    ...(rootConfig.secrets ?? encrypted.secrets
-      ? { secrets: rootConfig.secrets ?? encrypted.secrets }
-      : {}),
     profiles: {
       ...rootConfig.profiles,
       [profile]: {
@@ -283,6 +280,8 @@ async function bootstrapProfileIntoExistingRoot(args: {
       },
     },
   };
+  const storedProfile = nextRoot.profiles[profile]!;
+  applyKeystoreProviders(nextRoot, storedProfile, encrypted);
   await saveRootConfig(markPermissionDefaultsMigration(nextRoot, profile), configPath);
   console.log(`配置已保存到 ${configPath}\n`);
   return {
@@ -565,26 +564,30 @@ export async function materializeEnvSecretForService(
       await resolveAppSecret(cfg, appPaths),
       appPaths,
     );
-    const incoming = encrypted.secrets?.providers ?? {};
-    const sharedProviders = { ...root?.secrets?.providers };
-    let needsLocalSecrets = !root || target.secrets !== undefined;
-    for (const [name, provider] of Object.entries(incoming)) {
-      if (!Object.hasOwn(sharedProviders, name)) {
-        sharedProviders[name] = provider;
-      } else if (!isDeepStrictEqual(sharedProviders[name], provider)) {
-        needsLocalSecrets = true;
-      }
-    }
-
     target.accounts.app.secret = encrypted.accounts.app.secret;
-    if (root) root.secrets = { ...root.secrets, providers: sharedProviders };
-    if (needsLocalSecrets) {
-      // Local secrets replace the entire shared block, including its defaults.
-      target.secrets = { ...cfg.secrets, providers: { ...cfg.secrets?.providers, ...incoming } };
-    }
+    applyKeystoreProviders(root, target, encrypted);
     await writeFileAtomic(configPath, `${JSON.stringify(stored, null, 2)}\n`, { mode: 0o600 });
     return true;
   });
+}
+
+function applyKeystoreProviders(root: RootConfig | undefined, target: Pick<AppConfig, 'secrets'>, encrypted: AppConfig): void {
+  const incoming = encrypted.secrets?.providers;
+  if (!incoming) return;
+  const effective = target.secrets ?? root?.secrets;
+  const sharedProviders = { ...root?.secrets?.providers };
+  let needsLocalSecrets = !root || target.secrets !== undefined;
+  for (const [name, provider] of Object.entries(incoming)) {
+    if (!Object.hasOwn(sharedProviders, name)) {
+      sharedProviders[name] = provider;
+    } else if (!isDeepStrictEqual(sharedProviders[name], provider)) {
+      needsLocalSecrets = true;
+    }
+  }
+  if (root) root.secrets = { ...root.secrets, providers: sharedProviders };
+  if (needsLocalSecrets) {
+    target.secrets = { ...effective, providers: { ...effective?.providers, ...incoming } };
+  }
 }
 
 function formatAmbiguousAgentSelectionError(
@@ -656,11 +659,8 @@ async function maybeMigrateRootPlaintextSecret(
   const encrypted = await encryptedConfigForProfile(cfg, appPaths);
   const profileConfig = rootConfig.profiles[profile];
   if (!profileConfig) throw new Error(`profile not found: ${profile}`);
-  rootConfig.profiles[profile] = {
-    ...profileConfig,
-    accounts: encrypted.accounts,
-  };
-  if (encrypted.secrets) rootConfig.secrets = encrypted.secrets;
+  profileConfig.accounts = encrypted.accounts;
+  applyKeystoreProviders(rootConfig, profileConfig, encrypted);
   await saveRootConfig(rootConfig, configPath);
   return runtimeProfileConfig(rootConfig, profile);
 }
