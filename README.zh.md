@@ -1,39 +1,69 @@
 # lark-channel-bridge
 
-把飞书 / Lark 消息和本地 Claude Code 或 Codex CLI 打通的轻量 bot。用一条命令启动，扫码绑定 PersonalAgent 应用，然后在飞书里和本机编程助手对话，让它读图、处理文件、改代码。
+用飞书 / Lark 与本机 Claude Code、Codex CLI 或一个指定的 Orca Home 对话。[English README](./README.md)
 
-[English README](./README.md)
+## 安装此分支
 
-关于能实现的效果，详情可以阅读[飞书文档](https://larkcommunity.feishu.cn/docx/OaRIdFIRFoLM3xxTmKwcetHqn5e)
+**通过 GitHub Release 安装。** 从 [v0.8.0 发布页面](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/tag/v0.8.0)下载 [lark-channel-bridge-0.8.0.tgz](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.0/lark-channel-bridge-0.8.0.tgz)。预构建包需要 Node.js **≥20.12.0** 和 npm。在下载目录执行下面的命令。`./` 指向刚下载的本地文件，直接给 npm 同名包名会安装上游项目。
 
-## 主要功能
-
-- 在飞书私聊直接发消息，或在群里 `@bot`，把任务转给本机 Claude Code / Codex CLI。
-- **流式卡片**：文本回复和工具调用实时更新在同一张卡片上。
-- **COT 过程消息**：可选先发一条过程消息展示 agent 的阶段性文本和工具调用，再单独发送最终答案。
-- **会话延续**：每个聊天、话题或文档评论有自己的会话，不会互相串。
-- **排队与消息合并**：短时间连续发送的消息会合并处理；任务运行中收到的普通消息会排队到下一轮，`/new`、`/cd`、`/ws use`、`/stop` 这类命令可以中断当前任务。
-- **多工作空间**：用 `/cd` 切换当前项目，用 `/ws` 保存和复用常用项目目录。
-- **图片 / 文件**：直接发给 bot，bridge 下载到本地后交给本机 agent 处理。
-- **卡片按钮**：`/help`、`/ws list`、`/status` 返回可点击的交互卡片。
-
-## 前置条件
-
-- Node.js **>= 20.12.0**
-- 本机至少安装并登录一个 agent：
-  - Claude Code：`claude`，安装说明：https://docs.anthropic.com/en/docs/claude-code/quickstart
-  - Codex CLI：`codex`，安装说明：https://developers.openai.com/codex/cli
-- 一个飞书 / Lark PersonalAgent 应用。首次启动的扫码向导可以帮你创建并绑定。
-
-## 安装
-
-```bash
-npm i -g lark-channel-bridge
-# 或
-pnpm add -g lark-channel-bridge
+```sh
+npm install --global ./lark-channel-bridge-0.8.0.tgz
+lark-channel-bridge --version
+lark-channel-bridge --help
 ```
 
-## 首次启动
+**从源码安装。** 需要 Git、npm、**pnpm 10.33.0**，以及 **20.19.0 起的 Node 20.x 或 ≥22.12.0**（Vite 8 要求）。缺少 pnpm 时可执行 `npm install --global pnpm@10.33.0`。以下命令检出 0.8.0 发布标签，构建并安装生成的本地压缩包。
+
+```sh
+git clone --branch v0.8.0 https://github.com/Donghao-Zhao/lark-coding-agent-bridge.git
+cd lark-coding-agent-bridge
+pnpm install --frozen-lockfile
+pnpm build
+npm pack
+npm install --global ./lark-channel-bridge-0.8.0.tgz
+lark-channel-bridge --version
+```
+
+用 `command -v lark-channel-bridge` 查看 PATH 中的命令路径（PowerShell 用 `Get-Command lark-channel-bridge`）。升级时从[此分支的 Releases](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases)下载并安装目标版本的压缩包，再重启使用它的服务。
+
+## 选择后端
+
+| | Claude Code / Codex CLI | Orca |
+|---|---|---|
+| 本机 agent | 安装并登录 [Claude Code](https://docs.anthropic.com/en/docs/claude-code/quickstart) 或 [Codex CLI](https://developers.openai.com/codex/cli)。 | 在本机运行 Orca，准备一个专用的结构化 Home 聊天，确保 bridge 的 PATH 能找到 Orca CLI。 |
+| 会话 | 每个聊天、话题或文档评论线程有独立会话。 | 同一 profile 放行的消息都进入同一个固定 Home，共用其历史、模型、工作目录和权限。 |
+| 输入与回复 | 支持私聊、群内 @、附件和文档评论，可使用流式卡片、过程消息和交互命令。 | 支持普通 IM 文本，bridge 验证 Home 的答案后回复原消息。仅私聊模式忽略所有群消息。 |
+| 操作 | 短时间内的连续消息可合并，运行时可排队，用 `/cd` 或 `/ws` 切换项目，并在聊天中管理任务。 | 在 Orca 中管理 Home。斜杠命令、卡片、附件和文档评论均不能操控 Home。 |
+
+## 连接 Orca Home
+
+1. 自选一个 profile 名称（下文用 `orca`）并为它准备独立的飞书 / Lark 机器人 App ID。多个 profile 可以共用一个 `LARK_CHANNEL_HOME`，同时运行的每个 bot 应使用不同的 App ID。
+2. 在本机选择已有的**结构化、非群组 Home**。先在其中完成一轮对话，再将它专用于此 bridge。复制它的 `orca_session_id:…` 地址。bridge 调用本地 CLI 的 `agent send`、`agent wait`、`agent read`，核对请求和答案后才回传。等待超时后，原任务可能仍在 Orca 中运行。
+3. 在应用后台启用机器人，配置长连接并订阅 `im.message.receive_v1`，给应用开通接收机器人私聊和以机器人身份回复的权限。发布应用版本，并把目标用户纳入可用范围。获取该用户**在此 App ID 下**的 `open_id`，例如该应用收到的消息事件中的 `sender.sender_id.open_id`。App Secret 校验成功只说明应用能获取租户令牌。
+
+先用 `lark-channel-bridge profile create --help` 查看是否包含下面两个访问控制参数。若缺少，请使用下方的手工配置步骤。0.8.0 中可用以下命令在终端创建个人 profile。把引号中的占位值换成 Home 地址、App ID 和发送者的 `open_id`，按隐藏输入提示填写 App Secret。Lark 国际版应用需加 `--tenant lark`。这两个参数属于 `profile create`。`--allow-user` 接受 `ou_` 开头的 ID，可以重复填写。仅加 `--allow-user` 时仍使用常规访问规则，同时开启 `--dm-only` 才会严格限定名单。
+
+```sh
+lark-channel-bridge profile create orca --agent orca --orca-session 'orca_session_id:<home-id>' --app-id '<app-id>' --dm-only --allow-user 'ou_<sender-id>'
+lark-channel-bridge profile list
+lark-channel-bridge run --profile orca
+```
+
+用名单中的账号向 bot 私聊发送一条短文本。此模式下，应用 owner 和管理员也必须列入名单。bridge 会检查发送者 ID 类型和来源应用。已有一次飞书实测确认答案回复在发送者的原私聊消息下。你自己的应用仍需有正确的权限、事件订阅和可用范围。
+
+**已有 profile 或较早的开发版。** 查看 `lark-channel-bridge profile create --help`。若缺少这两个访问控制参数，创建命令只写到 `--app-id '<app-id>'`，创建后先不要启动。已有 profile 先停止对应运行实例。在 `~/.lark-channel/config.json`（或 `$LARK_CHANNEL_HOME/config.json`）的 `profiles.orca` 下只修改以下字段，`orca` 换成自选名称。
+
+| 字段 | 值 |
+|---|---|
+| `mode` | `"personal"` |
+| `orca.dmOnly` | `true`，保留 `orca.session` |
+| `access.allowedUsers` | `["ou_<sender-id>"]`，填目标发送者的 ID。空数组会拒绝全部私聊。 |
+
+保留其他 profile、凭据及原有文件权限（POSIX 下为 0600）。保存后显式启动该 profile。`profile create` 用于新建，第一个 profile 自动成为活动项，再添加其他 profile 会保留原有选择。
+
+## 首次启动 Claude Code 或 Codex CLI
+
+本地 agent 已安装并登录时，可在全新的状态根目录下启动前台向导。已有配置时，此命令运行当前选中的 profile。
 
 ```bash
 lark-channel-bridge run
@@ -61,25 +91,19 @@ Lark 国际版应用可加 `--tenant lark`。
 
 ## 后台运行
 
-`run` 适合首次配置和前台调试。确认 bot 能正常收发消息后，先用 `Ctrl-C` 停掉前台进程，再用系统服务常驻后台：
+`run` 适合首次配置和前台调试。确认 bot 能正常收发消息后，先用 `Ctrl-C` 停掉前台进程，再启动对应系统服务常驻后台。
 
-```bash
-lark-channel-bridge start
-lark-channel-bridge status
-lark-channel-bridge stop
+请将此分支全局安装到稳定路径。按 profile 注册的独立系统服务会记录 Node 和 CLI 路径，运行 `run --profile <name>`。对已配置的 profile，可执行以下命令。
+
+```sh
+lark-channel-bridge start --profile orca
+lark-channel-bridge status --profile orca
+lark-channel-bridge restart --profile orca
+lark-channel-bridge stop --profile orca
+lark-channel-bridge unregister --profile orca
 ```
 
-服务层命令必须先全局安装，不能直接用 `npx`。daemon 的 launchd plist / systemd unit / Windows 任务会记录 bridge CLI 的路径；如果这个路径来自 npm 临时缓存，缓存清掉后 daemon 就起不来。`run` 用 `npx` 单次启动没问题。
-
-服务层命令按 profile 注册，每个 profile 有独立服务：
-
-```bash
-lark-channel-bridge start [--profile <name>]
-lark-channel-bridge stop [--profile <name>]
-lark-channel-bridge restart [--profile <name>]
-lark-channel-bridge status [--profile <name>]
-lark-channel-bridge unregister [--profile <name>]
-```
+`stop` 同时禁用自动启动，`unregister` 移除服务注册并保留 profile 数据。可用 `lark-channel-bridge start --help` 查看服务参数。用 `start --web-ui` 安装**一个共享的 supervisor 服务**。服务启动时先拉起活动 profile，可通过 `lark-channel-bridge ui` 单独启停其中托管的其他 profile。`status --web-ui`、`restart --web-ui`、`stop --web-ui` 和 `unregister --web-ui` 作用于整个服务。显式 `--profile` 指向对应的独立系统服务。这四个命令省略两个选项时，如果活动 profile 没有独立服务定义、而 supervisor 已注册，就会转向 supervisor。
 
 平台映射：
 - **macOS**：launchd 用户代理 `ai.lark-channel-bridge.bot.<profile>`
@@ -90,7 +114,7 @@ daemon 日志在 `~/.lark-channel/profiles/<profile>/logs/daemon/`。
 
 ### 多 profile：分别运行 Claude 和 Codex
 
-默认情况下，bridge 使用当前激活的 profile；可以通过 `profile use <name>` 切换。每个 profile 会维护独立的应用凭据、会话、工作目录和日志。只有在需要同时连接多个 PersonalAgent 应用，或分别运行 Claude 和 Codex 时，才需要创建多个 profile：
+`profile use <name>` 同时写入状态根目录的 `active-profile` 文件和 `config.json` 的 `activeProfile` 字段。默认启动优先读前者，再回退到后者。显式传 `--profile <name>` 可以选择本次运行或独立服务，保留已有默认选择。每个 profile 会维护独立的应用凭据、会话、工作目录和日志。只有在需要同时连接多个 PersonalAgent 应用，或分别运行 Claude 和 Codex 时，才需要创建多个 profile：
 
 ```bash
 lark-channel-bridge start --profile claude --agent claude
@@ -109,8 +133,8 @@ lark-channel-bridge status --profile codex
 ### 宿主 CLI
 
 ```text
-lark-channel-bridge run [--profile <name>] [--agent claude|codex] [--workspace <path>] [-c <config>]
-lark-channel-bridge migrate [--profile <name>] [--agent claude|codex]
+lark-channel-bridge run [--profile <name>] [--agent claude|codex|orca] [--orca-session <address>] [--workspace <path>] [-c <config>]
+lark-channel-bridge migrate [--profile <name>] [--agent claude|codex|orca] [--orca-session <address>]
 lark-channel-bridge ps
 lark-channel-bridge kill <id|#>
 lark-channel-bridge --help
@@ -118,7 +142,7 @@ lark-channel-bridge --help
 
 `profile use <name>` 会切换后续默认启动使用的 profile。需要同时跑 Claude / Codex 两个 bot、连接多套 PersonalAgent 应用，或做脚本化部署时，再使用这些 profile 管理命令：
 
-```bash
+```text
 lark-channel-bridge profile create claude --agent claude
 lark-channel-bridge profile create codex --agent codex
 lark-channel-bridge profile list
@@ -133,7 +157,7 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 如果某个 profile 被建成了错误的 agent 类型，先 `stop` 或 `unregister --profile <name>` 清理对应后台服务，再 `profile remove <name>`，然后用正确的 `--agent` 重新创建。
 
-### 飞书内斜杠命令
+### Claude 和 Codex 的飞书内斜杠命令
 
 | 命令 | 作用 |
 |---|---|
@@ -161,7 +185,9 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 私聊不需要 @。群和话题群默认必须 `@bot`；`@all` 会被忽略。支持的云文档评论里 @bot 就会触发回复。
 
-## 回复展示与 COT
+## Claude 和 Codex 的回复展示与 COT
+
+Claude 和 Codex 升级后沿用根配置 `profiles.<name>.preferences` 下的已有设置。`threadGroupReplies` 为 `true` 时，普通群也会在触发任务的原消息线程内回复。`alwaysShowTyping` 为 `true` 时，各种 IM 回复模式（含卡片、COT）都会尝试在触发消息上添加 Typing 反应。两项均未设置时，已有话题继续在线程内回复，仅非卡片且关闭 COT 的运行会尝试添加此反应。
 
 `/config` 可以调整三类展示选项：
 
@@ -173,11 +199,11 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 ## lark-cli 身份策略
 
-每个 profile 都使用当前 profile 的 lark-cli 目录：`~/.lark-channel/profiles/<profile>/lark-cli`。agent 子进程会收到指向这个目录的 `LARKSUITE_CLI_CONFIG_DIR`，所以一个 profile 里的个人授权不会共享给另一个 profile。
+Orca 使用已有 Home 的工具环境，跳过 lark-cli 安装和绑定。Claude 和 Codex 使用当前 profile 的 lark-cli 目录：`~/.lark-channel/profiles/<profile>/lark-cli`。agent 子进程会收到指向这个目录的 `LARKSUITE_CLI_CONFIG_DIR`，所以一个 profile 里的个人授权不会共享给另一个 profile。
 
 默认策略是 `bot-only`：lark-cli 使用应用 / bot 身份，不访问个人资源。当用户为了日历、邮箱、云盘等个人资源完成授权后，当前 profile 可以切到 `user-default`，保留应用身份，同时允许已授权的用户身份。owner/admin 可以在 `/config` 查看或切换这个策略；`/status` 会用 `lark-cli: app` 或 `lark-cli: user-ready` 展示当前摘要。
 
-## 工作目录
+## Claude 和 Codex 的工作目录
 
 每个 profile 都可以有一个默认工作目录：`workspaces.default`。新建 profile 时可以传 `--workspace <path>` 作为初始目录；没传时 bridge 会创建一个 profile 托管的默认工作目录。
 
@@ -186,14 +212,14 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 ```json
 {
   "workspaces": {
-    "default": "/Users/me/.lark-channel-workspaces/claude/default"
+    "default": "/path/to/project"
   }
 }
 ```
 
 bridge 会检查所选目录存在、是目录，并且不是 `/`、Home 根、系统目录或临时目录根这类范围过大的位置。工作目录只是 agent run 的当前目录，不是文件系统 sandbox；agent 实际能访问哪些文件仍取决于本机 agent 进程及其权限模式。
 
-## 权限模式
+## Claude 和 Codex 的权限模式
 
 推荐给用户配置的是 `permissions.defaultAccess` 和 `permissions.maxAccess`。新 profile 默认两项都是 `full`，以保持 bridge 的本地工具、授权流程、文件写入等能力完整可用。如需收紧权限，可以改成 `workspace` 或 `read-only`；收紧后本地工具执行、登录 / 授权流程、文件写入等能力可能受限。
 
@@ -234,9 +260,13 @@ bridge 会检查所选目录存在、是目录，并且不是 `/`、Home 根、�
 | `~/.lark-channel/registry/processes.json` | 本机进程注册表 |
 | `~/.lark-channel/registry/locks/` | profile lock 和 app lock |
 
-设置 `LARK_CHANNEL_HOME=/path/to/state` 可以迁移整棵本地状态目录。`LARK_CHANNEL_LOG_DAYS` 可以调整日志保留天数。
+`LARK_CHANNEL_HOME` 指定 bridge 状态根目录。profile 托管的默认工作目录在同级的 `<root>-workspaces` 下。`LARK_CHANNEL_LOG_DAYS` 可以调整日志保留天数。
 
-## 访问控制
+**App Secret 存储。** 扫码注册或交互输入 App Secret 后，bridge 将密文和盐存入该 profile 的 `secrets.enc` 和 `.keystore.salt`（POSIX 权限 0600，密文使用 AES 加密）。对应的 `accounts.app.secret` 通过 `bridge` exec provider 引用 `app-<app-id>`。生成的 getter 会使用安装时的路径。`secrets set --profile <name> --app-id <id>` 可更新该密文条目，`secrets list --profile <name>` 仅列出 ID。解析器还支持 `${VAR_NAME}` 及 `env`、`file`、`exec` 结构化引用。
+
+**后台服务环境。** 系统服务定义记录安装时的 PATH 和 `LARK_CHANNEL_HOME`。确保该 PATH 能找到 `orca`，或在服务环境配置 `ORCA_CLI_COMMAND`。交互式 shell 中临时导出的变量不会自动保留。执行 `start` 时，bridge 会解析所选 profile 引用的环境变量 App Secret，并写入其加密存储。supervisor 托管的其他 profile 也需要在各自上线时能够解析自己的凭据。
+
+## Claude 和 Codex 个人 profile 的聊天访问控制
 
 **聊天访问默认是私有的：开箱即用时，只有"你"能在私聊和群聊里用这个 bot。** 这里的"你" = 创建 / 拥有这个飞书应用的人（也就是扫码把 bot 建起来的那位）。bot 会自动从飞书查出谁是应用 owner，所以**一个人用聊天入口完全不用配置**——你私聊它、在任意群里 @它都正常工作，其他人的聊天消息会被静默忽略（bot 不会回"你没权限"，免得暴露自己的存在）。云文档评论按文档权限生效，见下文。
 
@@ -291,25 +321,25 @@ bridge 会检查所选目录存在、是目录，并且不是 `/`、Home 根、�
 }
 ```
 
-`allowedUsers` / `admins` 填用户 `open_id`，`allowedChats` 填群 `chat_id`。手动找 ID 最简单的办法：让对方给 bot 发条消息（群里就 @ 它一下），然后看当前 profile 的日志：
+`allowedUsers` / `admins` 填用户 `open_id`，`allowedChats` 填群 `chat_id`。手动找 ID 最简单的办法：让对方给 bot 发条消息（群里就 @ 它一下），然后看对应 profile 的日志（下例为 `claude`）：
 
 ```bash
-grep '"event":"enter"' ~/.lark-channel/profiles/<profile>/logs/bridge-$(date +%Y%m%d).jsonl | tail -5
+grep '"event":"enter"' ~/.lark-channel/profiles/claude/logs/bridge-$(date +%Y%m%d).jsonl | tail -5
 ```
 
 每行都带 `chatId`（群 / 私聊 ID）和 `senderId`（用户 `open_id`）。手改完后**重启 bridge**，或在允许的 admin 上下文里发 `/reconnect` 让它生效。日常调整还是 `/invite` / `/config` 更省事，直接改文件主要用于部署脚本预填。
 
-## 云文档评论
+## Claude 和 Codex 的云文档评论
 
 云文档评论不再需要单独绑定工作目录或维护文档白名单。支持的文档评论里 @bot 后，bridge 会在同一个评论线程里回复。评论运行复用文档级 session key；没有记录过文档 cwd 时回退到用户 home 目录。
 
-## 常见问题
+## Claude 和 Codex 常见问题
 
 **bot 没反应 / agent 不回复**：通常是本机 `claude` 或 `codex` CLI 没登录，或者当前会话指向了不存在的工作目录。发 `/status` 看当前状态；`/new` 重开会话往往就好。
 
 **agent 子进程假死（卡片停在最后一帧不动）**：支持 idle 探活。agent 一段时间没输出就会被 SIGTERM kill，卡片末尾会标出自动终止原因。默认关闭。开启方式：`/config` 设全局值（分钟），或 `/timeout 10` 只对当前会话生效；`/timeout off` 关掉当前会话的探活；`/timeout default` 清掉会话覆盖，回退到全局设置。
 
-**图片发过去 agent 说看不到**：升级到最新版，0.1.0 之前的版本有文件名去重 bug。
+**图片发过去 agent 说看不到**：检查已安装版本，可使用此分支的 GitHub Release 压缩包升级。0.1.0 之前的版本有文件名去重 bug。
 
 ## 测试与 CI
 
@@ -330,7 +360,7 @@ pnpm build
 想接自己的监控时，用环境变量指向一个 default export（或导出 `createAdapter`）`AdapterFactory` 的模块：
 
 ```bash
-LARK_CHANNEL_TELEMETRY_MODULE=your-telemetry-package lark-channel-bridge start
+LARK_CHANNEL_TELEMETRY_MODULE=your-telemetry-package lark-channel-bridge run
 ```
 
 该模块会收到每一条 `log.*` 事件，以及错误 / 指标钩子，转发到任何你想要的地方。接口从包根导出：
@@ -349,7 +379,9 @@ export default createAdapter;
 
 模块不存在、工厂函数不合法、或者 adapter 抛错，都会降级为空操作——遥测永远不会阻止 bridge 启动，也不会打断日志。
 
-## 许可
+## 上游与许可
+
+本项目基于 [zarazhangrui/lark-coding-agent-bridge](https://github.com/zarazhangrui/lark-coding-agent-bridge)。原项目的[产品使用说明](https://larkcommunity.feishu.cn/docx/OaRIdFIRFoLM3xxTmKwcetHqn5e)介绍了 Claude / Codex 工作流。
 
 [MIT](./LICENSE)
 

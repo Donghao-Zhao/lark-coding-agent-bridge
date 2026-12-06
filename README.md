@@ -1,39 +1,69 @@
 # lark-channel-bridge
 
-A lightweight bot that bridges Feishu / Lark messenger with your local Claude Code or Codex CLI. Run one command, scan a QR code to bind a PersonalAgent app, and talk to your local coding agent from chat.
+Feishu / Lark bots for local Claude Code, Codex CLI, or a dedicated Orca Home. [中文 README](./README.zh.md)
 
-[中文 README](./README.zh.md)
+## Install this fork
 
-For a product walkthrough, see the [Feishu document](https://larkcommunity.feishu.cn/docx/OaRIdFIRFoLM3xxTmKwcetHqn5e).
+**GitHub Release.** From the [v0.8.0 release](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/tag/v0.8.0), download [lark-channel-bridge-0.8.0.tgz](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.0/lark-channel-bridge-0.8.0.tgz). In the download directory, run the following with Node.js **≥20.12.0** and npm. The `./` selects the downloaded file. The bare npm package name resolves to the upstream project.
 
-## What it does
-
-- Forwards Feishu / Lark messages to local Claude Code or Codex CLI. Send a DM directly, or `@bot` in a group.
-- **Streaming card**: text replies and tool calls update on one Lark card in real time.
-- **COT process messages**: optionally send a process message with agent progress text and tool calls, then send the final answer separately.
-- **Session continuity**: each chat, topic, or document comment thread keeps its own session.
-- **Queueing and batching**: messages sent in quick succession are handled together; messages sent during a run are queued for the next turn, while commands like `/new`, `/cd`, `/ws use`, and `/stop` can interrupt the current task.
-- **Multiple workspaces**: use `/cd` to switch the current project, and `/ws` to save and reuse common project directories.
-- **Images and files**: send them to the bot directly, and the bridge downloads them locally for the agent.
-- **Interactive cards**: `/help`, `/ws list`, and `/status` return cards with clickable buttons.
-
-## Prerequisites
-
-- Node.js **>= 20.12.0**
-- At least one local agent installed and logged in:
-  - Claude Code: `claude`, see https://docs.anthropic.com/en/docs/claude-code/quickstart
-  - Codex CLI: `codex`, see https://developers.openai.com/codex/cli
-- A Feishu / Lark **PersonalAgent** app. The first-run QR wizard can create and bind one for you.
-
-## Install
-
-```bash
-npm i -g lark-channel-bridge
-# or
-pnpm add -g lark-channel-bridge
+```sh
+npm install --global ./lark-channel-bridge-0.8.0.tgz
+lark-channel-bridge --version
+lark-channel-bridge --help
 ```
 
-## First run
+**From source.** Use Git, npm, **pnpm 10.33.0** and Node **20.19.x or later in the 20.x line, or ≥22.12.0** (Vite 8). If pnpm is missing, install it with `npm install --global pnpm@10.33.0`. Clone the release tag, build it and install the resulting local archive.
+
+```sh
+git clone --branch v0.8.0 https://github.com/Donghao-Zhao/lark-coding-agent-bridge.git
+cd lark-coding-agent-bridge
+pnpm install --frozen-lockfile
+pnpm build
+npm pack
+npm install --global ./lark-channel-bridge-0.8.0.tgz
+lark-channel-bridge --version
+```
+
+Check the command on your PATH with `command -v lark-channel-bridge` (PowerShell: `Get-Command lark-channel-bridge`). To upgrade, install the desired archive from the [fork’s releases](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases) and restart the service that uses it.
+
+## Choose a backend
+
+| | Claude Code / Codex CLI | Orca |
+|---|---|---|
+| Local agent | Install and sign in to [Claude Code](https://docs.anthropic.com/en/docs/claude-code/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli). | Run Orca locally with a dedicated structured Home chat and its CLI on the bridge’s PATH. |
+| Conversation | Each chat, topic or document comment thread keeps its own session. | All admitted messages for the profile go to one fixed Home and share its history, model, workspace and permissions. |
+| Input and replies | DMs, group mentions, attachments and document comments. Supports streaming cards, optional progress messages and interactive commands. | Plain IM text. The bridge verifies the Home’s answer and replies to the original message. In DM-only mode it ignores all groups. |
+| Controls | Batch rapid messages, queue input during a run, switch projects with `/cd` or `/ws` and manage runs from chat. | Manage the Home in Orca. Slash commands, cards, attachments and document comments do not operate the Home. |
+
+## Connect an Orca Home
+
+1. Choose a profile name (`orca` below) and a separate Feishu / Lark bot App ID for it. Multiple profiles can share one `LARK_CHANNEL_HOME`. Use a distinct App ID for each concurrently running bot.
+2. Choose an existing **local, structured, non-group Home**. Complete one turn in it and reserve it for this bridge. Copy its `orca_session_id:…` address. The bridge uses the local CLI’s `agent send`, `agent wait` and `agent read` and checks the request and reply before delivery. A timeout can leave a turn running in Orca.
+3. In the app console, enable the bot, configure long-connection events for `im.message.receive_v1` and grant the app permission to receive DMs and reply as the bot. Publish the app version and make it available to the intended sender. Use the sender’s `open_id` **for this App ID**, for example `sender.sender_id.open_id` in the app’s received message event. A successful App Secret check only establishes that the app can obtain a tenant token.
+
+Check `lark-channel-bridge profile create --help` for the two access flags. If they are absent, use the manual setup below. For v0.8.0, create a personal profile in a terminal. Replace the three quoted placeholders and add `--tenant lark` for Lark global apps. Enter the App Secret at the hidden prompt. These flags belong to `profile create`. `--allow-user` takes an `ou_` ID and can be repeated. Only `--dm-only` makes the list exclusive.
+
+```sh
+lark-channel-bridge profile create orca --agent orca --orca-session 'orca_session_id:<home-id>' --app-id '<app-id>' --dm-only --allow-user 'ou_<sender-id>'
+lark-channel-bridge profile list
+lark-channel-bridge run --profile orca
+```
+
+Send the bot a short text DM from the listed account. In this mode even the owner and admins need an allowlist entry. The receiver checks the ID type and the originating app. One live Feishu check confirmed a reply parented to the sender’s DM. Your app’s grants, event subscription and access still determine delivery.
+
+**Existing profile or earlier development build.** Check `lark-channel-bridge profile create --help`. On builds without the two access flags, create the profile with the same command through `--app-id '<app-id>'` and leave it stopped. For an existing profile, stop its runtime before editing. In `~/.lark-channel/config.json` (or `$LARK_CHANNEL_HOME/config.json`), edit only these fields of `profiles.orca`, using your chosen profile name:
+
+| Field | Value |
+|---|---|
+| `mode` | `"personal"` |
+| `orca.dmOnly` | `true` (retain `orca.session`) |
+| `access.allowedUsers` | `["ou_<sender-id>"]` for the designated sender. An empty array denies every DM. |
+
+Preserve the other profiles, credentials and file permissions (0600 on POSIX). Start this profile explicitly after saving. `profile create` creates a new profile. The first profile becomes active, and adding another leaves the existing selection in place.
+
+## First run with Claude Code or Codex CLI
+
+With a fresh state root and a local agent installed and signed in, start the foreground wizard. A configured root runs its selected profile.
 
 ```bash
 lark-channel-bridge run
@@ -61,25 +91,19 @@ For Lark global apps, add `--tenant lark`.
 
 ## Background service
 
-Use `run` for first-run setup and foreground debugging. After the bot can send and receive messages, stop the foreground process with `Ctrl-C`, then use an OS-managed service for background operation:
+Use `run` for first-run setup and foreground debugging. After the bot can send and receive messages, stop the foreground process with `Ctrl-C`, then start the matching OS-managed service for background operation.
 
-```bash
-lark-channel-bridge start
-lark-channel-bridge status
-lark-channel-bridge stop
+Install the fork at a stable global path. A classic **per-profile service** records the Node and CLI paths and runs `run --profile <name>`. For an already configured profile:
+
+```sh
+lark-channel-bridge start --profile orca
+lark-channel-bridge status --profile orca
+lark-channel-bridge restart --profile orca
+lark-channel-bridge stop --profile orca
+lark-channel-bridge unregister --profile orca
 ```
 
-Install globally before using service commands. The daemon's launchd plist / systemd unit / Windows task records the bridge CLI path; if that path comes from an npm temp cache through `npx`, the daemon can break when the cache is cleaned. `run` is fine through `npx` as a one-shot foreground process.
-
-Service commands install a per-profile service:
-
-```bash
-lark-channel-bridge start [--profile <name>]
-lark-channel-bridge stop [--profile <name>]
-lark-channel-bridge restart [--profile <name>]
-lark-channel-bridge status [--profile <name>]
-lark-channel-bridge unregister [--profile <name>]
-```
+`stop` also disables autostart. `unregister` removes the service definition and keeps profile data. Use `lark-channel-bridge start --help` to inspect service options. `start --web-ui` installs **one shared supervisor service**. On startup it brings up the active profile. Use `lark-channel-bridge ui` to start or stop other hosted profiles. `status --web-ui`, `restart --web-ui`, `stop --web-ui` and `unregister --web-ui` target that entire service. An explicit `--profile` targets a classic service. Without either flag, these four commands fall back to the supervisor when the active profile has no classic service definition.
 
 Platform mapping:
 - **macOS**: launchd user agent `ai.lark-channel-bridge.bot.<profile>`
@@ -90,7 +114,7 @@ Daemon logs are under `~/.lark-channel/profiles/<profile>/logs/daemon/`.
 
 ### Multiple profiles: Claude and Codex
 
-By default, the bridge starts with the currently selected profile. Use `profile use <name>` to change it. Each profile keeps its own app credentials, sessions, working directories, and logs. Create multiple profiles only when you need to connect multiple PersonalAgent apps, or run Claude and Codex as separate bots:
+`profile use <name>` writes both the `active-profile` file and `config.json`’s `activeProfile` under the bridge root. A default run reads the file first, then the JSON field. An explicit `--profile <name>` selects that run or classic service without changing an existing default. Each profile keeps its own app credentials, sessions, working directories, and logs. Create multiple profiles only when you need to connect multiple PersonalAgent apps, or run Claude and Codex as separate bots:
 
 ```bash
 lark-channel-bridge start --profile claude --agent claude
@@ -109,8 +133,8 @@ lark-channel-bridge status --profile codex
 ### Host CLI
 
 ```text
-lark-channel-bridge run [--profile <name>] [--agent claude|codex] [--workspace <path>] [-c <config>]
-lark-channel-bridge migrate [--profile <name>] [--agent claude|codex]
+lark-channel-bridge run [--profile <name>] [--agent claude|codex|orca] [--orca-session <address>] [--workspace <path>] [-c <config>]
+lark-channel-bridge migrate [--profile <name>] [--agent claude|codex|orca] [--orca-session <address>]
 lark-channel-bridge ps
 lark-channel-bridge kill <id|#>
 lark-channel-bridge --help
@@ -118,7 +142,7 @@ lark-channel-bridge --help
 
 `profile use <name>` changes the profile used by later default starts. Use these profile management commands when running separate Claude / Codex bots, connecting multiple PersonalAgent apps, or doing scripted deployment:
 
-```bash
+```text
 lark-channel-bridge profile create claude --agent claude
 lark-channel-bridge profile create codex --agent codex
 lark-channel-bridge profile list
@@ -133,7 +157,7 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 If a profile was created with the wrong agent kind, stop or unregister any matching background service first, then run `profile remove <name>` and recreate it with the intended `--agent`.
 
-### Slash commands inside Feishu / Lark
+### Feishu / Lark slash commands for Claude and Codex
 
 | Command | Effect |
 |---|---|
@@ -161,7 +185,9 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 
 DMs do not require an @ mention. Groups and topic groups require `@bot` by default; `@all` is ignored. Cloud-doc comments in supported document types run when the bot is mentioned.
 
-## Reply Display and COT
+## Reply display and COT for Claude and Codex
+
+For Claude and Codex, existing settings under `profiles.<name>.preferences` carry forward on upgrade. Set `threadGroupReplies` to `true` to reply inside the original message’s thread in ordinary groups as well as topics. Set `alwaysShowTyping` to `true` to request a Typing reaction on the triggering message in every IM reply mode, including cards and COT. With these options unset, existing topics stay threaded and only non-card runs with COT off request the reaction.
 
 `/config` controls three presentation settings:
 
@@ -173,11 +199,11 @@ When COT is enabled, the bridge splits the process view and final answer into tw
 
 ## lark-cli identity policy
 
-Each profile uses a profile-local lark-cli directory at `~/.lark-channel/profiles/<profile>/lark-cli`. The agent process receives `LARKSUITE_CLI_CONFIG_DIR` for that directory, so personal authorization in one profile is not shared with another profile.
+Orca uses the tool environment of its existing Home and skips lark-cli installation and binding. Claude and Codex profiles use a profile-local lark-cli directory at `~/.lark-channel/profiles/<profile>/lark-cli`. The agent process receives `LARKSUITE_CLI_CONFIG_DIR` for that directory, so personal authorization in one profile is not shared with another profile.
 
 The default policy is `bot-only`: lark-cli uses the app/bot identity and does not access personal resources. When a user authorizes personal resources such as calendar, mail, or drive, the current profile can switch to `user-default`, which keeps app identity available and also allows the authorized user identity. Owner/admin users can inspect or change this policy in `/config`; `/status` shows the current summary as `lark-cli: app` or `lark-cli: user-ready`.
 
-## Working directories
+## Working directories for Claude and Codex
 
 Each profile may define a default working directory through `workspaces.default`. New profiles may be created with `--workspace <path>`; if omitted, the bridge creates a profile-managed default working directory.
 
@@ -186,14 +212,14 @@ This is a profile-field snippet. Do not replace the whole `config.json` with it;
 ```json
 {
   "workspaces": {
-    "default": "/Users/me/.lark-channel-workspaces/claude/default"
+    "default": "/path/to/project"
   }
 }
 ```
 
 The bridge checks that a selected directory exists, is a directory, and is not an overly broad location such as `/`, the home root, a system directory, or a temp root. The working directory is only the current directory for an agent run. It is not a filesystem sandbox; actual file access still depends on the local agent process and its permission mode.
 
-## Permission modes
+## Permission modes for Claude and Codex
 
 The recommended user-facing profile config is `permissions.defaultAccess` and `permissions.maxAccess`. New profiles default to `full` for both values so the bridge can keep local tools, authorization flows, file writes, and other agent features fully usable. To tighten a profile, set one or both values to `workspace` or `read-only`; stricter modes can limit local tool execution, login/authorization flows, file writes, and similar capabilities.
 
@@ -234,9 +260,13 @@ The legacy `sandbox` field is still readable for old configs. After the bridge s
 | `~/.lark-channel/registry/processes.json` | Local process registry |
 | `~/.lark-channel/registry/locks/` | Profile and app locks |
 
-Set `LARK_CHANNEL_HOME=/path/to/state` to move all local bridge state. `LARK_CHANNEL_LOG_DAYS` overrides log retention.
+`LARK_CHANNEL_HOME` selects the bridge state root. The managed default workspace is a sibling tree named `<root>-workspaces`. `LARK_CHANNEL_LOG_DAYS` overrides log retention.
 
-## Access control
+**App Secret storage.** QR registration and the interactive App Secret prompt write a profile-local AES-encrypted `secrets.enc` and `.keystore.salt` (0600 on POSIX). The profile’s `accounts.app.secret` points to the `bridge` exec provider under the ID `app-<app-id>`. Keep the installation at a stable path for its generated getter. `secrets set --profile <name> --app-id <id>` updates the encrypted entry; `secrets list --profile <name>` shows IDs. The resolver also supports `${VAR_NAME}` and structured `env`, `file` or `exec` references.
+
+**Service environment.** The OS definition captures the installing shell’s PATH and `LARK_CHANNEL_HOME`. Put `orca` on that PATH, or configure `ORCA_CLI_COMMAND` in the service environment. Shell-only exports do not automatically persist. During `start`, the bridge resolves the selected profile’s environment-backed App Secret and saves it to its keystore. Other supervisor profiles must have their references resolvable when they come online.
+
+## Chat access for personal Claude and Codex profiles
 
 **Chat access is private by default: out of the box, only *you* can use the bot in DMs and groups.** "You" = whoever created / owns the Feishu app (the person who scanned the QR to set it up). The bot figures out who the app owner is automatically from Feishu, so **solo chat use needs zero configuration** — you can DM it and `@`-mention it in any group, and everyone else's chat messages are silently ignored (no "permission denied" reply, which would only confirm the bot exists). Cloud-doc comments are document-scoped; see below.
 
@@ -291,25 +321,25 @@ If you'd rather not do it inside Feishu, `/invite` and `/config` write the match
 }
 ```
 
-`allowedUsers` / `admins` take user `open_id`s; `allowedChats` takes group `chat_id`s. The easiest way to find an ID by hand: have the person message the bot (or `@` it in the group), then check the active profile's log:
+`allowedUsers` / `admins` take user `open_id`s; `allowedChats` takes group `chat_id`s. The easiest way to find an ID by hand: have the person message the bot (or `@` it in the group), then check that profile’s log (here `claude`):
 
 ```bash
-grep '"event":"enter"' ~/.lark-channel/profiles/<profile>/logs/bridge-$(date +%Y%m%d).jsonl | tail -5
+grep '"event":"enter"' ~/.lark-channel/profiles/claude/logs/bridge-$(date +%Y%m%d).jsonl | tail -5
 ```
 
 Each line carries `chatId` (group / DM id) and `senderId` (user `open_id`). After a manual edit, **restart the bridge** or send `/reconnect` from an allowed admin context to apply it. For day-to-day tweaks `/invite` / `/config` are easier; direct edits are mainly for deployment scripts that pre-seed access.
 
-## Cloud-doc comments
+## Cloud-doc comments for Claude and Codex
 
 Cloud-doc comments do not need a separate workspace binding or document allowlist. In supported document comments, mention the bot and the bridge replies in the same thread. Comment runs reuse the document session key and fall back to the user home directory when no document cwd was previously recorded.
 
-## FAQ
+## Claude and Codex FAQ
 
 **The bot stays silent or the local CLI never replies.** Usually the local `claude` or `codex` CLI is not logged in, or the current session points to a working directory that no longer exists. Send `/status` to inspect; `/new` often fixes it by starting a fresh session.
 
 **The agent subprocess looks frozen (card stuck on the last frame).** The bridge supports an idle watchdog: if the agent emits nothing for N minutes, the process is killed and the card is annotated with the auto-termination reason. Disabled by default. Enable with `/config` globally, or `/timeout 10` for the current session; `/timeout off` disables it for the session; `/timeout default` clears the session override.
 
-**The agent says it cannot see an image I sent.** Upgrade to the latest version. Releases before 0.1.0 had a filename-dedup bug.
+**The agent says it cannot see an image I sent.** Check the installed version and use the fork’s GitHub release archive to upgrade. Releases before 0.1.0 had a filename-dedup bug.
 
 ## Testing and CI
 
@@ -330,7 +360,7 @@ By default the bridge reports **nothing**: no metrics, no logs leave your machin
 To wire up your own monitoring, point an environment variable at a module that default-exports (or exports `createAdapter`) an `AdapterFactory`:
 
 ```bash
-LARK_CHANNEL_TELEMETRY_MODULE=your-telemetry-package lark-channel-bridge start
+LARK_CHANNEL_TELEMETRY_MODULE=your-telemetry-package lark-channel-bridge run
 ```
 
 That module receives every `log.*` event plus error/metric hooks and forwards them wherever you like. The interface is exported from the package root:
@@ -349,7 +379,9 @@ export default createAdapter;
 
 A missing module, a bad factory, or a throwing adapter all degrade to noop — telemetry can never stop the bridge from starting or break logging.
 
-## License
+## Upstream and license
+
+This fork builds on [zarazhangrui/lark-coding-agent-bridge](https://github.com/zarazhangrui/lark-coding-agent-bridge). The original project’s [product walkthrough](https://larkcommunity.feishu.cn/docx/OaRIdFIRFoLM3xxTmKwcetHqn5e) covers its Claude/Codex workflow.
 
 [MIT](./LICENSE)
 
