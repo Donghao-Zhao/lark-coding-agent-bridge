@@ -1,0 +1,642 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { chmod, lstat, mkdir, open, readdir, readFile, unlink } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
+import { isDeepStrictEqual as equal } from 'node:util';
+import { validateOrcaText } from '../agent/orca/send';
+import { withConfigFileLock } from '../config/profile-store';
+import { writeFileAtomic } from '../platform/atomic-write';
+
+export type OrcaLedgerStatus =
+  | 'received' | 'send_prepared' | 'send_accepted' | 'answer_verified'
+  | 'outbound_prepared' | 'outbound_claimed' | 'outbound_sent' | 'uncertain' | 'failed_terminal';
+export type OrcaLedgerPhase = 'send' | 'answer' | 'outbound';
+
+export interface OrcaLedgerSource {
+  appId: string;
+  messageId: string;
+  chatId: string;
+  replyToMessageId: string;
+  threadId?: string;
+  chatType: 'p2p' | 'group' | 'topic';
+  senderId?: string;
+}
+
+export interface OrcaPrepared {
+  version: 1;
+  dispatchToken: string;
+  session: string;
+  nonce: string;
+  prompt: string;
+  runtimeId: string;
+  baseline: { entries: Record<string, unknown>[]; limited: boolean };
+}
+
+export interface OrcaAccepted extends OrcaPrepared {
+  requestId: string;
+  orcaSessionId: string;
+  delivery: 'admitted_queued' | 'admitted_submitted';
+  chat?: {
+    sessionId: string; operationId: string; fingerprint: string; commandFingerprint?: string;
+    epoch: string; fence: number;
+  };
+}
+
+type Answer = { text: string; requestId: string; orcaSessionId: string };
+type ConfirmedStatus = Exclude<OrcaLedgerStatus, 'uncertain'>;
+type OutcomeKind = 'proven_not_sent' | 'temporary_busy' | 'terminal' | 'uncertain';
+type Failure = { phase: OrcaLedgerPhase; reasonCode: string; at: number };
+
+export interface OrcaLedgerRecord {
+  version: 1;
+  key: string;
+  appId: string;
+  sourceMessageId: string;
+  source: OrcaLedgerSource;
+  scopeId: string;
+  orcaSessionId?: string;
+  dispatchToken: string;
+  inboundText: string;
+  status: OrcaLedgerStatus;
+  revision: number;
+  createdAt: number;
+  updatedAt: number;
+  sendPreparedAt?: number;
+  prepared?: OrcaPrepared;
+  accepted?: OrcaAccepted;
+  verifiedAnswer?: Answer & { verifiedAt: number };
+  outboundPreparedAt?: number;
+  outboundClaim?: { token: string; ownerId: string; claimedAt: number };
+  lastOutcome?: Failure & { kind: OutcomeKind };
+  terminalFailure?: Failure;
+  nextRetryAt?: number;
+  sentReply?: { feishuMessageId: string; sentAt: number };
+  uncertainty?: Failure & { lastConfirmedStatus: ConfirmedStatus };
+}
+
+export type OrcaOutboundAttempt =
+  | { kind: 'sent'; feishuMessageId: string }
+  | { kind: 'proven_not_sent'; reasonCode: string }
+  | { kind: 'temporary_busy'; reasonCode: string }
+  | { kind: 'uncertain'; reasonCode: string }
+  | { kind: 'terminal'; reasonCode: string };
+
+export type OrcaOutboundClaimResult =
+  | { kind: 'executed'; record: OrcaLedgerRecord }
+  | { kind: 'already_delivered'; record: OrcaLedgerRecord }
+  | { kind: 'busy'; record: OrcaLedgerRecord }
+  | { kind: 'invalid_state'; record: OrcaLedgerRecord }
+  | { kind: 'reconcile'; record: OrcaLedgerRecord; reasonCode: string };
+
+export type OrcaRunOutcome =
+  | { kind: 'proven_not_sent'; phase: 'send'; reasonCode: string; retryAfterMs?: number }
+  | { kind: 'temporary_busy'; phase: 'send'; reasonCode: string; retryAfterMs?: number }
+  | { kind: 'terminal'; phase: 'send' | 'answer'; reasonCode: string };
+
+type RunRejection = 'revision_mismatch' | 'accepted_exists' | 'invalid_state';
+export type OrcaRunOutcomeResult =
+  | { applied: true; record: OrcaLedgerRecord }
+  | { applied: false; reason: RunRejection; record: OrcaLedgerRecord };
+
+type Inbound = {
+  source: OrcaLedgerSource; scopeId: string; inboundText: string; orcaSessionId?: string;
+};
+type Attempt = (lease: { token: string; record: Readonly<OrcaLedgerRecord> }) => Promise<OrcaOutboundAttempt>;
+
+export interface OrcaMessageLedger {
+  readonly filePath: string;
+  recordInbound(input: Inbound): Promise<{ record: OrcaLedgerRecord; duplicate: boolean }>;
+  prepareSend(key: string, prepared: OrcaPrepared): Promise<OrcaLedgerRecord>;
+  recordSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
+  recordVerifiedAnswer(key: string, answer: Answer): Promise<OrcaLedgerRecord>;
+  prepareOutbound(key: string): Promise<OrcaLedgerRecord>;
+  withOutboundClaim(key: string, ownerId: string, attempt: Attempt): Promise<OrcaOutboundClaimResult>;
+  markUncertain(key: string, phase: OrcaLedgerPhase, reasonCode: string, expectedRevision: number): Promise<OrcaLedgerRecord>;
+  recordRunOutcome(key: string, expectedRevision: number, outcome: OrcaRunOutcome): Promise<OrcaRunOutcomeResult>;
+  resolveSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
+  resolveVerifiedAnswer(key: string, answer: Answer): Promise<OrcaLedgerRecord>;
+  resolveOutboundSent(key: string, feishuMessageId: string): Promise<OrcaLedgerRecord>;
+  get(key: string): Promise<OrcaLedgerRecord | undefined>;
+  listRecoverable(): Promise<OrcaLedgerRecord[]>;
+}
+
+class LedgerError extends Error {}
+type Code = 'invalid_input' | 'conflict' | 'invalid_state' | 'unknown_key' | 'invalid_snapshot' | 'storage' | 'busy';
+function requireThat(condition: unknown, code: Code): asserts condition {
+  if (!condition) throw new LedgerError('orca_ledger_' + code);
+}
+
+// Never surface a parser excerpt, a filesystem path, or an external callback's error.
+async function safe<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof LedgerError) throw error;
+    throw new LedgerError('orca_ledger_storage');
+  }
+}
+
+const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+const id = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0 && !v.includes('\0');
+const integer = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+const uuid = (v: unknown): v is string => typeof v === 'string' &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(v);
+const optionalId = (v: unknown) => v === undefined || id(v);
+const outcomeKinds = new Set<OutcomeKind>(['proven_not_sent', 'temporary_busy', 'terminal', 'uncertain']);
+const maxRetryDelay = 24 * 60 * 60 * 1000;
+const safeReasons = new Set([
+  ...outcomeKinds, 'target_busy', 'not_sent', 'resume_wait', 'reconcile', 'admission_unknown',
+  'wait_timeout', 'reply_unknown', 'attempt_threw', 'invalid_outcome', 'missing_reply_id', 'unclassified',
+]);
+
+// Callers supply short reason codes. Keep a closed disk vocabulary even if a secret happens
+// to look like a code. The disposition remains distinguishable for unrecognized caller codes.
+function reason(value: unknown): string {
+  requireThat(typeof value === 'string' && /^[a-z][a-z0-9_-]{0,63}$/i.test(value), 'invalid_input');
+  return safeReasons.has(value) ? value : 'unclassified';
+}
+
+export function orcaLedgerKey(appId: string, sourceMessageId: string): string {
+  requireThat(id(appId) && id(sourceMessageId), 'invalid_input');
+  return appId + '\0' + sourceMessageId;
+}
+
+function validSource(s: OrcaLedgerSource): boolean {
+  return !!s && id(s.appId) && id(s.messageId) && id(s.chatId) && id(s.replyToMessageId) &&
+    optionalId(s.threadId) && optionalId(s.senderId) && ['topic', 'group', 'p2p'].includes(s.chatType);
+}
+
+function validPrepared(p: OrcaPrepared): boolean {
+  if (!p || p.version !== 1 || !id(p.dispatchToken) || !id(p.session) || !uuid(p.nonce) || !id(p.runtimeId) ||
+      !p.baseline || Object.keys(p.baseline).some(key => key !== 'entries' && key !== 'limited') ||
+      typeof p.baseline.limited !== 'boolean' || !Array.isArray(p.baseline.entries) ||
+      !p.baseline.entries.every(object)) return false;
+  try {
+    validateOrcaText(p.session, p.prompt);
+    // Reject lossy JSON values (e.g. NaN, dates, undefined) in opaque transcript entries.
+    return equal(p.baseline.entries, JSON.parse(JSON.stringify(p.baseline.entries)));
+  } catch {
+    return false;
+  }
+}
+
+function preparedPart(p: OrcaPrepared): OrcaPrepared {
+  const { version, dispatchToken, session, nonce, prompt, runtimeId, baseline } = p;
+  return { version, dispatchToken, session, nonce, prompt, runtimeId, baseline };
+}
+
+function validAccepted(a: OrcaAccepted, p: OrcaPrepared): boolean {
+  if (!a || !equal(preparedPart(a), p) || !uuid(a.requestId) || !id(a.orcaSessionId) ||
+      p.session !== 'orca_session_id:' + a.orcaSessionId ||
+      !['admitted_submitted', 'admitted_queued'].includes(a.delivery)) return false;
+  const chat = a.chat;
+  return chat === undefined || (!!chat && id(chat.sessionId) && id(chat.operationId) &&
+    id(chat.fingerprint) && optionalId(chat.commandFingerprint) && id(chat.epoch) && integer(chat.fence) &&
+    Object.keys(chat).every(key => ['sessionId', 'operationId', 'fingerprint', 'commandFingerprint', 'epoch', 'fence'].includes(key)));
+}
+
+function matchesAnswer(a: Answer, accepted: OrcaAccepted): boolean {
+  return !!a && typeof a.text === 'string' && a.text.trim().length > 0 &&
+    a.requestId === accepted.requestId && a.orcaSessionId === accepted.orcaSessionId;
+}
+
+function matchesTarget(target: string | undefined, prepared: OrcaPrepared): boolean {
+  return id(target) && (target === prepared.session || 'orca_session_id:' + target === prepared.session);
+}
+
+function phaseFor(status: ConfirmedStatus): OrcaLedgerPhase | undefined {
+  switch (status) {
+    case 'received': case 'send_prepared': return 'send';
+    case 'send_accepted': return 'answer';
+    case 'answer_verified': case 'outbound_prepared': case 'outbound_claimed': return 'outbound';
+  }
+}
+
+function validFailure(f: Failure, start: number, end: number): boolean {
+  return !!f && ['send', 'answer', 'outbound'].includes(f.phase) && safeReasons.has(f.reasonCode) &&
+    integer(f.at) && f.at >= start && f.at <= end;
+}
+
+// Derive the confirmed state from the evidence itself. A checksum alone cannot establish that
+// a claimed delivery actually has a prepared send, a matching receipt, an answer and a reply ID.
+function validateRecord(r: OrcaLedgerRecord): void {
+  const check = (ok: unknown) => requireThat(ok, 'invalid_snapshot');
+  check(r && r.version === 1 && validSource(r.source) && r.appId === r.source.appId &&
+    r.sourceMessageId === r.source.messageId && r.key === orcaLedgerKey(r.appId, r.sourceMessageId));
+  check(id(r.scopeId) && optionalId(r.orcaSessionId) && id(r.dispatchToken) && typeof r.inboundText === 'string');
+  check(integer(r.createdAt) && integer(r.updatedAt) && r.updatedAt >= r.createdAt &&
+    integer(r.revision) && r.revision > 0);
+  let time = r.createdAt;
+  function confirmTime(at: number | undefined) {
+    requireThat(integer(at) && at >= time && at <= r.updatedAt, 'invalid_snapshot');
+    time = at;
+  }
+  let status: ConfirmedStatus = 'received';
+  let minRevision = 1;
+  check((r.prepared === undefined) === (r.sendPreparedAt === undefined));
+  if (r.prepared !== undefined) {
+    check(validPrepared(r.prepared) && r.prepared.dispatchToken === r.dispatchToken && matchesTarget(r.orcaSessionId, r.prepared));
+    confirmTime(r.sendPreparedAt);
+    status = 'send_prepared';
+    minRevision++;
+  }
+  if (r.accepted !== undefined) {
+    check(r.prepared && validAccepted(r.accepted, r.prepared));
+    status = 'send_accepted';
+    minRevision++;
+  }
+  if (r.verifiedAnswer !== undefined) {
+    check(r.accepted && matchesAnswer(r.verifiedAnswer, r.accepted));
+    confirmTime(r.verifiedAnswer.verifiedAt);
+    status = 'answer_verified';
+    minRevision++;
+  }
+  if (r.outboundPreparedAt !== undefined) {
+    check(status === 'answer_verified');
+    confirmTime(r.outboundPreparedAt);
+    status = 'outbound_prepared';
+    minRevision++;
+  }
+  if (r.outboundClaim !== undefined) {
+    check(status === 'outbound_prepared' && r.outboundClaim && id(r.outboundClaim.token) && id(r.outboundClaim.ownerId));
+    confirmTime(r.outboundClaim.claimedAt);
+    status = 'outbound_claimed';
+    minRevision++;
+  }
+  if (r.sentReply !== undefined) {
+    check(status === 'outbound_prepared' && r.sentReply && id(r.sentReply.feishuMessageId));
+    confirmTime(r.sentReply.sentAt);
+    status = 'outbound_sent';
+    minRevision += 2; // Claim and completion; the claim token is cleared on success.
+  }
+  if (r.lastOutcome !== undefined) {
+    check(validFailure(r.lastOutcome, r.createdAt, r.updatedAt) && outcomeKinds.has(r.lastOutcome.kind));
+  }
+  if (r.nextRetryAt !== undefined) {
+    const outcome = r.lastOutcome;
+    check(status === 'received' && r.status === 'received' && outcome?.phase === 'send' &&
+      integer(r.nextRetryAt) && r.nextRetryAt >= outcome.at && r.nextRetryAt - outcome.at <= maxRetryDelay);
+  }
+  if (r.uncertainty !== undefined) {
+    const u = r.uncertainty;
+    check(r.status === 'uncertain' && !r.terminalFailure && validFailure(u, time, r.updatedAt) &&
+      u.lastConfirmedStatus === status && u.phase === phaseFor(status) &&
+      equal(r.lastOutcome, { phase: u.phase, reasonCode: u.reasonCode, at: u.at, kind: 'uncertain' }));
+    minRevision++;
+  } else if (r.terminalFailure !== undefined) {
+    const f = r.terminalFailure;
+    check(r.status === 'failed_terminal' && (f.phase !== 'outbound' || status === 'outbound_prepared') &&
+      phaseFor(status) === f.phase &&
+      validFailure(f, time, r.updatedAt) && equal(r.lastOutcome, { ...f, kind: 'terminal' }));
+    minRevision += f.phase === 'outbound' ? 2 : 1;
+  } else {
+    check(r.status === status);
+    if (r.lastOutcome) {
+      check(((status === 'outbound_prepared' && r.lastOutcome.phase === 'outbound') ||
+        (status === 'received' && r.lastOutcome.phase === 'send')) &&
+        ['proven_not_sent', 'temporary_busy'].includes(r.lastOutcome.kind));
+      minRevision += 2;
+    }
+  }
+  check(r.revision >= minRevision);
+}
+
+function validateRecords(records: OrcaLedgerRecord[]): void {
+  const keys = new Set<string>(), tokens = new Set<string>(), requests = new Set<string>();
+  for (const record of records) {
+    validateRecord(record);
+    requireThat(!keys.has(record.key) && !tokens.has(record.dispatchToken), 'invalid_snapshot');
+    keys.add(record.key);
+    tokens.add(record.dispatchToken);
+    if (record.accepted) {
+      const request = record.accepted.orcaSessionId + '\0' + record.accepted.requestId;
+      requireThat(!requests.has(request), 'conflict');
+      requests.add(request);
+    }
+  }
+}
+
+async function readSnapshot(file: string): Promise<OrcaLedgerRecord[]> {
+  let bytes: string;
+  try {
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      bytes = await handle.readFile('utf8');
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    // With no committed file an interrupted first write is not a known-empty ledger.
+    const names = await readdir(dirname(file)).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return [];
+      throw err;
+    });
+    requireThat(!names.some(name => name.startsWith('.' + basename(file) + '.tmp-')), 'invalid_snapshot');
+    return [];
+  }
+  try {
+    const snapshot = JSON.parse(bytes);
+    requireThat(snapshot?.version === 1 && Array.isArray(snapshot.records) &&
+      hash(JSON.stringify(snapshot.records)) === snapshot.checksum, 'invalid_snapshot');
+    validateRecords(snapshot.records);
+    return snapshot.records;
+  } catch {
+    throw new LedgerError('orca_ledger_invalid_snapshot');
+  }
+}
+
+// Queue local contenders before taking the inter-process lock. Otherwise a normal burst
+// of messages in one process can exhaust the shared file lock's bounded retry budget.
+const writers = new Map<string, Promise<void>>();
+function withSnapshotLock<T>(path: string, fn: () => Promise<T>): Promise<T> {
+  const pending = writers.get(path) ?? Promise.resolve();
+  const work = pending.then(() => withConfigFileLock(path, fn));
+  const tail = work.then(() => {}, () => {});
+  writers.set(path, tail);
+  return work.finally(() => { if (writers.get(path) === tail) writers.delete(path); });
+}
+
+interface LockOwner { pid: number; token: string }
+
+async function readOwner(path: string): Promise<LockOwner | undefined> {
+  try {
+    const owner = JSON.parse(await readFile(path, 'utf8'));
+    requireThat(owner && integer(owner.pid) && owner.pid > 0 && uuid(owner.token), 'invalid_snapshot');
+    return owner;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function ownerMayBeAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+function needed(record: OrcaLedgerRecord | undefined): OrcaLedgerRecord {
+  requireThat(record, 'unknown_key');
+  return record;
+}
+
+type Transition<R = OrcaLedgerRecord> = (record: R, at: number) => OrcaLedgerRecord | Promise<OrcaLedgerRecord>;
+function change(r: OrcaLedgerRecord, at: number, fields: Partial<OrcaLedgerRecord>): OrcaLedgerRecord {
+  return { ...r, revision: r.revision + 1, updatedAt: at, ...fields };
+}
+
+function uncertain(r: OrcaLedgerRecord, at: number, phase: OrcaLedgerPhase, reasonCode: string): OrcaLedgerRecord {
+  if (r.status === 'uncertain') {
+    requireThat(r.uncertainty?.phase === phase && r.uncertainty.reasonCode === reasonCode, 'conflict');
+    return r;
+  }
+  requireThat(phaseFor(r.status) === phase, 'invalid_state');
+  const failure = { phase, at, reasonCode };
+  return change(r, at, { status: 'uncertain', nextRetryAt: undefined, uncertainty: { ...failure, lastConfirmedStatus: r.status },
+    lastOutcome: { ...failure, kind: 'uncertain' } });
+}
+
+function delivered(r: OrcaLedgerRecord, at: number, feishuMessageId: string): OrcaLedgerRecord {
+  requireThat(id(feishuMessageId), 'invalid_input');
+  if (r.sentReply) {
+    requireThat(r.sentReply.feishuMessageId === feishuMessageId, 'conflict');
+    return r;
+  }
+  requireThat(r.outboundClaim, 'invalid_state');
+  return change(r, at, { status: 'outbound_sent', sentReply: { feishuMessageId, sentAt: at },
+    outboundClaim: undefined, uncertainty: undefined, lastOutcome: undefined });
+}
+
+function finishAttempt(r: OrcaLedgerRecord, at: number, outcome: OrcaOutboundAttempt): OrcaLedgerRecord {
+  if (outcome.kind === 'sent') return delivered(r, at, outcome.feishuMessageId);
+  if (outcome.kind === 'uncertain') return uncertain(r, at, 'outbound', outcome.reasonCode);
+  const failure: Failure = { phase: 'outbound', at, reasonCode: outcome.reasonCode };
+  return change(r, at, {
+    status: outcome.kind === 'terminal' ? 'failed_terminal' : 'outbound_prepared',
+    lastOutcome: { ...failure, kind: outcome.kind }, outboundClaim: undefined,
+    terminalFailure: outcome.kind === 'terminal' ? failure : undefined,
+  });
+}
+
+async function runAttempt(attempt: Attempt, token: string, record: OrcaLedgerRecord): Promise<OrcaOutboundAttempt> {
+  try {
+    const outcome = await attempt({ token, record });
+    if (outcome?.kind === 'sent') {
+      return id(outcome.feishuMessageId) ? { kind: 'sent', feishuMessageId: outcome.feishuMessageId }
+        : { kind: 'uncertain', reasonCode: 'missing_reply_id' };
+    }
+    if (outcome && outcomeKinds.has(outcome.kind)) {
+      return { kind: outcome.kind, reasonCode: reason(outcome.reasonCode) };
+    }
+    return { kind: 'uncertain', reasonCode: 'invalid_outcome' };
+  } catch {
+    return { kind: 'uncertain', reasonCode: 'attempt_threw' };
+  }
+}
+
+export function createOrcaMessageLedger(options: {
+  rootDir: string; clock?: () => number; createDispatchToken?: () => string;
+}): OrcaMessageLedger {
+  requireThat(id(options?.rootDir), 'invalid_input');
+  const directory = resolve(options.rootDir, 'orca-ledger');
+  const filePath = join(directory, 'messages.json');
+  const ownerFile = (key: string) => join(directory, 'outbound-' + hash(key) + '.lock');
+  const clock = options.clock ?? Date.now;
+  const mintToken = options.createDispatchToken ?? randomUUID;
+
+  async function privateDirectory() {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    requireThat((await lstat(directory)).isDirectory(), 'storage');
+    await chmod(directory, 0o700);
+  }
+
+  function transact(key: string, apply: Transition<OrcaLedgerRecord | undefined>) {
+    return safe(async () => {
+      await privateDirectory();
+      return withSnapshotLock(filePath, async () => {
+        const records = await readSnapshot(filePath);
+        const index = records.findIndex(record => record.key === key);
+        const prior = records[index];
+        const now = clock();
+        requireThat(integer(now), 'invalid_input');
+        const record = await apply(prior, Math.max(now, prior?.updatedAt ?? 0));
+        if (record === prior) return record;
+        if (index < 0) records.push(record);
+        else records[index] = record;
+        validateRecords(records);
+        const snapshot = { version: 1, records, checksum: hash(JSON.stringify(records)) };
+        await writeFileAtomic(filePath, JSON.stringify(snapshot) + '\n', { mode: 0o600 });
+        return record;
+      });
+    });
+  }
+
+  const update = (key: string, fn: Transition) => transact(key, (r, at) => fn(needed(r), at));
+  const get = (key: string) => safe(async () => (await readSnapshot(filePath)).find(r => r.key === key));
+
+  // The per-key owner file spans the entire external call. The short snapshot lock makes
+  // acquiring, reclaiming and releasing that file atomic across contenders. A paused PID
+  // remains live regardless of file age. Even proven process exit cannot clear the claim.
+  async function withKeyLock<T>(key: string, busy: () => Promise<T>, work: () => Promise<T>): Promise<T> {
+    return safe(async () => {
+      await privateDirectory();
+      const path = ownerFile(key);
+      const owner: LockOwner = { pid: process.pid, token: randomUUID() };
+      const acquired = await withSnapshotLock(filePath, async () => {
+        const prior = await readOwner(path);
+        if (prior && ownerMayBeAlive(prior.pid)) return false;
+        await writeFileAtomic(path, JSON.stringify(owner), { mode: 0o600 });
+        return true;
+      });
+      if (!acquired) return busy();
+      try {
+        return await work();
+      } finally {
+        await withSnapshotLock(filePath, async () => {
+          requireThat(equal(await readOwner(path), owner), 'conflict');
+          await unlink(path);
+        });
+      }
+    });
+  }
+  const busyError = async (): Promise<never> => { throw new LedgerError('orca_ledger_busy'); };
+
+  function acceptance(key: string, a: OrcaAccepted, reconcile: boolean) {
+    return update(key, (r, at) => {
+      requireThat(r.prepared && validAccepted(a, r.prepared), 'conflict');
+      const { requestId, orcaSessionId, delivery, chat } = a;
+      // Pin the exact typed payload. The caller may reuse or mutate its callback arguments.
+      const accepted: OrcaAccepted = JSON.parse(JSON.stringify({ ...r.prepared, requestId, orcaSessionId, delivery, chat }));
+      if (r.accepted) {
+        requireThat(equal(r.accepted, accepted), 'conflict');
+        return r;
+      }
+      requireThat(reconcile ? r.uncertainty?.lastConfirmedStatus === 'send_prepared'
+        : r.status === 'send_prepared', 'invalid_state');
+      return change(r, at, { status: 'send_accepted', accepted, uncertainty: undefined, lastOutcome: undefined });
+    });
+  }
+
+  function answer(key: string, a: Answer, reconcile: boolean) {
+    return update(key, (r, at) => {
+      requireThat(r.accepted && matchesAnswer(a, r.accepted), 'conflict');
+      if (r.verifiedAnswer) {
+        requireThat(r.verifiedAnswer.text === a.text, 'conflict');
+        return r;
+      }
+      requireThat(reconcile ? r.uncertainty?.lastConfirmedStatus === 'send_accepted'
+        : r.status === 'send_accepted', 'invalid_state');
+      return change(r, at, { status: 'answer_verified', uncertainty: undefined, lastOutcome: undefined,
+        verifiedAnswer: { text: a.text, requestId: a.requestId, orcaSessionId: a.orcaSessionId, verifiedAt: at } });
+    });
+  }
+
+  return {
+    filePath, get,
+    async recordInbound(input) {
+      requireThat(input && validSource(input.source) && id(input.scopeId) && optionalId(input.orcaSessionId) &&
+        typeof input.inboundText === 'string', 'invalid_input');
+      const { appId, messageId, chatId, replyToMessageId, threadId, chatType, senderId } = input.source;
+      const source = { appId, messageId, chatId, replyToMessageId, chatType,
+        ...(threadId === undefined ? {} : { threadId }), ...(senderId === undefined ? {} : { senderId }) };
+      const key = orcaLedgerKey(appId, messageId);
+      let duplicate = false;
+      const record = await transact(key, (r, at) => {
+        if (r) {
+          requireThat(equal(r.source, source) && r.scopeId === input.scopeId && r.inboundText === input.inboundText &&
+            (!input.orcaSessionId || !r.orcaSessionId || r.orcaSessionId === input.orcaSessionId), 'conflict');
+          duplicate = true;
+          return !r.orcaSessionId && input.orcaSessionId ? change(r, at, { orcaSessionId: input.orcaSessionId }) : r;
+        }
+        return { version: 1, key, appId, sourceMessageId: messageId, source, scopeId: input.scopeId,
+          inboundText: input.inboundText, orcaSessionId: input.orcaSessionId, dispatchToken: mintToken(),
+          status: 'received', revision: 1, createdAt: at, updatedAt: at };
+      });
+      return { record, duplicate };
+    },
+    prepareSend: (key, prepared) => update(key, (r, at) => {
+      requireThat(r.status === 'received', 'invalid_state');
+      requireThat(validPrepared(prepared) && equal(prepared, preparedPart(prepared)) &&
+        prepared.dispatchToken === r.dispatchToken && (!r.orcaSessionId || matchesTarget(r.orcaSessionId, prepared)), 'conflict');
+      return change(r, at, { status: 'send_prepared', prepared: JSON.parse(JSON.stringify(prepared)),
+        sendPreparedAt: at, lastOutcome: undefined, nextRetryAt: undefined,
+        orcaSessionId: r.orcaSessionId ?? prepared.session });
+    }),
+    recordSendAccepted: (key, a) => acceptance(key, a, false),
+    resolveSendAccepted: (key, a) => acceptance(key, a, true),
+    recordVerifiedAnswer: (key, a) => answer(key, a, false),
+    resolveVerifiedAnswer: (key, a) => answer(key, a, true),
+    prepareOutbound: key => update(key, (r, at) => {
+      if (['outbound_prepared', 'outbound_claimed', 'outbound_sent'].includes(r.status)) return r;
+      requireThat(r.status === 'answer_verified', 'invalid_state');
+      return change(r, at, { status: 'outbound_prepared', outboundPreparedAt: at });
+    }),
+    withOutboundClaim: (key, ownerId, attempt) => withKeyLock<OrcaOutboundClaimResult>(key,
+      async () => ({ kind: 'busy', record: needed(await get(key)) }), async () => {
+        requireThat(id(ownerId) && typeof attempt === 'function', 'invalid_input');
+        let token: string | undefined;
+        const record = await update(key, (r, at) => {
+          if (r.status !== 'outbound_prepared') return r;
+          token = randomUUID();
+          return change(r, at, { status: 'outbound_claimed', outboundClaim: { token, ownerId, claimedAt: at }, lastOutcome: undefined });
+        });
+        if (record.status === 'outbound_sent') return { kind: 'already_delivered', record };
+        if (record.status === 'uncertain') return { kind: 'reconcile', reasonCode: record.uncertainty!.reasonCode, record };
+        if (record.status !== 'outbound_claimed') return { kind: 'invalid_state', record };
+        if (token === undefined) return { kind: 'reconcile', reasonCode: 'claim_unresolved', record };
+        const outcome = await runAttempt(attempt, token, record);
+        const result = await update(key, (r, at) => {
+          requireThat(r.status === 'outbound_claimed' && r.outboundClaim?.token === token, 'conflict');
+          return finishAttempt(r, at, outcome);
+        });
+        return { kind: 'executed', record: result };
+      }),
+    markUncertain: (key, phase, reasonCode, expectedRevision) => update(key, async (r, at) => {
+      requireThat(integer(expectedRevision) && expectedRevision > 0, 'invalid_input');
+      if (r.revision !== expectedRevision) return r;
+      if (phase === 'outbound') {
+        // Claim acquisition and release use this same snapshot lock. Ownership cannot
+        // change between this read and the uncertainty write.
+        const owner = await readOwner(ownerFile(key));
+        requireThat(!owner || !ownerMayBeAlive(owner.pid), 'busy');
+      }
+      return uncertain(r, at, phase, reason(reasonCode));
+    }),
+    async recordRunOutcome(key, expectedRevision, outcome) {
+      let rejection: RunRejection | undefined;
+      const record = await update(key, (r, at) => {
+        if (expectedRevision !== r.revision) rejection = 'revision_mismatch';
+        else if (outcome.kind !== 'terminal' && r.accepted) rejection = 'accepted_exists';
+        else if (outcome.kind === 'terminal') {
+          const confirmed = r.uncertainty?.lastConfirmedStatus ?? r.status;
+          if (confirmed !== 'uncertain' && (outcome.phase === 'send' || outcome.phase === 'answer') &&
+              phaseFor(confirmed) === outcome.phase) {
+            const failure = { phase: outcome.phase, reasonCode: reason(outcome.reasonCode), at };
+            return change(r, at, { status: 'failed_terminal', terminalFailure: failure, nextRetryAt: undefined,
+              uncertainty: undefined, lastOutcome: { ...failure, kind: 'terminal' } });
+          }
+          rejection = 'invalid_state';
+        } else if (r.status === 'send_prepared' && outcome.phase === 'send' &&
+                   (outcome.kind === 'proven_not_sent' || outcome.kind === 'temporary_busy')) {
+          const delay = outcome.retryAfterMs;
+          requireThat(delay === undefined || integer(delay), 'invalid_input');
+          return change(r, at, { status: 'received', prepared: undefined, sendPreparedAt: undefined,
+            nextRetryAt: delay === undefined ? undefined : Math.min(Number.MAX_SAFE_INTEGER, at + Math.min(delay, maxRetryDelay)),
+            lastOutcome: { kind: outcome.kind, phase: 'send', at, reasonCode: reason(outcome.reasonCode) } });
+        } else rejection = 'invalid_state';
+        return r;
+      });
+      return rejection ? { applied: false, reason: rejection, record } : { applied: true, record };
+    },
+    resolveOutboundSent: (key, messageId) => withKeyLock(key, busyError,
+      () => update(key, (r, at) => delivered(r, at, messageId))),
+    listRecoverable: () => safe(async () => (await readSnapshot(filePath))
+      .filter(r => r.status !== 'outbound_sent' && r.status !== 'failed_terminal')
+      .sort((a, b) => a.createdAt - b.createdAt || (a.key < b.key ? -1 : Number(a.key > b.key)))),
+  };
+}

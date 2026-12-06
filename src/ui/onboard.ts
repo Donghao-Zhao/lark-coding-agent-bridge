@@ -9,10 +9,10 @@ import {
   withConfigFileLock,
   writeActiveProfile,
 } from '../config/profile-store';
-import type { AgentKind } from '../config/profile-schema';
+import { isAgentKind, type AgentKind, type OrcaConfig } from '../config/profile-schema';
 import { secretKeyForApp, type AppConfig, type TenantBrand } from '../config/schema';
 import { buildEncryptedAccountConfig } from '../config/store';
-import { createBootstrapProfileConfig } from '../cli/profile-bootstrap';
+import { bootstrapOrcaConfig, createBootstrapProfileConfig } from '../cli/profile-bootstrap';
 import { validateAppCredentials } from '../utils/feishu-auth';
 import { HttpError } from './http';
 
@@ -62,10 +62,21 @@ export async function onboardValidate(body: unknown) {
 export interface CreateProfileInput {
   profile: string;
   agentKind: AgentKind;
+  orca?: OrcaConfig;
   appId: string;
   appSecret: string;
   tenant: TenantBrand;
   workspace?: string;
+}
+
+export function onboardAgent(fv: Record<string, unknown>): Pick<CreateProfileInput, 'agentKind' | 'orca'> {
+  const agentKind = fv.agentKind ?? 'claude';
+  if (!isAgentKind(agentKind)) throw new HttpError(400, 'Unsupported agent kind.');
+  try {
+    return { agentKind, orca: bootstrapOrcaConfig(agentKind, fv.orcaSession) };
+  } catch (err) {
+    throw new HttpError(400, err instanceof Error ? err.message : 'Invalid Orca session.');
+  }
 }
 
 /**
@@ -77,10 +88,10 @@ export interface CreateProfileInput {
  */
 export async function onboardCreate(body: unknown, rootDir?: string) {
   const fv = asRecord(body);
-  const agentKind: AgentKind = fv.agentKind === 'codex' ? 'codex' : 'claude';
+  const agent = onboardAgent(fv);
   const input: CreateProfileInput = {
-    profile: String(fv.profile ?? '').trim() || agentKind,
-    agentKind,
+    profile: String(fv.profile ?? '').trim() || agent.agentKind,
+    ...agent,
     appId: String(fv.appId ?? '').trim(),
     appSecret: String(fv.appSecret ?? '').trim(),
     tenant: readTenant(fv.tenant),
@@ -132,6 +143,7 @@ export async function writeNewProfile(
   try {
     profileConfig = await createBootstrapProfileConfig({
       agentKind: input.agentKind,
+      orca: input.orca,
       accounts: encrypted.accounts,
       preferences: encrypted.preferences,
       secrets: encrypted.secrets,

@@ -2,12 +2,24 @@ import type { AccessMode } from '../config/permissions';
 import type { ProfileConfig } from '../config/profile-schema';
 import { BRIDGE_SYSTEM_PROMPT } from './bridge-system-prompt';
 
-export type AgentCapabilityId = 'claude' | 'codex';
+/** Native process sessions can be selected through the session catalog. */
+export type NativeAgentId = 'claude' | 'codex';
+export type AgentCapabilityId = NativeAgentId | 'orca';
+
+/** The bridge sends a framed user message to the existing Home. Its model and permissions belong to Orca. */
+export const ORCA_CAPABILITY = {
+  agentId: 'orca',
+  sessionKind: 'fixed-home',
+  promptInjection: 'framed-user-message',
+  supportsNativeHistory: false,
+  modelSelection: 'home',
+  permissions: { source: 'home' },
+} as const;
 export type AgentSessionKind = 'claude-session' | 'codex-thread';
 export type PromptInjectionMode = 'append-system-prompt' | 'stdin-prefix';
 
 export interface AgentCapability {
-  agentId: AgentCapabilityId;
+  agentId: NativeAgentId;
   sessionKind: AgentSessionKind;
   promptInjection: PromptInjectionMode;
   systemPrompt: string;

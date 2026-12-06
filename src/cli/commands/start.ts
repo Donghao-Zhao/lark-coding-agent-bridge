@@ -86,6 +86,7 @@ export interface StartOptions {
   config?: string;
   profile?: string;
   agent?: string;
+  orcaSession?: string;
   workspace?: string;
   appId?: string;
   appSecret?: string;

@@ -233,6 +233,7 @@ class ManagedProfile {
         workspaces: this.workspaces,
         controls: nextControls,
         appPaths: nextRuntime.appPaths,
+        deferOrcaDispatch: nextRuntime.profileConfig.agentKind === 'orca',
       });
       try {
         await this.bridge.disconnect();
@@ -260,6 +261,9 @@ class ManagedProfile {
       this.profileConfig = nextRuntime.profileConfig;
       this.agent = nextAgent;
       this.controls = nextControls;
+      // The old instance may have persisted a late receipt or queued intake
+      // while the replacement connected. Scan after its workers have drained.
+      await nextBridge.activateOrcaDispatch?.();
     } finally {
       if (nextAppLock) await nextAppLock.release().catch(() => undefined);
       this.restarting = false;

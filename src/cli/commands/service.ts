@@ -21,6 +21,7 @@ import { stopProcessEntry, type StopProcessEntryResult } from './ps';
 export interface ServiceStartOptions {
   profile?: string;
   agent?: string;
+  orcaSession?: string;
   workspace?: string;
   appId?: string;
   appSecret?: string;
@@ -153,6 +154,7 @@ async function ensureBridgeConfigured(
   const { cfg, profile, profileConfig, appPaths, configPath } = await resolveProfileRuntime({
     profile: opts.profile,
     agent: opts.agent,
+    orcaSession: opts.orcaSession,
     workspace: opts.workspace,
     appId: opts.appId,
     appSecret: opts.appSecret,
@@ -605,6 +607,7 @@ async function maybeResolveProfileRuntime(
 }
 
 function agentDisplay(agentKind: ProcessEntry['agentKind']): { id: string; displayName: string } {
+  if (agentKind === 'orca') return { id: 'orca', displayName: 'Orca' };
   return agentKind === 'codex'
     ? { id: 'codex', displayName: 'Codex CLI' }
     : { id: 'claude', displayName: 'Claude Code' };

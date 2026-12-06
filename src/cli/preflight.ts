@@ -53,7 +53,8 @@ export async function preFlightChecks(opts: PreFlightOptions): Promise<void> {
 }
 
 async function checkLarkCli(opts: PreFlightOptions): Promise<void> {
-  if (opts.skipCheckLarkCli) return;
+  // An existing Orca Home owns its tool environment. The bridge only calls Orca's local CLI.
+  if (opts.skipCheckLarkCli || opts.profileConfig?.agentKind === 'orca') return;
   const bridgeConfig = opts.bridgeConfig;
   const appPaths = opts.appPaths;
   const privateBinding = bridgeConfig !== undefined && appPaths !== undefined && opts.larkChannel !== undefined;

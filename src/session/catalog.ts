@@ -3,9 +3,9 @@ import { open, readFile, rename, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
-import type { AgentCapabilityId } from '../agent/capability';
+import type { NativeAgentId } from '../agent/capability';
 
-export type CatalogAgentId = AgentCapabilityId;
+export type CatalogAgentId = NativeAgentId;
 export type SessionCatalogStatus = 'active' | 'archived';
 
 export interface SessionCatalogIdentity {

@@ -4,6 +4,7 @@ import * as p from '@clack/prompts';
 import { runRegistrationWizard } from '../bot/wizard';
 import { detectInstalledAgents, type DetectedAgent } from '../cli/agent-detection';
 import {
+  bootstrapOrcaConfig,
   createBootstrapCodexConfig,
   createBootstrapProfileConfig,
   resolveBootstrapWorkspace,
@@ -56,6 +57,7 @@ export interface ResolveProfileRuntimeOptions {
   config?: string;
   profile?: string;
   agent?: string;
+  orcaSession?: string;
   workspace?: string;
   appId?: string;
   appSecret?: string;
@@ -103,12 +105,13 @@ export async function resolveProfileRuntime(
   }
   const requestedAgent = agentKindFromString(opts.agent);
   const explicitProfile = opts.profile;
-  const activeProfile = explicitProfile ?? (await readActiveProfile(rootDir));
+  const activeProfile = explicitProfile ?? await readActiveProfile(rootDir) ??
+    (await loadRootConfig(recoveryConfigFile))?.activeProfile;
   let profile = activeProfile ?? requestedAgent;
   if (!profile && opts.allowBootstrap) {
     const detected = await detectInstalledAgents();
     if (detected.length === 0) {
-      throw new Error('no supported local agent found; install claude or codex first');
+      throw new Error('no supported local agent found; install claude or codex, or configure a local Home with --agent orca --orca-session <address>');
     }
     if (detected.length > 1) {
       const selected = await selectDetectedAgent(detected, opts.selectAgent);
@@ -135,6 +138,7 @@ export async function resolveProfileRuntime(
     configFile: configPath,
     workspace: opts.workspace,
     ...(migrationAgent ? { agentKind: migrationAgent } : {}),
+    ...(needsMigration ? { orca: bootstrapOrcaConfig(migrationAgent, opts.orcaSession) } : {}),
     ...(needsMigration && migrationAgent === 'codex'
       ? { codex: await createBootstrapCodexConfig(undefined) }
       : {}),
@@ -161,6 +165,9 @@ export async function resolveProfileRuntime(
       throw new Error(`profile not found: ${profile}`);
     }
     assertRequestedAgentMatchesExistingProfile(profile, profileConfig, requestedAgent);
+    if (opts.orcaSession !== undefined && opts.orcaSession !== profileConfig.orca?.session) {
+      throw new Error('Requested Orca session differs from the saved profile.');
+    }
     const runtimeUpgrade = upgradeLegacyRuntimeDefaults(rootConfig, profile);
     if (runtimeUpgrade.changed) {
       rootConfig = runtimeUpgrade.rootConfig;
@@ -187,9 +194,11 @@ export async function resolveProfileRuntime(
   const existing = await loadConfig(configPath);
   if (isComplete(existing)) {
     assertBootstrapAppMatchesExistingConfig(opts, profile, existing);
+    const orca = bootstrapOrcaConfig(requestedAgent, opts.orcaSession);
     const cfg = await maybeMigratePlaintextSecret(existing, configPath, appPaths);
     const profileConfig = createRuntimeProfileConfig({
       agentKind: requestedAgent ?? 'claude',
+      orca,
       accounts: cfg.accounts,
       preferences: cfg.preferences,
       secrets: cfg.secrets,
@@ -206,10 +215,12 @@ export async function resolveProfileRuntime(
   }
   const bootstrapAgent = resolveBootstrapAgent(requestedAgent, profile) ?? 'claude';
   const workspace = opts.workspace;
+  const orca = bootstrapOrcaConfig(bootstrapAgent, opts.orcaSession);
   const fresh = await resolveBootstrapAppConfig(opts);
   const encrypted = await encryptedConfigForProfile(fresh, appPaths);
   const profileConfig = await createBootstrapProfileConfig({
     agentKind: bootstrapAgent,
+    orca,
     accounts: encrypted.accounts,
     preferences: encrypted.preferences,
     secrets: encrypted.secrets,
@@ -235,10 +246,12 @@ async function bootstrapProfileIntoExistingRoot(args: {
   const { rootConfig, profile, requestedAgent, opts, appPaths, configPath } = args;
   const bootstrapAgent = resolveBootstrapAgent(requestedAgent, profile) ?? 'claude';
   const workspace = opts.workspace;
+  const orca = bootstrapOrcaConfig(bootstrapAgent, opts.orcaSession);
   const fresh = await resolveBootstrapAppConfig(opts);
   const encrypted = await encryptedConfigForProfile(fresh, appPaths);
   const profileConfig = await createBootstrapProfileConfig({
     agentKind: bootstrapAgent,
+    orca,
     accounts: encrypted.accounts,
     preferences: encrypted.preferences,
     secrets: encrypted.secrets,

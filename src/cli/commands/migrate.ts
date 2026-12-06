@@ -1,6 +1,6 @@
 import { mkdir, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { createBootstrapCodexConfig } from '../profile-bootstrap';
+import { bootstrapOrcaConfig, createBootstrapCodexConfig } from '../profile-bootstrap';
 import { promptLine } from '../prompt';
 import { stopProcessEntry } from './ps';
 import {
@@ -20,6 +20,7 @@ export interface MigrateOptions {
   config?: string;
   profile?: string;
   agent?: string;
+  orcaSession?: string;
   confirmStopActiveBridgeProcesses?: (
     processes: ActiveBridgeMigrationProcess[],
   ) => Promise<boolean> | boolean;
@@ -50,6 +51,7 @@ export async function runMigrate(opts: MigrateOptions): Promise<void> {
     configFile: configPath,
     profile: opts.profile,
     ...(agentKind ? { agentKind } : {}),
+    ...(needsV2Migration ? { orca: bootstrapOrcaConfig(agentKind, opts.orcaSession) } : {}),
     ...(needsV2Migration && agentKind === 'codex'
       ? { codex: await createBootstrapCodexConfig(undefined) }
       : {}),

@@ -1,5 +1,8 @@
 import { execFile, type ExecFileException } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
+import { canonicalizeJcs } from '../../session/jcs';
+import type { OrcaChatReceipt } from './checkpoint';
 
 const executeFile = promisify(execFile);
 // Orca session-address grammar, excluding group sessions and reserved process handles.
@@ -13,7 +16,7 @@ const preAdmissionCodes = new Set([
 
 export class OrcaSendNotAdmitted extends Error {}
 
-function isRequestId(value: unknown): value is string {
+export function isRequestId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 }
 
@@ -22,7 +25,7 @@ interface OrcaResponse {
   _meta?: { runtimeId?: unknown };
   result?: {
     status?: unknown;
-    receipt?: { kind?: unknown; orcaSessionId?: unknown; requestId?: unknown; delivery?: unknown };
+    receipt?: { kind?: unknown; orcaSessionId?: unknown; requestId?: unknown; delivery?: unknown; chat?: unknown };
   };
   error?: { code?: unknown; data?: { orchestrationRequestId?: unknown } };
 }
@@ -64,6 +67,7 @@ function sendFailure(error: ExecFileException & { stdout?: string }, expectedRun
 export interface OrcaSendAccepted {
   status: 'accepted';
   receipt: {
+    chat?: OrcaChatReceipt;
     kind: 'chat';
     orcaSessionId: string;
     requestId: string;
@@ -71,9 +75,29 @@ export interface OrcaSendAccepted {
   };
 }
 
-export function validateOrcaText(session: string, text: string): string {
-  const id = sessionAddress.exec(session)?.[1];
+export function validChatReceipt(value: unknown, prompt: string): value is OrcaChatReceipt {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const r = value as Partial<OrcaChatReceipt>;
+  const nonempty = (s: unknown): s is string => typeof s === 'string' && !!s.trim();
+  if (![r.sessionId, r.operationId, r.fingerprint, r.epoch].every(nonempty) ||
+      (r.commandFingerprint !== undefined && !nonempty(r.commandFingerprint)) ||
+      typeof r.fence !== 'number' || !Number.isSafeInteger(r.fence) || r.fence < 0) return false;
+  // Orca 1.4.291 fingerprints agentSession.send's canonical body with SHA-256.
+  // The chat's internal sessionId may differ from its public Orca address.
+  const payload = { method: 'agentSession.send', sessionId: r.sessionId,
+    fields: { body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: prompt }] } } };
+  const fingerprint = createHash('sha256').update(canonicalizeJcs(payload)).digest('hex');
+  return r.fingerprint === fingerprint;
+}
+
+export function validateOrcaSession(session: unknown): string {
+  const id = typeof session === 'string' && sessionAddress.exec(session)?.[1];
   if (!id) throw new Error('Expected an explicit, non-group Orca session address.');
+  return id;
+}
+
+export function validateOrcaText(session: string, text: string): string {
+  const id = validateOrcaSession(session);
   if (typeof text !== 'string' || !text.length || text.includes('\0')) {
     throw new Error('Orca message text must be nonempty and contain no NUL.');
   }
@@ -85,6 +109,7 @@ export async function sendOrcaText(
   text: string,
   timeoutMs = 65_000,
   expectedRuntimeId?: string,
+  signal?: AbortSignal,
 ): Promise<OrcaSendAccepted> {
   const id = validateOrcaText(session, text);
 
@@ -96,6 +121,7 @@ export async function sendOrcaText(
       shell: false,
       encoding: 'utf8',
       timeout: timeoutMs,
+      signal,
       killSignal: 'SIGKILL',
     });
     response = parseResponse(stdout);
@@ -108,12 +134,14 @@ export async function sendOrcaText(
     response?.ok !== true || response.result?.status !== 'accepted' ||
     (expectedRuntimeId !== undefined && response._meta?.runtimeId !== expectedRuntimeId) ||
     receipt?.kind !== 'chat' || receipt.orcaSessionId !== id || !isRequestId(receipt.requestId) ||
+    (receipt.chat !== undefined && !validChatReceipt(receipt.chat, text)) ||
     (receipt.delivery !== 'admitted_queued' && receipt.delivery !== 'admitted_submitted')
   ) {
     throw new Error('Missing or invalid Orca acceptance receipt for the requested session. Send outcome unknown.');
   }
   return {
     status: 'accepted',
-    receipt: { kind: 'chat', orcaSessionId: id, requestId: receipt.requestId, delivery: receipt.delivery },
+    receipt: { kind: 'chat', orcaSessionId: id, requestId: receipt.requestId, delivery: receipt.delivery,
+      ...(receipt.chat !== undefined ? { chat: receipt.chat } : {}) },
   };
 }

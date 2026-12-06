@@ -1,3 +1,4 @@
+import type { OrcaDisposition, OrcaRunCheckpoint } from './orca/checkpoint';
 import type { AgentAvailability } from './preflight';
 import type { ClaudePermissionMode, CodexSandboxMode } from '../config/permissions';
 
@@ -24,12 +25,14 @@ export type AgentEvent =
       threadId?: string;
       terminationReason: 'normal' | 'interrupted' | 'timeout';
     }
-  | { type: 'error'; message: string; terminationReason: 'failed' | 'interrupted' | 'timeout' };
+  | { type: 'error'; message: string; orcaDisposition?: OrcaDisposition; terminationReason: 'failed' | 'interrupted' | 'timeout' };
 
 export const CLAUDE_DEFAULT_PERMISSION_MODE: ClaudePermissionMode = 'bypassPermissions';
 
 export interface AgentRunOptions {
   runId: string;
+  signal?: AbortSignal;
+  orcaCheckpoint?: OrcaRunCheckpoint;
   prompt: string;
   cwd?: string;
   sessionId?: string;

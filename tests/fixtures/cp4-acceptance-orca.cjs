@@ -1,0 +1,90 @@
+#!/usr/bin/env node
+// One local CLI invocation per process. Only the synthetic scenario directory is shared.
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
+
+const dir = process.env.CP4_FAKE_ORCA_DIR;
+const file = name => path.join(dir, name);
+const read = name => JSON.parse(fs.readFileSync(file(name), 'utf8'));
+function write(name, value) {
+  const temp = file(name + '.' + process.pid);
+  fs.writeFileSync(temp, JSON.stringify(value));
+  fs.renameSync(temp, file(name));
+}
+const settings = read('scenario.json');
+const scenario = process.env.CP4_FAKE_ORCA_SCENARIO || settings.scenario;
+const runtimeId = settings.runtimeId || 'cp4-local-runtime';
+const [command, verb, ...args] = process.argv.slice(2);
+const flag = name => args.find(arg => arg.startsWith('--' + name + '='))?.slice(name.length + 3);
+const session = settings.session;
+const orcaSessionId = session.slice('orca_session_id:'.length);
+
+let recorded = false;
+function record(details) {
+  fs.appendFileSync(file('calls.jsonl'), JSON.stringify({ verb, ...details }) + '\n');
+  recorded = true;
+}
+function emit(envelope, exitCode = 0) {
+  console.log(JSON.stringify({ ...envelope, _meta: { runtimeId } }));
+  process.exitCode = exitCode;
+}
+const ok = (result, code) => emit({ ok: true, result }, code);
+
+async function main() {
+  if (command !== 'agent' || !args.includes('--environment=local') || !args.includes('--json')) {
+    throw Error('expected a JSON local agent command');
+  }
+  if (verb === 'read' && args[0] === session) {
+    const entries = read('history.json');
+    const limit = Number(flag('limit'));
+    record({ session, entries: entries.length });
+    return ok({ kind: 'chat', source: 'chat', orcaSessionId, state: 'done',
+      limited: entries.length > limit, entries: entries.slice(-limit) });
+  }
+  if (verb === 'send' && flag('id') === session && flag('text')) {
+    const requestId = randomUUID();
+    const prompt = flag('text');
+    record({ session, requestId, prompt });
+    const receipts = read('receipts.json');
+    receipts[requestId] = { requestId, prompt };
+    write('receipts.json', receipts);
+    if (scenario === 'send_unknown' || scenario === 'send_refused') {
+      return emit({ ok: false, error: {
+        code: scenario === 'send_refused' ? 'agent_unknown' : 'operation_unknown',
+        message: 'synthetic send error',
+      } }, 1);
+    }
+    return ok({ status: 'accepted', receipt: { kind: 'chat', requestId, orcaSessionId,
+      delivery: 'admitted_submitted' } });
+  }
+  if (verb === 'wait') {
+    const requestId = args[0];
+    const receipt = read('receipts.json')[requestId];
+    if (!receipt) throw Error('wait for an unrecognized request');
+    const { prompt } = receipt;
+    const previousWaits = fs.readFileSync(file('calls.jsonl'), 'utf8').trimEnd().split('\n')
+      .map(line => JSON.parse(line)).filter(call => call.verb === 'wait' && call.requestId === requestId);
+    const timedOut = (scenario === 'timeout_twice' && previousWaits.length < 2)
+      || (scenario === 'timeout_until_resume' && !fs.existsSync(file('resume')));
+    record({ requestId, timedOut });
+    if (settings.waitDelayMs) await delay(settings.waitDelayMs);
+    if (timedOut) return ok({ requestId, orcaSessionId, status: 'timed_out', stage: 'turn_running' }, 2);
+    const entries = read('history.json');
+    if (!entries.some(entry => entry.role === 'user' && entry.text === prompt)) {
+      const nonce = prompt.match(/\[bridge-reply ([a-f0-9-]+)\]/)?.[1];
+      const answer = prompt.includes('tokB') ? 'ACK-B' : 'ACK-A';
+      const text = nonce ? `[bridge-reply ${nonce}]\n${answer}\n[/bridge-reply ${nonce}]` : answer;
+      entries.push({ kind: 'message', role: 'user', text: prompt }, { kind: 'message', role: 'assistant', text });
+      write('history.json', entries);
+    }
+    return ok({ requestId, orcaSessionId, status: 'done', turn: 'own', outcome: 'success' });
+  }
+  throw Error('unexpected fixture target or verb');
+}
+main().catch(error => {
+  if (!recorded) record({ invalid: true });
+  console.error(error.message);
+  process.exitCode = 1;
+});

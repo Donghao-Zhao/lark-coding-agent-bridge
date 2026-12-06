@@ -4,6 +4,7 @@ import type {
   NormalizedMessage,
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
+import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
@@ -45,7 +46,7 @@ import {
   toPolicyAttachment,
   toPromptAttachment,
 } from '../media/attachment';
-import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
+import { canUseDm, canUseGroup, requireMentionForChat, type AccessDecision } from '../policy/access';
 import { MeetingManager } from '../meeting/manager';
 import type { VcRequestClient } from '../meeting/api';
 import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrator';
@@ -62,6 +63,9 @@ import { recordRunSessionEvent, startRunFlow } from './run-flow';
 import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
 import { PendingQueue } from './pending-queue';
+import { OrcaImDispatcher } from './orca-im-dispatcher';
+import { createOrcaMessageLedger } from './orca-ledger';
+import { createOrcaSdkCache } from './orca-sdk-cache';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { lookupMessageThreadId } from './thread-id';
@@ -169,6 +173,7 @@ function stringifyArgs(args: unknown[]): string {
 export interface BridgeChannel {
   channel: LarkChannel;
   disconnect(): Promise<void>;
+  activateOrcaDispatch?(): Promise<void>;
 }
 
 export interface StartChannelDeps {
@@ -178,11 +183,17 @@ export interface StartChannelDeps {
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
   controls: Controls;
-  appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'>;
+  appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'> & Partial<Pick<AppPaths, 'rootDir'>>;
+  /** On a connect-before-disconnect handoff, receive now and drain after the old connection closes. */
+  deferOrcaDispatch?: boolean;
 }
 
 export async function startChannel(deps: StartChannelDeps): Promise<BridgeChannel> {
   const { cfg, agent, sessions, sessionCatalog, workspaces, controls } = deps;
+  const isOrca = controls.profileConfig.agentKind === 'orca';
+  if (isOrca && (agent.id !== 'orca' || !controls.profileConfig.orca?.session)) {
+    throw new Error('Orca profile requires its configured Orca adapter and session.');
+  }
   const activeRuns = new ActiveRuns();
   // ChatModeCache stays per-bridge-instance — invalidated on restart along
   // with everything else. Topic-mode chats only need one chat.get() call ever.
@@ -197,7 +208,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // the encrypted keystore / env / file / exec provider. Re-resolved on
   // every startChannel so /account change picks up new secrets.
   const appSecret = await resolveAppSecret(cfg, deps.appPaths);
-  const callbackNonceStore = deps.appPaths?.mediaDir
+  const callbackNonceStore = !isOrca && deps.appPaths?.mediaDir
     ? new CallbackNonceStore(join(dirname(deps.appPaths.mediaDir), 'callback-nonces.json'))
     : undefined;
   await callbackNonceStore?.load();
@@ -236,7 +247,12 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         ? 'https://open.larksuite.com'
         : 'https://open.feishu.cn',
     source: 'lark-channel-bridge',
-    logger: buildQuietLogger(),
+    ...(isOrca ? { cache: createOrcaSdkCache() } : {}),
+    // The SDK can put an entire failed HTTP body in its logger arguments.
+    logger: isOrca ? {
+      error: () => log.warn('sdk', 'error'), warn: () => log.warn('sdk', 'warn'),
+      info: () => {}, debug: () => {}, trace: () => {},
+    } : buildQuietLogger(),
     policy: {
       dmMode: 'open',
       requireMention: false,
@@ -246,6 +262,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     // debounce + run-chain policy (see pending-queue + runChain below).
     safety: {
       chatQueue: { enabled: false },
+      ...(isOrca ? { dedup: { ttl: 0, maxEntries: 0 } } : {}),
     },
     // Attach raw Feishu event body to normalized events so we can read fields
     // the normalizer drops (e.g. action.form_value on CardKit 2.0 form submits).
@@ -270,6 +287,15 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   };
 
   const channel = createLarkChannel(opts);
+  const appId = cfg.accounts.app.id;
+  const orca = isOrca ? new OrcaImDispatcher({
+    agent, channel, appId, session: controls.profileConfig.orca!.session,
+    ledger: createOrcaMessageLedger({ rootDir: join(
+      deps.appPaths?.rootDir ?? dirname(controls.configPath), 'orca-inbox',
+      createHash('sha256').update(appId).digest('hex'),
+    ) }),
+    allowed: ({ chatType, chatId, senderId }) => !!senderId && imAccess(controls, chatType, chatId, senderId).ok,
+  }) : undefined;
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 
   // Pending → run handoff: while a run is active on a chat, block its pending
@@ -331,10 +357,15 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   // Counter for stdout reconnect escalation; reset on `reconnected`.
   let consecutiveReconnects = 0;
+  // Preserve arrival order through asynchronous chat/thread lookups and ledger writes.
+  // Waiting for an agent answer is separate, so intake can persist the next message.
+  let intakeTail = Promise.resolve();
+  let transportClosed = false;
 
   channel.on({
     message: async (msg) => {
-      await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
+      if (orca && transportClosed) return;
+      const intake = () => withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
           channel,
           agent,
@@ -349,13 +380,19 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           logThreadModeOverride,
           executor,
           pool,
+          orca,
         }),
-      ).catch((err) => log.fail('intake', err));
+      );
+      if (!orca) return intake().catch(err => log.fail('intake', err));
+      const current = intakeTail.then(intake).catch(() => { throw new Error('orca-intake-failed'); });
+      intakeTail = current.catch(() => log.warn('orca', 'intake-failed'));
+      await current;
     },
     reject: (evt) => {
       log.info('intake', 'reject', { chatId: evt.chatId, reason: evt.reason });
     },
     cardAction: async (evt) => {
+      if (orca) return;
       await withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
         await handleCardAction({
           channel,
@@ -376,6 +413,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       }).catch((err) => log.fail('cardAction', err));
     },
     comment: async (evt) => {
+      if (orca) return;
       await withTrace({ chatId: 'comment' }, async () => {
         await handleCommentMention({
           channel,
@@ -412,6 +450,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     // Classify common WS errors into the `network` phase so /doctor and grep
     // can find them without scanning generic `ws.fail` entries.
     error: (err) => {
+      if (orca) { log.warn('ws', 'orca-channel-error'); return; }
       const msg = err?.message ?? String(err);
       if (/ENOTFOUND|getaddrinfo/.test(msg)) {
         log.fail('network', err, { kind: 'dns', code: err.code });
@@ -431,7 +470,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // botOpenId getter is resolved by then.
   const meetingConfig = () => controls.profileConfig.meeting;
   let meetingManager: MeetingManager | undefined;
-  if (meetingConfig().enabled) {
+  if (!orca && meetingConfig().enabled) {
     meetingManager = new MeetingManager({
       client: channel.rawClient as unknown as VcRequestClient,
       config: meetingConfig,
@@ -472,6 +511,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     appId: cfg.accounts.app.id,
   });
   await ownerRefresh.start();
+  if (!deps.deferOrcaDispatch) await orca?.start().catch(async (err) => {
+    ownerRefresh.stop();
+    await channel.disconnect();
+    throw err;
+  });
   const knownChatsRefresh = startKnownChatsRefreshTimer(channel, controls);
 
   const identity = channel.botIdentity;
@@ -508,7 +552,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   return {
     channel,
+    ...(orca && deps.deferOrcaDispatch ? { activateOrcaDispatch: () => orca.start(true) } : {}),
     disconnect: async () => {
+      const orcaStopped = orca?.stop();
       activeRuns.pauseNewRuns('bridge-disconnect');
       ownerRefresh.stop();
       knownChatsRefresh.stop();
@@ -520,12 +566,18 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       controls.meeting = undefined;
       pending.cancelAll();
       const [disconnectResult, stopAllResult, ...flushResults] = await Promise.allSettled([
-        channel.disconnect(),
+        channel.disconnect().finally(async () => {
+          // Include callbacks entered while the old transport was closing.
+          // The successor may scan only after their intake writes settle.
+          transportClosed = true;
+          await intakeTail;
+        }),
         activeRuns.stopAll(),
         sessions.flush(),
         sessionCatalog?.flush(),
         callbackNonceStore?.flush(),
         workspaces.flush(),
+        orcaStopped,
       ]);
       if (stopAllResult.status === 'rejected') {
         log.fail('disconnect', stopAllResult.reason, { step: 'stopAll' });
@@ -625,6 +677,7 @@ interface IntakeDeps {
   logThreadModeOverride: LogThreadModeOverride;
   executor: RunExecutor;
   pool: ProcessPool;
+  orca?: OrcaImDispatcher;
 }
 
 type LogThreadModeOverride = (input: {
@@ -632,6 +685,17 @@ type LogThreadModeOverride = (input: {
   resolvedMode: ChatMode;
   threadId: string;
 }) => void;
+
+function imAccess(controls: Controls, chatType: ChatMode, chatId: string, senderId: string): AccessDecision {
+  const cfg = controls.profileConfig;
+  if (chatType === 'p2p') return canUseDm(cfg, controls, senderId);
+  const group = canUseGroup(cfg, controls, chatId, senderId);
+  if (!group.ok || cfg.agentKind !== 'orca' || cfg.mode !== 'personal' || !cfg.access.allowedChats.length) return group;
+  // An explicitly scoped personal Home admits only a permitted person in a
+  // listed room. Apply the same rule to intake, restart and final delivery.
+  if (!cfg.access.allowedChats.includes(chatId)) return { ok: false, reason: 'denied-chat' };
+  return canUseDm(cfg, controls, senderId);
+}
 
 async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const {
@@ -649,7 +713,40 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     executor,
     pool,
   } = deps;
-  const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
+  if (deps.orca && (msg.senderId === channel.botIdentity?.openId || msg.senderId === controls.profileConfig.accounts.app.id)) return;
+  const accessDecision = imAccess(controls, msg.chatType, msg.chatId, msg.senderId);
+  if (!accessDecision.ok) {
+    log.info('intake', 'skip-not-allowed-user', {
+      chatId: msg.chatId,
+      sender: msg.senderId.slice(-6),
+      reason: accessDecision.reason,
+    });
+    if (!deps.orca && msg.chatType !== 'p2p' && accessDecision.reason === 'denied-chat' && msg.mentionedBot) {
+      void sendNonAllowedGroupHint(channel, msg.chatId, msg.messageId).catch((err) =>
+        log.warn('intake', 'non-allowed-hint-failed', { err: String(err) }),
+      );
+    }
+    return;
+  }
+
+  // Group-mention policy. p2p is always unrestricted; in groups (regular and
+  // topic) we drop messages that don't @bot when the user has opted into the
+  // quiet-by-default behavior. A per-chat override (set from /config's group
+  // picker) takes priority over the global setting, so one group can respond
+  // to everything while others stay @-only (or vice versa). Slash commands are
+  // NOT exempt — the user chose strict mode so the group stays uniformly quiet
+  // unless mentioned. @全员 is already filtered by SDK
+  // (`respondToMentionAll: false`), so any event reaching here is either
+  // targeted or undirected chatter.
+  if (
+    msg.chatType !== 'p2p' &&
+    requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId) &&
+    !msg.mentionedBot
+  ) {
+    log.info('intake', 'skip-no-mention', { chatId: msg.chatId, chatType: msg.chatType });
+    return;
+  }
+
   // Resolve scope (and underlying chat mode) once at intake — every
   // downstream consumer keys off these.
   const resolvedMode = await chatModeCache.resolve(channel, msg.chatId);
@@ -661,7 +758,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   // the event dropped `thread_id`, backfill it from the raw message — the same
   // recovery the card-click path uses.
   let threadId = msg.threadId;
-  if (!threadId && resolvedMode === 'topic') {
+  if (!threadId && (resolvedMode === 'topic' || (deps.orca && msg.chatType === 'group'))) {
     threadId = await lookupMessageThreadId(channel, msg.messageId);
     if (threadId) {
       log.info('intake', 'thread-id-backfilled', {
@@ -698,43 +795,16 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     threadId,
     msgId: msg.messageId,
     sender: msg.senderId,
-    preview,
+    ...(deps.orca ? {} : { preview: msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content }),
     resources: msg.resources.length,
   });
 
-  const accessDecision =
-    msg.chatType === 'p2p'
-      ? canUseDm(controls.profileConfig, controls, msg.senderId)
-      : canUseGroup(controls.profileConfig, controls, msg.chatId, msg.senderId);
-  if (!accessDecision.ok) {
-    log.info('intake', 'skip-not-allowed-user', {
-      scope,
-      sender: msg.senderId.slice(-6),
-      reason: accessDecision.reason,
-    });
-    if (msg.chatType !== 'p2p' && accessDecision.reason === 'denied-chat' && msg.mentionedBot) {
-      void sendNonAllowedGroupHint(channel, msg.chatId, msg.messageId).catch((err) =>
-        log.warn('intake', 'non-allowed-hint-failed', { err: String(err) }),
-      );
+  if (deps.orca) {
+    if (emsg.rawContentType !== 'text' || emsg.resources.length || !emsg.content.trim()) {
+      log.info('orca', 'skip-non-text');
+      return;
     }
-    return;
-  }
-
-  // Group-mention policy. p2p is always unrestricted; in groups (regular and
-  // topic) we drop messages that don't @bot when the user has opted into the
-  // quiet-by-default behavior. A per-chat override (set from /config's group
-  // picker) takes priority over the global setting, so one group can respond
-  // to everything while others stay @-only (or vice versa). Slash commands are
-  // NOT exempt — the user chose strict mode so the group stays uniformly quiet
-  // unless mentioned. @全员 is already filtered by SDK
-  // (`respondToMentionAll: false`), so any event reaching here is either
-  // targeted or undirected chatter.
-  if (
-    msg.chatType !== 'p2p' &&
-    requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId) &&
-    !msg.mentionedBot
-  ) {
-    log.info('intake', 'skip-no-mention', { scope, chatType: msg.chatType });
+    await deps.orca.receive(emsg, scope, chatMode);
     return;
   }
 

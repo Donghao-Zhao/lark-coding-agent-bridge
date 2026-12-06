@@ -1,3 +1,4 @@
+import { validateOrcaSession } from '../agent/orca/send';
 import type {
   AppCredentials,
   AppPreferences,
@@ -13,7 +14,26 @@ import {
   type PermissionSource,
 } from './permissions';
 
-export type AgentKind = 'claude' | 'codex';
+export type AgentKind = 'claude' | 'codex' | 'orca';
+
+export function isAgentKind(kind: unknown): kind is AgentKind {
+  return kind === 'claude' || kind === 'codex' || kind === 'orca';
+}
+
+export interface OrcaConfig {
+  session: string;
+  timeoutMs?: number;
+}
+
+export function normalizeOrcaConfig(input: unknown): OrcaConfig {
+  const raw = input as Partial<OrcaConfig> | undefined;
+  if (!raw || typeof raw.session !== 'string') throw new Error('Orca requires a configured local session (--orca-session).');
+  validateOrcaSession(raw.session);
+  if (raw.timeoutMs !== undefined && (!Number.isSafeInteger(raw.timeoutMs) || raw.timeoutMs <= 0 || raw.timeoutMs > 2_147_483_647)) {
+    throw new Error('Invalid Orca timeoutMs.');
+  }
+  return { session: raw.session, ...(raw.timeoutMs === undefined ? {} : { timeoutMs: raw.timeoutMs }) };
+}
 export type SandboxMode = CodexSandboxMode;
 export type { AccessMode, PermissionConfig, PermissionSource };
 
@@ -160,6 +180,7 @@ export interface ProfileConfig {
   permissions: PermissionConfig;
   permissionSource?: PermissionSource;
   codex?: CodexConfig;
+  orca?: OrcaConfig;
   attachments: AttachmentConfig;
   comments: CommentConfig;
   /** In-meeting agent settings. See {@link MeetingConfig}. */
@@ -204,6 +225,7 @@ export interface CreateDefaultProfileConfigInput {
   sandbox?: Partial<SandboxConfig>;
   permissions?: Partial<PermissionConfig>;
   codex?: CodexConfig;
+  orca?: OrcaConfig;
   secrets?: SecretsConfig;
 }
 
@@ -238,6 +260,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     };
     sandbox?: Partial<SandboxConfig>;
     permissions?: Partial<PermissionConfig>;
+    orca?: unknown;
     codex?: CodexConfig & { flags?: unknown };
     attachments?: Partial<AttachmentConfig>;
     comments?: unknown;
@@ -248,8 +271,8 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   if (raw.schemaVersion !== 2) {
     throw new Error('profile schemaVersion must be 2');
   }
-  if (raw.agentKind !== 'claude' && raw.agentKind !== 'codex') {
-    throw new Error('agentKind must be claude or codex');
+  if (!isAgentKind(raw.agentKind)) {
+    throw new Error('agentKind must be claude, codex or orca');
   }
   const accounts = normalizeAccounts(raw.accounts);
   if (raw.agentKind === 'codex' && !raw.codex) {
@@ -283,6 +306,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     sandbox,
     permissions,
     permissionSource,
+    ...(raw.agentKind === 'orca' ? { orca: normalizeOrcaConfig(raw.orca) } : {}),
     ...(raw.codex ? { codex: normalizeCodex(raw.codex) } : {}),
     attachments: {
       maxCount: numberOr(raw.attachments?.maxCount, 10),

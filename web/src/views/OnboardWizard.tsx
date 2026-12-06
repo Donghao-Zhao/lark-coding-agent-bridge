@@ -30,6 +30,7 @@ function uniqueName(base: string, existing: string[]): string {
 
 export function OnboardWizard({ onCreated }: { onCreated: (profile: string) => void }) {
   const [agentKind, setAgentKind] = useState<AgentKind>("claude");
+  const [orcaSession, setOrcaSession] = useState("");
   const [profileName, setProfileName] = useState("");
   const [botName, setBotName] = useState("");
   const [detected, setDetected] = useState<AgentKind[]>([]);
@@ -103,6 +104,7 @@ export function OnboardWizard({ onCreated }: { onCreated: (profile: string) => v
       const r = await apiPost<{ profile: string }>("/api/profiles/qr/finish", {
         sessionId: qr.sessionId,
         agentKind,
+        ...(agentKind === "orca" ? { orcaSession: orcaSession.trim() } : {}),
         profile: profileName.trim(),
       });
       toast.success(`profile「${r.profile}」已创建`);
@@ -133,9 +135,17 @@ export function OnboardWizard({ onCreated }: { onCreated: (profile: string) => v
             <SelectContent>
               <SelectItem value="claude">Claude Code</SelectItem>
               <SelectItem value="codex">Codex</SelectItem>
+              <SelectItem value="orca">Orca</SelectItem>
             </SelectContent>
           </Select>
         </div>
+        {agentKind === "orca" && (
+          <div className="space-y-1.5">
+            <Label htmlFor="orca-home">本机 Orca Home 会话地址</Label>
+            <Input id="orca-home" value={orcaSession} onChange={(e) => setOrcaSession(e.target.value)}
+              placeholder="orca_session_id:…" />
+          </div>
+        )}
         <div className="space-y-1.5">
           <Label>Profile 名称</Label>
           <Input
@@ -150,7 +160,8 @@ export function OnboardWizard({ onCreated }: { onCreated: (profile: string) => v
         <div className="flex justify-end">
           <Button
             onClick={confirmCreate}
-            disabled={phase === "creating" || !profileName.trim() || existing.includes(profileName.trim())}
+            disabled={phase === "creating" || !profileName.trim() || existing.includes(profileName.trim()) ||
+              (agentKind === "orca" && !orcaSession.trim())}
           >
             {phase === "creating" ? "创建中…" : "确定创建"}
           </Button>
@@ -185,7 +196,7 @@ export function OnboardWizard({ onCreated }: { onCreated: (profile: string) => v
         )}
       </div>
       {detected.length === 0 && (
-        <p className="text-center text-xs text-muted-foreground">未检测到已安装的 agent，请确保 claude 或 codex 已安装。</p>
+        <p className="text-center text-xs text-muted-foreground">未检测到 Claude 或 Codex。使用 Orca 时，请在扫码后填写本机 Home 会话地址。</p>
       )}
       <p className="text-center text-xs text-muted-foreground">扫码人会成为应用 owner，自动豁免访问控制。</p>
     </div>

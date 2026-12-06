@@ -1,0 +1,61 @@
+import type { OrcaPrepared } from './checkpoint';
+import { isRequestId } from './send';
+
+// Two spare entries in the second read let a full count-limited window grow without shifting.
+export const readLimit = 100;
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+type Entry = Record<string, unknown>;
+
+export function validEntry(value: unknown): value is Entry {
+  if (!isRecord(value) || (value.shortened !== undefined && typeof value.shortened !== 'boolean')) return false;
+  switch (value.kind) {
+    case 'message':
+      return (value.role === 'user' || value.role === 'assistant' || value.role === 'system') &&
+        typeof value.text === 'string';
+    case 'question':
+    case 'approval':
+      return typeof value.text === 'string' && value.pending === false;
+    case 'error':
+      return typeof value.text === 'string';
+    case 'tool':
+      return typeof value.name === 'string';
+    default:
+      return false;
+  }
+}
+
+const questionEnd = '\nEnd of question.';
+
+function framePrefix(nonce: string) {
+  return [
+    'Answer the question below. In your final reply put these exact markers on the first and last lines.',
+    'Put only your answer between the markers. Use no outer code fence or tools.',
+    '[bridge-reply ' + nonce + ']', '[/bridge-reply ' + nonce + ']', 'Question:', '',
+  ].join('\n');
+}
+
+export function frame(text: string, nonce: string) {
+  return framePrefix(nonce) + text + questionEnd;
+}
+
+function validBaseline(value: unknown): value is OrcaPrepared['baseline'] {
+  if (!isRecord(value) || !Array.isArray(value.entries) || typeof value.limited !== 'boolean') return false;
+  const e = value.entries;
+  return e.length <= readLimit - 2 && e.every(validEntry) && e.at(-1)?.kind === 'message' &&
+    e.at(-1)?.role === 'assistant' && (value.limited || !e.some(entry => entry.shortened === true));
+}
+
+// Check the persisted envelope's grammar. Only session and nonce can be
+// independently matched to a local lease before an acceptance exists.
+export function validPrepared(prepared: OrcaPrepared) {
+  if (!isRecord(prepared) || prepared.version !== 1 || !isRequestId(prepared.nonce) ||
+      typeof prepared.dispatchToken !== 'string' || !prepared.dispatchToken.trim() ||
+      typeof prepared.runtimeId !== 'string' || !prepared.runtimeId.trim() ||
+      typeof prepared.prompt !== 'string' || !validBaseline(prepared.baseline)) return false;
+  const prefix = framePrefix(prepared.nonce);
+  if (!prepared.prompt.startsWith(prefix) || !prepared.prompt.endsWith(questionEnd)) return false;
+  const question = prepared.prompt.slice(prefix.length, -questionEnd.length);
+  return question.length > 0 && !question.includes('\0') && !question.includes(prepared.nonce) &&
+    !JSON.stringify(prepared.baseline.entries).includes(prepared.nonce);
+}

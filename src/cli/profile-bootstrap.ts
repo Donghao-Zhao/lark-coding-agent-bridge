@@ -1,7 +1,7 @@
 import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AgentPreflightError } from '../agent/preflight';
-import { createDefaultProfileConfig, type AgentKind, type ProfileConfig } from '../config/profile-schema';
+import { createDefaultProfileConfig, normalizeOrcaConfig, type OrcaConfig, type AgentKind, type ProfileConfig } from '../config/profile-schema';
 import type { AppConfig } from '../config/schema';
 import { resolveWorkingDirectory } from '../policy/workspace';
 import { resolveExecutablePath } from './agent-detection';
@@ -14,6 +14,7 @@ export interface BootstrapProfileInput {
   workspace?: string;
   defaultWorkspace?: string;
   codexBinaryPath?: string;
+  orca?: OrcaConfig;
   profileDir?: string;
 }
 
@@ -34,6 +35,7 @@ export async function createBootstrapProfileConfig(
     accounts: input.accounts,
     preferences: input.preferences,
     secrets: input.secrets,
+    ...(input.orca ? { orca: input.orca } : {}),
     ...(codex ? { codex } : {}),
   });
   if (workspace) {
@@ -46,6 +48,12 @@ export async function createBootstrapProfileConfig(
     await mkdir(join(input.profileDir, 'codex-home'), { recursive: true });
   }
   return profile;
+}
+
+export function bootstrapOrcaConfig(kind: AgentKind | undefined, session: unknown): OrcaConfig | undefined {
+  if (kind === 'orca') return normalizeOrcaConfig({ session });
+  if (session !== undefined) throw new Error('--orca-session requires --agent orca.');
+  return undefined;
 }
 
 export async function resolveBootstrapWorkspace(workspace: string): Promise<string> {

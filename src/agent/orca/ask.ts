@@ -1,22 +1,18 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, rmdir } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
-import { OrcaSendNotAdmitted, sendOrcaText, validateOrcaText } from './send';
+import { OrcaSendNotAdmitted, isRequestId, sendOrcaText, validChatReceipt, validateOrcaText } from './send';
+import { acquireOrcaHome } from './home-lock';
+import { OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint } from './checkpoint';
+import { frame, isRecord, readLimit, validPrepared, validEntry } from './prepared';
 
-// Two spare entries in the second read let a full count-limited window grow without shifting.
-const readLimit = 100;
 const localTarget = ['--environment=local', '--json'];
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 
-async function observe(args: string[], timeoutMs: number) {
+async function observe(args: string[], timeoutMs: number, signal?: AbortSignal) {
   return new Promise<{ code: number; runtimeId: string; result: Record<string, unknown> }>((resolve, reject) => {
     execFile(process.env.ORCA_CLI_COMMAND || 'orca', ['agent', ...args, ...localTarget],
-      { shell: false, encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL' }, (error, stdout) => {
+      { shell: false, encoding: 'utf8', signal, timeout: timeoutMs, killSignal: 'SIGKILL' }, (error, stdout) => {
         // An Orca timed_out wait exits 2 with a successful RPC response. Never expose child errors or argv.
         const code = error ? error.code : 0;
         if (typeof code === 'number' && !error?.signal) {
@@ -36,26 +32,8 @@ async function observe(args: string[], timeoutMs: number) {
 
 type Entry = Record<string, unknown>;
 
-function validEntry(value: unknown): value is Entry {
-  if (!isRecord(value) || (value.shortened !== undefined && typeof value.shortened !== 'boolean')) return false;
-  switch (value.kind) {
-    case 'message':
-      return (value.role === 'user' || value.role === 'assistant' || value.role === 'system') &&
-        typeof value.text === 'string';
-    case 'question':
-    case 'approval':
-      return typeof value.text === 'string' && value.pending === false;
-    case 'error':
-      return typeof value.text === 'string';
-    case 'tool':
-      return typeof value.name === 'string';
-    default:
-      return false;
-  }
-}
-
-async function readChat(session: string, id: string, limit: number, timeoutMs: number, expectedRuntime?: string) {
-  const { code, result, runtimeId } = await observe(['read', session, `--limit=${limit}`], timeoutMs);
+async function readChat(session: string, id: string, limit: number, timeoutMs: number, signal?: AbortSignal, expectedRuntime?: string) {
+  const { code, result, runtimeId } = await observe(['read', session, `--limit=${limit}`], timeoutMs, signal);
   const entries: unknown = result.entries;
   if (code !== 0 || (expectedRuntime !== undefined && expectedRuntime !== runtimeId) || result.kind !== 'chat' ||
       result.source !== 'chat' || result.orcaSessionId !== id || result.state !== 'done' ||
@@ -74,12 +52,12 @@ function remaining(deadline: number) {
 }
 
 async function waitForOwnTurn(
-  id: string, requestId: string, runtimeId: string, deadline: number,
+  id: string, requestId: string, runtimeId: string, deadline: number, signal?: AbortSignal,
 ) {
   for (;;) {
     const budget = remaining(deadline);
     const seconds = Math.min(12, Math.ceil(budget / 1000));
-    const wait = await observe(['wait', requestId, `--timeout=${seconds}`], Math.min(budget, seconds * 1000 + 10_000));
+    const wait = await observe(['wait', requestId, `--timeout=${seconds}`], Math.min(budget, seconds * 1000 + 10_000), signal);
     const r = wait.result;
     if (wait.runtimeId !== runtimeId || r.orcaSessionId !== id || r.requestId !== requestId) {
       throw new Error('Orca wait target or request ID could not be verified.');
@@ -104,7 +82,7 @@ function completeMessage(entry: Entry | undefined, role: string): entry is Entry
 }
 
 function verifiedAnswer(
-  before: Awaited<ReturnType<typeof readChat>>, after: Awaited<ReturnType<typeof readChat>>,
+  before: OrcaPrepared['baseline'], after: Awaited<ReturnType<typeof readChat>>,
   prompt: string, start: string, end: string,
 ) {
   const prefix = after.entries.slice(0, -2);
@@ -125,65 +103,115 @@ function verifiedAnswer(
   return answer;
 }
 
-async function lockHome(id: string) {
-  // Shared by every bridge profile/config root belonging to this local OS user.
-  const parent = join(homedir(), '.lark-channel', 'registry', 'locks', 'orca-ask');
-  const lock = join(parent, id + '.lock');
-  try {
-    await mkdir(parent, { recursive: true, mode: 0o700 });
-    await mkdir(lock, { mode: 0o700 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error('Orca Home busy or locked by an unresolved ask. Check its prior request before retrying.');
-    }
-    throw new Error('Could not acquire the local Orca Home lock.');
+function validateResume(a: OrcaAccepted, token: string, session: string, id: string, text: string) {
+  if (!validPrepared(a) || a.dispatchToken !== token || a.session !== session ||
+      a.orcaSessionId !== id || !isRequestId(a.requestId) || a.prompt !== frame(text, a.nonce) ||
+      (a.delivery !== 'admitted_submitted' && a.delivery !== 'admitted_queued') ||
+      (a.chat !== undefined && !validChatReceipt(a.chat, a.prompt))) {
+    throw new OrcaAskError('Incomplete or contradictory Orca acceptance evidence.', 'reconcile');
   }
-  return lock;
 }
 
-export async function askOrcaText(session: string, text: string, timeoutMs = 120_000) {
+export async function askOrcaText(
+  session: string, text: string, timeoutMs = 120_000,
+  checkpoint?: OrcaRunCheckpoint, signal?: AbortSignal,
+) {
   const id = validateOrcaText(session, text);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
     throw new Error('Expected a positive Orca ask timeout in milliseconds (at most 2147483647).');
   }
+  if (checkpoint !== undefined && (!checkpoint || typeof checkpoint.dispatchToken !== 'string' ||
+      !checkpoint.dispatchToken.trim() || typeof checkpoint.onVerified !== 'function' || (checkpoint.mode !== 'resume' && !(checkpoint.mode === 'new' &&
+      typeof checkpoint.beforeSend === 'function' && typeof checkpoint.onAccepted === 'function')))) {
+    throw new OrcaAskError('Invalid Orca checkpoint context.', 'reconcile');
+  }
   const deadline = performance.now() + timeoutMs;
-  const lock = await lockHome(id);
-  let mayRelease = true;
-  let requestId: string | undefined;
+  const resumed = checkpoint?.mode === 'resume' ? structuredClone(checkpoint.accepted) : undefined;
+  if (checkpoint?.mode === 'resume') validateResume(resumed!, checkpoint.dispatchToken, session, id, text);
+  const nonce = resumed?.nonce ?? randomUUID();
+  if (signal?.aborted) throw new OrcaAskError('Local Orca run stopped.', resumed ? 'resume_wait' : 'not_sent', 'interrupted');
+  const lock = await acquireOrcaHome(id, nonce, resumed);
+  let release = !resumed;
+  let disposition: OrcaDisposition = resumed ? 'resume_wait' : 'not_sent';
+  let accepted = resumed;
   try {
-    const before = await readChat(session, id, readLimit - 2, remaining(deadline));
-    const nonce = randomUUID();
-    const start = `[bridge-reply ${nonce}]`;
-    const end = `[/bridge-reply ${nonce}]`;
-    if (text.includes(nonce) || JSON.stringify(before.entries).includes(nonce)) {
-      throw new Error('Orca reply marker already present before send.');
+    if (!accepted) {
+      const before = await readChat(session, id, readLimit - 2, remaining(deadline), signal);
+      if (text.includes(nonce) || JSON.stringify(before.entries).includes(nonce)) {
+        throw new Error('Orca reply marker already present before send.');
+      }
+      const prepared: OrcaPrepared = { version: 1, dispatchToken: checkpoint?.dispatchToken ?? nonce,
+        session, nonce, prompt: frame(text, nonce), runtimeId: before.runtimeId,
+        baseline: { entries: before.entries, limited: before.limited } };
+      if (checkpoint?.mode === 'new') {
+        try { await checkpoint.beforeSend(structuredClone(prepared)); }
+        catch { throw new Error('Could not persist the pre-send checkpoint.'); }
+      }
+      signal?.throwIfAborted();
+      const sendBudget = remaining(deadline);
+      release = false;
+      disposition = 'reconcile';
+      const { receipt } = await sendOrcaText(session, prepared.prompt, Math.min(65_000, sendBudget), before.runtimeId, signal);
+      const { kind: _kind, ...proof } = receipt;
+      accepted = { ...prepared, ...proof };
+      if (checkpoint?.mode === 'new') {
+        try {
+          await lock.recordAcceptance(accepted);
+          await checkpoint.onAccepted(structuredClone(accepted));
+        } catch { throw new Error('Could not persist the accepted Orca checkpoint.'); }
+      }
     }
-    // Orca trims the outer text of displayed entries. Fixed final text keeps business whitespace interior.
-    const prompt = [
-      'Answer the question below. In your final reply put these exact markers on the first and last lines.',
-      'Put only your answer between the markers. Use no outer code fence or tools.', start, end,
-      'Question:', text, 'End of question.',
-    ].join('\n');
-    const sendBudget = remaining(deadline);
-    mayRelease = false;
-    const { receipt } = await sendOrcaText(session, prompt, Math.min(65_000, sendBudget), before.runtimeId);
-    requestId = receipt.requestId;
-    const answered = await waitForOwnTurn(id, requestId, before.runtimeId, deadline);
-    mayRelease = true; // The lock is still held through the final read.
-    if (!answered) throw new Error('Orca request ended without a successful own turn.');
-    const after = await readChat(session, id, readLimit, remaining(deadline), before.runtimeId);
-    const answer = verifiedAnswer(before, after, prompt, start, end);
+    disposition = 'resume_wait';
+    signal?.throwIfAborted();
+    const answered = await waitForOwnTurn(id, accepted.requestId, accepted.runtimeId, deadline, signal);
+    // A checkpointed successful turn remains fenced through verified-answer persistence.
+    release = !answered || !checkpoint;
+    if (!answered) {
+      disposition = 'terminal';
+      throw new Error('Orca request ended without a successful own turn.');
+    }
+    const after = await readChat(session, id, readLimit, remaining(deadline), signal, accepted.runtimeId);
+    const answer = verifiedAnswer(accepted.baseline, after, accepted.prompt, '[bridge-reply ' + nonce + ']',
+      '[/bridge-reply ' + nonce + ']');
+    signal?.throwIfAborted();
     remaining(deadline);
-    return { answer, requestId, orcaSessionId: receipt.orcaSessionId };
-  } catch (error) {
-    if (error instanceof OrcaSendNotAdmitted) mayRelease = true;
-    const reason = error instanceof Error ? error.message : 'Orca ask failed.';
-    const receipt = requestId ? ` Request ID ${requestId}.` : '';
-    const lockNotice = mayRelease ? '' : ' Home locked. Check Orca before another send.';
-    throw new Error(reason + receipt + lockNotice);
-  } finally {
-    if (mayRelease) {
-      try { await rmdir(lock); } catch { throw new Error('Could not release the local Orca Home lock.'); }
+    if (checkpoint) {
+      release = false;
+      const verified = { text: answer, requestId: accepted.requestId, orcaSessionId: id };
+      await lock.recordVerification(accepted, verified);
+      signal?.throwIfAborted();
+      remaining(deadline);
+      try {
+        await checkpoint.onVerified(verified);
+      } catch {
+        throw new OrcaAskError('Could not persist the verified Orca answer.', 'resume_wait',
+          signal?.aborted ? 'interrupted' : performance.now() >= deadline ? 'timeout' : 'failed');
+      }
+      release = true;
+      // A committed answer is deliverable from the ledger. A local stop during
+      // persistence must suppress this run's output without invalidating that commit.
+      if (signal?.aborted || performance.now() >= deadline) {
+        throw new OrcaAskError('Local Orca observation ended after answer persistence.', 'resume_wait',
+          signal?.aborted ? 'interrupted' : 'timeout');
+      }
     }
+    return { answer, requestId: accepted.requestId, orcaSessionId: id };
+  } catch (err) {
+    if (err instanceof OrcaAskError) throw err;
+    if (err instanceof OrcaSendNotAdmitted) { release = true; disposition = 'not_sent'; }
+    const stopped = signal?.aborted;
+    const timedOut = !stopped && performance.now() >= deadline;
+    if (disposition === 'resume_wait') {
+      if (!stopped && !timedOut) disposition = 'reconcile';
+      else release = false;
+    }
+    const reason = stopped ? 'Local Orca observation stopped.' : timedOut ? 'Local Orca ask deadline reached.' :
+      err instanceof Error ? err.message : 'Local Orca ask failed.';
+    const info = accepted ? ' Request ID ' + accepted.requestId + '.' : '';
+    throw new OrcaAskError(reason + info + (release ? '' : ' Home locked. Check Orca before another send.'),
+      disposition, stopped ? 'interrupted' : timedOut ? 'timeout' : 'failed');
+  } finally {
+    try { if (release) await lock.release(); else await lock.preserve(); }
+    catch { throw new OrcaAskError('Could not finalize the local Orca Home lock.', 'reconcile'); }
   }
 }
