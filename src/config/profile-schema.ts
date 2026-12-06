@@ -25,6 +25,8 @@ export interface OrcaConfig {
   timeoutMs?: number;
   /** Personal profiles only. Admit private messages from access.allowedUsers exclusively. */
   dmOnly?: boolean;
+  /** Present on personal profiles that gate DMs by allowedUsers and groups by direct mention. */
+  mentionGroups?: string[];
 }
 
 /** Creation input only. The explicit list becomes access.allowedUsers in the saved profile. */
@@ -32,27 +34,36 @@ export interface OrcaBootstrapConfig extends OrcaConfig {
   allowedUsers?: string[];
 }
 
-export function validateOrcaDmOnly(input: unknown, agentKind: AgentKind, mode: unknown): void {
-  const value = (input as { dmOnly?: unknown } | undefined)?.dmOnly;
-  if (value === undefined || value === false) return;
-  if (value !== true) throw new Error('orca.dmOnly must be a boolean.');
-  if (agentKind !== 'orca' || (mode !== undefined && mode !== 'personal')) {
-    throw new Error('orca.dmOnly requires a personal Orca profile.');
+export function normalizeOrcaAccess(input: unknown, agentKind: AgentKind, mode: unknown): Pick<OrcaConfig, 'dmOnly' | 'mentionGroups'> {
+  const { dmOnly, mentionGroups } = (input ?? {}) as Partial<OrcaConfig>;
+  const personal = agentKind === 'orca' && (mode === undefined || mode === 'personal');
+  if (dmOnly !== undefined && typeof dmOnly !== 'boolean') throw new Error('orca.dmOnly must be a boolean.');
+  if (mentionGroups !== undefined) {
+    if (!personal) throw new Error('orca.mentionGroups requires a personal Orca profile.');
+    if (dmOnly) throw new Error('orca.mentionGroups cannot be used with orca.dmOnly=true.');
+    if (!Array.isArray(mentionGroups) || !Array.from(mentionGroups).every(id => typeof id === 'string' && /^oc_[A-Za-z0-9_-]+$/u.test(id))) {
+      throw new Error('orca.mentionGroups requires an array of Feishu chat IDs beginning with oc_.');
+    }
   }
+  if (dmOnly && !personal) throw new Error('orca.dmOnly requires a personal Orca profile.');
+  return {
+    ...(dmOnly === undefined ? {} : { dmOnly }),
+    ...(mentionGroups === undefined ? {} : { mentionGroups: [...new Set(mentionGroups)] }),
+  };
 }
 
 export function normalizeOrcaConfig(input: unknown, mode?: unknown): OrcaConfig {
   const raw = input as Partial<OrcaConfig> | undefined;
   if (!raw || typeof raw.session !== 'string') throw new Error('Orca requires a configured local session (--orca-session).');
   validateOrcaSession(raw.session);
-  validateOrcaDmOnly(raw, 'orca', mode);
+  const access = normalizeOrcaAccess(raw, 'orca', mode);
   if (raw.timeoutMs !== undefined && (!Number.isSafeInteger(raw.timeoutMs) || raw.timeoutMs <= 0 || raw.timeoutMs > 2_147_483_647)) {
     throw new Error('Invalid Orca timeoutMs.');
   }
   return {
     session: raw.session,
     ...(raw.timeoutMs === undefined ? {} : { timeoutMs: raw.timeoutMs }),
-    ...(raw.dmOnly === undefined ? {} : { dmOnly: raw.dmOnly }),
+    ...access,
   };
 }
 export type SandboxMode = CodexSandboxMode;
@@ -299,7 +310,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   if (!isAgentKind(raw.agentKind)) {
     throw new Error('agentKind must be claude, codex or orca');
   }
-  if (raw.agentKind !== 'orca') validateOrcaDmOnly(raw.orca, raw.agentKind, raw.mode);
+  if (raw.agentKind !== 'orca') normalizeOrcaAccess(raw.orca, raw.agentKind, raw.mode);
   const accounts = normalizeAccounts(raw.accounts);
   if (raw.agentKind === 'codex' && !raw.codex) {
     throw new Error('codex profile requires codex configuration');

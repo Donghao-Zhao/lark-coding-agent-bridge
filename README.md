@@ -61,6 +61,17 @@ Send the bot a short text DM from the listed account. In this mode even the owne
 
 Preserve the other profiles, credentials and file permissions (0600 on POSIX). Start this profile explicitly after saving. `profile create` creates a new profile. The first profile becomes active, and adding another leaves the existing selection in place.
 
+### Separate private access and direct group mentions (development branch)
+
+Builds with `profile mention-groups --help` let a personal Orca profile accept direct mentions from human members of selected groups. Only users in `access.allowedUsers` can submit DMs. Use the repeatable `--mention-group <chat-id>` option at profile creation. For an existing profile, replace the whole group list with:
+
+```sh
+lark-channel-bridge profile mention-groups orca 'oc_<group-chat-id>'
+lark-channel-bridge restart --profile orca
+```
+
+Use the chat ID for this Feishu application. Membership grants access only in the listed group. Other groups, ordinary group messages and mentions of everyone do not trigger Orca. Use `profile mention-groups orca --clear` and restart to revoke group access. An explicit empty `profiles.orca.orca.mentionGroups` list keeps the strict DM policy. Existing profiles without the field retain their previous policy. All admitted conversations use the profile's configured Home. Let requests accepted by an older release finish before switching: a pending receipt without original authorization evidence can keep the Home occupied until reconciled. When downgrading, preserve the new ledger and restore an access configuration the older release supports.
+
 ## First run with Claude Code or Codex CLI
 
 With a fresh state root and a local agent installed and signed in, start the foreground wizard. A configured root runs its selected profile.

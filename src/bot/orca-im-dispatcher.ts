@@ -16,6 +16,7 @@ interface DispatcherOptions {
   appId: string;
   session: string;
   allowed(source: OrcaLedgerSource): boolean;
+  strictPolicy?(): boolean;
 }
 
 /** One configured Home serves all the profile's IM scopes. Keep the queue
@@ -35,12 +36,14 @@ export class OrcaImDispatcher {
     this.target = opts.session.slice('orca_session_id:'.length);
   }
 
-  async receive(msg: NormalizedMessage, scopeId: string, chatType: ChatMode, senderIdType?: OrcaLedgerSource['senderIdType']): Promise<void> {
+  async receive(msg: NormalizedMessage, scopeId: string, chatType: ChatMode,
+    senderIdType?: OrcaLedgerSource['senderIdType'], original?: OrcaLedgerSource['original']): Promise<void> {
     const source: OrcaLedgerSource = {
       appId: this.opts.appId, messageId: msg.messageId, chatId: msg.chatId,
       replyToMessageId: msg.messageId, threadId: msg.threadId,
       chatType: msg.chatType === 'group' && chatType === 'topic' ? 'topic' : msg.chatType, senderId: msg.senderId,
       ...(senderIdType ? { senderIdType } : {}),
+      ...(original ? { original } : {}),
     };
     const input = { source, scopeId, inboundText: msg.content, orcaSessionId: this.target };
     // SDK 0.6.0 releases its delivery lock even when the handler throws.
@@ -127,7 +130,12 @@ export class OrcaImDispatcher {
         // Preserve admission order. A different record's persisted answer
         // and receipt can advance independently of a blocked Home or HTTP call.
         if (homeBlocked && record?.status === 'received') continue;
-        if (record && this.opts.allowed(record.source) && await this.process(record) === 'defer') {
+        // The first delivery and the accepted receipt establish a passive wait/read
+        // on this Home, even when the profile has since switched to DM-only.
+        const original = record?.source.original;
+        const finishAccepted = record?.accepted?.session === this.opts.session && original &&
+          (original.chatType === 'p2p' || original.mentionedOpenId !== undefined);
+        if (record && (this.opts.allowed(record.source) || finishAccepted) && await this.process(record) === 'defer') {
           deferred = true;
           if (!record.verifiedAnswer) homeBlocked = true;
           continue;
@@ -153,6 +161,10 @@ export class OrcaImDispatcher {
       retry();
     }, 1000);
     this.timer.unref();
+  }
+
+  private requiresStrictCheck(source: OrcaLedgerSource): boolean {
+    return source.original !== undefined || this.opts.strictPolicy?.() === true;
   }
 
   private async process(record: OrcaLedgerRecord): Promise<'defer' | void> {
@@ -202,14 +214,17 @@ export class OrcaImDispatcher {
     if (record.status === 'answer_verified') await ledger.prepareOutbound(record.key);
     const result = await ledger.withOutboundClaim(record.key, this.ownerId, async ({ record: owned }) => {
       if (this.stopSignal.signal.aborted) return { kind: 'proven_not_sent', reasonCode: 'not_sent' };
-      if (!owned.verifiedAnswer || !this.opts.allowed(owned.source)) return { kind: 'terminal', reasonCode: 'terminal' };
+      if (!owned.verifiedAnswer) return { kind: 'terminal', reasonCode: 'terminal' };
+      if (!this.opts.allowed(owned.source)) {
+        return { kind: 'terminal', reasonCode: this.requiresStrictCheck(owned.source) ? 'authorization_denied' : 'terminal' };
+      }
       try {
         const feishuMessageId = await replyToOrcaSource(this.opts.channel, owned.source, owned.verifiedAnswer.text, owned.dispatchToken);
         return { kind: 'sent', feishuMessageId };
       } catch {
         return { kind: 'uncertain', reasonCode: 'reply_unknown' };
       }
-    });
+    }, source => !this.requiresStrictCheck(source) || this.opts.allowed(source));
     if (result.kind === 'busy') return 'defer';
     if (result.kind === 'reconcile' && result.record.status === 'outbound_claimed') {
       await ledger.markUncertain(record.key, 'outbound', 'reply_unknown', result.record.revision);
@@ -246,6 +261,9 @@ export class OrcaImDispatcher {
             throw new Error('orca-send-already-owned');
           }
           record = claimed;
+          // If the policy changed while the checkpoint was being written, the
+          // adapter still has positive non-admission evidence and releases Home.
+          if (this.requiresStrictCheck(record.source) && !this.opts.allowed(record.source)) throw new Error('orca-send-unavailable');
         },
         onAccepted: async (accepted) => {
           record = await ledger.recordSendAccepted(key, accepted);

@@ -15,6 +15,7 @@ import {
   runProfileCreate,
   runProfileExport,
   runProfileList,
+  runProfileMentionGroups,
   runProfileRemove,
   runProfileUse,
 } from './commands/profile';
@@ -123,13 +124,21 @@ profile
   .option('--agent <kind>', 'agent kind (claude, codex or orca)')
   .option('--orca-session <address>', 'fixed local Orca chat address for a new Orca profile')
   .option('--dm-only', 'admit only DMs from --allow-user entries, denying everyone if empty (Orca only)')
-  .option('--allow-user <open-id>', 'add a user open ID (Orca only, repeatable). Use --dm-only for exclusive DM access',
+  .option('--allow-user <open-id>', 'add a DM sender (Orca only, repeatable). Use --dm-only or --mention-group for strict DM access',
     (id: string, users: string[] = []) => [...users, id])
+  .option('--mention-group <chat-id>', 'allow direct mentions by members of this chat; DMs use only --allow-user (Orca only, repeatable)',
+    (id: string, groups: string[] = []) => [...groups, id])
   .option('--workspace <path>', 'initial working directory for this profile')
   .option('--app-id <id>', 'use an existing Lark/Feishu app instead of QR app creation')
   .option('--app-secret <secret>', 'App Secret for --app-id; prefer interactive input on shared machines')
   .option('--tenant <tenant>', 'tenant for --app-id (feishu or lark; default feishu)')
   .action(runProfileCreate);
+
+profile
+  .command('mention-groups <name> [chat-ids...]')
+  .description('Replace the personal Orca profile’s direct-mention groups, keeping its explicit DM allowlist')
+  .option('--clear', 'revoke all group access and keep strict DM access')
+  .action(runProfileMentionGroups);
 
 profile
   .command('use <name>')

@@ -61,6 +61,17 @@ lark-channel-bridge run --profile orca
 
 保留其他 profile、凭据及原有文件权限（POSIX 下为 0600）。保存后显式启动该 profile。`profile create` 用于新建，第一个 profile 自动成为活动项，再添加其他 profile 会保留原有选择。
 
+### 分开授权私聊和指定群提及（开发分支）
+
+在支持 `profile mention-groups --help` 的构建中，个人 Orca profile 可允许指定群内的真人成员直接 @机器人。私聊仍只放行 `access.allowedUsers` 中的用户。新建时使用可重复的 `--mention-group <chat-id>`，已有 profile 用下面的命令整体替换群名单：
+
+```sh
+lark-channel-bridge profile mention-groups orca 'oc_<group-chat-id>'
+lark-channel-bridge restart --profile orca
+```
+
+填写本飞书应用下的群 ID。群成员获得的提及权限只在所列群生效；其他群、普通消息和 @全员均不会触发 Orca。使用 `profile mention-groups orca --clear` 清空群名单，随后重启以应用撤权。配置保存在 `profiles.orca.orca.mentionGroups`；显式空数组仍严格限制私聊，旧 profile 缺少该字段时沿用原规则。所有放行的消息共用这个 profile 指定的 Home。首次切换前请让旧版已受理的请求完成：缺少原始授权证据的旧回执可能继续占用该 Home，需逐条对账。回退时应保留新账本，并恢复旧版支持的权限配置。
+
 ## 首次启动 Claude Code 或 Codex CLI
 
 本地 agent 已安装并登录时，可在全新的状态根目录下启动前台向导。已有配置时，此命令运行当前选中的 profile。

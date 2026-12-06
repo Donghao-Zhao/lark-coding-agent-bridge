@@ -296,7 +296,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       deps.appPaths?.rootDir ?? dirname(controls.configPath), 'orca-inbox',
       createHash('sha256').update(appId).digest('hex'),
     ) }),
-    allowed: source => !!source.senderId && imAccess(controls, source).ok,
+    allowed: source => !!source.senderId && imAccess(controls, source, channel.botIdentity?.openId).ok,
+    strictPolicy: () => controls.profileConfig.orca?.mentionGroups !== undefined,
   }) : undefined;
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 
@@ -682,7 +683,31 @@ type LogThreadModeOverride = (input: {
   threadId: string;
 }) => void;
 
-type ImSource = Pick<OrcaLedgerSource, 'appId' | 'chatType' | 'chatId' | 'senderId' | 'senderIdType'>;
+type ImSource = Pick<OrcaLedgerSource, 'appId' | 'chatType' | 'chatId' | 'senderId' | 'senderIdType' | 'original'>;
+
+function originalImSource(msg: NormalizedMessage, botOpenId?: string): ImSource['original'] {
+  // The Feishu dispatcher flattens the V2 header (including app_id) onto the event.
+  // normalize({ includeRaw: true }) keeps that event, although RawMessageEvent types only its body.
+  const raw = msg.raw as (RawMessageEvent & { app_id?: unknown }) | undefined;
+  const sender = raw?.sender;
+  const message = raw?.message;
+  const openId = sender?.sender_id?.open_id;
+  if (!raw || typeof raw.app_id !== 'string' || !raw.app_id || sender?.sender_type !== 'user' ||
+      typeof openId !== 'string' || !/^ou_[A-Za-z0-9_-]+$/u.test(openId) || openId !== msg.senderId ||
+      !message || message.message_type !== 'text' || message.message_id !== msg.messageId || message.chat_id !== msg.chatId ||
+      (message.chat_type !== 'group' && message.chat_type !== 'p2p') || message.chat_type !== msg.chatType) return;
+
+  const original: NonNullable<ImSource['original']> = { appId: raw.app_id, chatId: message.chat_id,
+    chatType: message.chat_type, senderOpenId: openId, senderType: sender.sender_type };
+  if (message.chat_type === 'p2p') return original;
+  if (!botOpenId || !Array.isArray(message.mentions) || message.mentions.some(m => m?.key === '@_all')) return;
+  let text: unknown;
+  try { text = JSON.parse(message.content)?.text; } catch { return; }
+  if (typeof text !== 'string' || /@_all\b/u.test(text)) return;
+  const placeholders = new Set(text.match(/@_user_\d+\b/gu));
+  const target = message.mentions.find(m => placeholders.has(m?.key) && m.id?.open_id === botOpenId);
+  if (target) return { ...original, mentionedOpenId: target.id.open_id };
+}
 
 function dmSenderIdType(msg: NormalizedMessage): ImSource['senderIdType'] {
   if (msg.chatType !== 'p2p') return;
@@ -695,9 +720,22 @@ function dmSenderIdType(msg: NormalizedMessage): ImSource['senderIdType'] {
   }
 }
 
-function imAccess(controls: Controls, source: ImSource): AccessDecision {
+function imAccess(controls: Controls, source: ImSource, botOpenId?: string): AccessDecision {
   const cfg = controls.profileConfig;
   const { chatType, chatId, senderId = '' } = source;
+  const groups = cfg.orca?.mentionGroups;
+  if (cfg.agentKind === 'orca' && groups !== undefined) {
+    const original = source.original;
+    const human = cfg.mode === 'personal' && !!original && original.appId === cfg.accounts.app.id && original.appId === source.appId &&
+      original.senderType === 'user' && original.senderOpenId === senderId && senderId !== botOpenId &&
+      original.chatId === chatId && original.chatType === (chatType === 'topic' ? 'group' : chatType);
+    if (chatType === 'p2p') {
+      const ok = human && cfg.access.allowedUsers.includes(senderId);
+      return { ok, reason: ok ? 'allowed-user' : 'denied-user' };
+    }
+    const ok = human && !!botOpenId && original.mentionedOpenId === botOpenId && groups.includes(chatId);
+    return { ok, reason: ok ? 'allowed-chat' : 'denied-chat' };
+  }
   if (cfg.agentKind === 'orca' && cfg.orca?.dmOnly) {
     if (chatType !== 'p2p') return { ok: false, reason: 'denied-chat' };
     if (source.appId === cfg.accounts.app.id && source.senderIdType === 'open_id' && cfg.access.allowedUsers.includes(senderId)) {
@@ -732,9 +770,12 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   } = deps;
   if (deps.orca && (msg.senderId === channel.botIdentity?.openId || msg.senderId === controls.profileConfig.accounts.app.id)) return;
   const senderIdType = deps.orca ? dmSenderIdType(msg) : undefined;
+  const strict = !!deps.orca && controls.profileConfig.orca?.mentionGroups !== undefined;
+  const botOpenId = channel.botIdentity?.openId;
+  const original = strict ? originalImSource(msg, botOpenId) : undefined;
   const accessDecision = imAccess(controls, {
-    appId: deps.appId, chatType: msg.chatType, chatId: msg.chatId, senderId: msg.senderId, senderIdType,
-  });
+    appId: deps.appId, chatType: msg.chatType, chatId: msg.chatId, senderId: msg.senderId, senderIdType, original,
+  }, botOpenId);
   if (!accessDecision.ok) {
     log.info('intake', 'skip-not-allowed-user', {
       chatId: msg.chatId,
@@ -759,7 +800,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   // (`respondToMentionAll: false`), so any event reaching here is either
   // targeted or undirected chatter.
   if (
-    msg.chatType !== 'p2p' &&
+    !strict && msg.chatType !== 'p2p' &&
     requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId) &&
     !msg.mentionedBot
   ) {
@@ -824,7 +865,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       log.info('orca', 'skip-non-text');
       return;
     }
-    await deps.orca.receive(emsg, scope, chatMode, senderIdType);
+    await deps.orca.receive(emsg, scope, chatMode, senderIdType, original);
     return;
   }
 

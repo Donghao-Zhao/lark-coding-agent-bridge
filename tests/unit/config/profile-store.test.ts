@@ -259,3 +259,23 @@ describe('profile store canonical serialization', () => {
     expect(root.migrations?.permissionDefaultsV1).toEqual(['claude']);
   });
 });
+
+it('round-trips missing, empty and populated mentionGroups and validates direct saves before modifying disk', async () => {
+  const path = join(await tmpRoot(), 'config.json');
+  const session = 'orca_session_id:offline_private_fixture';
+  for (const mentionGroups of [undefined, [], ['oc_a', 'oc_B-2', 'oc_a']]) {
+    const cfg = createDefaultProfileConfig({ agentKind: 'orca', accounts: { app }, orca: { session } });
+    cfg.orca = { session, ...(mentionGroups === undefined ? {} : { mentionGroups }) };
+    const root = createRootConfig('test', cfg);
+    await saveRootConfig(root, path);
+    const saved = await readFile(path, 'utf8');
+    const expected = { session, ...(mentionGroups === undefined ? {} : { mentionGroups: [...new Set(mentionGroups)] }) };
+    expect(JSON.parse(saved).profiles.test.orca).toEqual(expected);
+    expect((await loadRootConfig(path))?.profiles.test?.orca).toEqual(expected);
+    if (mentionGroups !== undefined) {
+      root.profiles.test!.mode = 'team';
+      await expect(saveRootConfig(root, path)).rejects.toThrow(/mentionGroups/);
+      expect(await readFile(path, 'utf8')).toBe(saved);
+    }
+  }
+});

@@ -555,3 +555,20 @@ describe('local Orca message ledger', () => {
     expect(output).not.toContain(answer.text);
   });
 });
+
+it('checks authorization under the final claim lock and records a denial without ever acquiring a claim', async () => {
+  const pending = await readyOutbound();
+  const attempt = vi.fn(async () => ({ kind: 'sent' as const, feishuMessageId: 'om_forbidden' }));
+  const allowed = vi.fn(() => false);
+  const result = await openLedger().withOutboundClaim(key, 'test-owner', attempt, allowed);
+  expect(allowed).toHaveBeenCalledWith(pending.source);
+  expect(attempt).not.toHaveBeenCalled();
+  expect(result).toMatchObject({ kind: 'denied', record: {
+    revision: pending.revision + 1, status: 'failed_terminal', accepted: pending.accepted, verifiedAnswer: pending.verifiedAnswer,
+    terminalFailure: { phase: 'outbound', reasonCode: 'authorization_denied' },
+  } });
+  const reopened = await openLedger().get(key);
+  expect(reopened).toEqual(result.record);
+  expect(reopened?.outboundClaim).toBeUndefined();
+  expect(reopened?.sentReply).toBeUndefined();
+});

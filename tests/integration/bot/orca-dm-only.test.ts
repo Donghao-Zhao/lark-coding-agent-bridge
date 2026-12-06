@@ -2,15 +2,16 @@ import { normalize, type NormalizedMessage, type RawMessageEvent } from '@larksu
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { writeFile } from 'node:fs/promises';
+import { lstat, writeFile } from 'node:fs/promises';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { OrcaAdapter } from '../../../src/agent/orca/adapter';
 import { startChannel, type BridgeChannel } from '../../../src/bot/channel';
+import * as ledgerModule from '../../../src/bot/orca-ledger';
 import { createOrcaMessageLedger, orcaLedgerKey } from '../../../src/bot/orca-ledger';
 import { createBootstrapProfileConfig } from '../../../src/cli/profile-bootstrap';
 import type { Controls } from '../../../src/commands';
 import { resolveAppPaths } from '../../../src/config/app-paths';
-import { savePreferencesConfig } from '../../../src/config/config-ops';
+import { saveAccessConfig, savePreferencesConfig } from '../../../src/config/config-ops';
 import { createRootConfig, loadRootConfig, saveRootConfig } from '../../../src/config/profile-store';
 import { createRuntimeAgent } from '../../../src/runtime/agent-runtime';
 import { resolveProfileRuntime } from '../../../src/runtime/profile-runtime';
@@ -64,10 +65,11 @@ afterEach(async () => {
   }
 });
 
-async function saveProfile(dmOnly?: boolean) {
+async function saveProfile(dmOnly?: boolean, mentionGroups?: string[]) {
   const paths = resolveAppPaths({ profile });
   const cfg = await createBootstrapProfileConfig({
-    agentKind: 'orca', orca: { session, timeoutMs: 9000, ...(dmOnly === undefined ? {} : { dmOnly }) },
+    agentKind: 'orca', orca: { session, timeoutMs: 9000, ...(dmOnly === undefined ? {} : { dmOnly }),
+      ...(mentionGroups === undefined ? {} : { mentionGroups }) },
     accounts: { app: { id: appId, tenant: 'feishu', secret: { source: 'env', id: 'DM_TEST_SECRET' } } },
     workspace: tmp.workspace,
   });
@@ -80,7 +82,7 @@ function ledger() {
   const root = resolveAppPaths({ profile }).rootDir;
   return createOrcaMessageLedger({ rootDir: join(root, 'orca-inbox', createHash('sha256').update(appId).digest('hex')) });
 }
-function cliCalls(): Array<{ verb: string; timedOut?: boolean }> {
+function cliCalls(): Array<{ verb: string; timedOut?: boolean; requestId?: string }> {
   const file = join(tmp.profile, 'calls.jsonl');
   return existsSync(file) ? readFileSync(file, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line)) : [];
 }
@@ -287,4 +289,334 @@ it('rechecks the live DM-only setting in the outbound claim after an authorized 
   });
   expect(h.reply).not.toHaveBeenCalled();
   expect(h.otherSend).not.toHaveBeenCalled();
+});
+
+const userB = 'ou_other_human';
+function original(id: string, sender: string, chat?: string, text?: string) {
+  return { ...message(id, sender, chat, text), app_id: appId };
+}
+
+it('keeps the absent-field owner exception and switches to strict DMs with zero groups when the list is empty', async () => {
+  await saveProfile();
+  const legacy = await open(true);
+  await legacy.inject(original('om_legacy_owner', owner));
+  expect(await ledger().get(key('om_legacy_owner'))).toBeDefined();
+  await bridge!.disconnect();
+  await saveProfile(false, []);
+  const strict = await open(true);
+  for (const sender of [selected, userB, owner, admin]) {
+    const dm = original('om_dm_' + sender, sender);
+    const room = original('om_group_' + sender, sender, group);
+    await strict.inject(dm);
+    await strict.inject(room);
+    expect.soft(Boolean(await ledger().get(key(dm.message.message_id))), dm.message.message_id).toBe(sender === selected);
+    expect.soft(await ledger().get(key(room.message.message_id)), room.message.message_id).toBeUndefined();
+  }
+});
+
+it('admits a listed group or topic direct mention independently of DM membership and legacy mention flags', async () => {
+  await saveProfile(undefined, [group, topic]);
+  const h = await open(true);
+  await saveAccessConfig(h.controls, access => ({ ...access, allowedChats: [], requireMentionInGroup: true,
+    chatRequireMention: { [group]: false, [topic]: true } }));
+  const dm = original('om_B_before', userB);
+  await h.inject(dm);
+  expect(await ledger().get(key(dm.message.message_id))).toBeUndefined();
+  const listed = await h.inject(original('om_group', userB, group));
+  const inTopic = await normalize(original('om_topic', userB, topic), { botIdentity, includeRaw: true });
+  await h.deliver({ ...inTopic, mentionedBot: false }); // raw evidence still proves the direct mention
+  await h.inject(original('om_B_still_denied', userB));
+  expect(await ledger().get(key('om_B_still_denied'))).toBeUndefined();
+  await saveAccessConfig(h.controls, access => ({ ...access, allowedUsers: [...access.allowedUsers, userB] }));
+  const allowedDm = await h.inject(original('om_B_after', userB));
+  await bridge!.activateOrcaDispatch!();
+  await vi.waitFor(() => expect(h.reply.mock.calls.map(([r]) => r.path.message_id)).toEqual(
+    [listed.messageId, inTopic.messageId, allowedDm.messageId]), poll);
+  expect(h.reply.mock.calls[1]![0].data).toHaveProperty('reply_in_thread', true);
+  expect(h.run.mock.calls.map(([opts]) => opts.orcaCheckpoint?.mode)).toEqual(['new', 'new', 'new']);
+  expect(h.otherSend).not.toHaveBeenCalled();
+});
+
+it('rejects cross-app, fabricated identity or mention, broadcast, non-human and unlisted group events', async () => {
+  await saveProfile(undefined, [group]);
+  const h = await open(true);
+  await saveAccessConfig(h.controls, access => ({ ...access, requireMentionInGroup: false, chatRequireMention: { [group]: false } }));
+  const denied = [
+    original('om_unlisted_owner', owner, topic), original('om_unlisted_admin', admin, topic),
+    { ...original('om_other_app', selected, group), app_id: 'cli_another' },
+    { ...original('om_cross_app_dm', selected), app_id: 'cli_another' }, message('om_no_app', selected),
+  ];
+  for (const senderType of ['app', 'bot', undefined]) {
+    for (const room of [group, undefined]) {
+      const event = original('om_type_' + senderType + '_' + room, selected, room);
+      event.sender.sender_type = senderType;
+      denied.push(event);
+    }
+  }
+  for (const fallback of ['user_id', 'union_id'] as const) {
+    const event = original('om_fallback_' + fallback, selected, group);
+    event.sender.sender_id = { [fallback]: selected };
+    denied.push(event);
+  }
+  const base = original('om_missing', selected, group).message;
+  for (const [id, text, mentions] of [
+    ['plain', 'ordinary question', []],
+    ['other_bot', '@_user_1 hello', [{ key: '@_user_1', id: { open_id: 'ou_other_bot' } }]],
+    ['user_id', '@_user_1 hello', [{ key: '@_user_1', id: { user_id: botIdentity.openId } }]],
+    ['all', '@_all hello', [{ key: '@_all', id: { open_id: botIdentity.openId } }]],
+    ['all_and_bot', '@_all @_user_1 hello', base.mentions!],
+    ['stale_mention', 'no mention in my question', base.mentions!],
+    ['other_placeholder', '@_user_10 hello', base.mentions!],
+  ] as const) {
+    const event = original('om_' + id, selected, group);
+    event.message.content = JSON.stringify({ text });
+    event.message.mentions = [...mentions];
+    denied.push(event);
+  }
+  for (const event of denied) {
+    const normalized = await normalize(event, { botIdentity, includeRaw: true });
+    await h.deliver({ ...normalized, mentionedBot: true, senderIsBot: false,
+      mentions: [{ key: '@_user_1', openId: botIdentity.openId, isBot: true }] });
+    expect.soft(await ledger().get(key(normalized.messageId)), normalized.messageId).toBeUndefined();
+  }
+  const genuine = await normalize(original('om_inconsistent', selected, group), { botIdentity, includeRaw: true });
+  for (const change of [{ chatType: 'p2p' as const }, { chatId: topic }, { senderId: userB },
+    { messageId: 'om_substitute' }, { raw: undefined }]) {
+    await h.deliver({ ...genuine, ...change });
+    expect.soft(await ledger().get(key(change.messageId ?? genuine.messageId))).toBeUndefined();
+  }
+  expect(await ledger().listRecoverable()).toEqual([]);
+  expect(h.run).not.toHaveBeenCalled();
+  expect(h.reply).not.toHaveBeenCalled();
+});
+
+it('recovers the first strict source, never upgrades older evidence on redelivery, and replies once', async () => {
+  await saveProfile(true);
+  const first = await open(true);
+  const old = original('om_old_dm', selected);
+  await first.inject(old);
+  const store = ledger();
+  const legacyRow = (await store.get(key(old.message.message_id)))!;
+  expect(legacyRow.source.senderIdType).toBe('open_id');
+  await bridge!.disconnect();
+  await saveProfile(undefined, [group]);
+  const second = await open(true);
+  await second.inject(old);
+  expect(await store.get(legacyRow.key)).toEqual(legacyRow);
+  const fresh = original('om_fresh', userB, group);
+  await second.inject(fresh);
+  await bridge!.disconnect();
+  const third = await open(true);
+  await third.inject(fresh);
+  await bridge!.activateOrcaDispatch!();
+  await vi.waitFor(() => expect(third.reply.mock.calls.map(([r]) => r.path.message_id)).toEqual(['om_fresh']), poll);
+  await third.inject(fresh);
+  await bridge!.disconnect();
+  expect(cliCalls().map(c => c.verb)).toEqual(['read', 'send', 'wait', 'read']);
+  expect(await store.get(legacyRow.key)).toEqual(legacyRow);
+  expect(await store.get(key('om_fresh'))).toMatchObject({ status: 'outbound_sent', source: {
+    original: { appId, chatId: group, chatType: 'group', senderType: 'user', senderOpenId: userB, mentionedOpenId: botIdentity.openId },
+  } });
+});
+
+it('resumes the exact accepted group request on restart using only wait/read', async () => {
+  vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', 'timeout_until_resume');
+  await saveProfile(undefined, [group]);
+  const before = await open();
+  const msg = await before.inject(original('om_accepted', userB, group));
+  await vi.waitFor(() => expect(cliCalls()).toContainEqual(expect.objectContaining({ verb: 'wait', timedOut: true })), poll);
+  await bridge!.disconnect();
+  const originalReceipt = (await ledger().get(key(msg.messageId)))!.accepted!;
+  await writeFile(join(tmp.profile, 'resume'), '');
+  const cut = cliCalls().length;
+  const after = await open(true);
+  await after.inject(original('om_accepted', userB, group));
+  await bridge!.activateOrcaDispatch!();
+  await vi.waitFor(async () => expect((await ledger().get(key(msg.messageId)))?.status).toBe('outbound_sent'), poll);
+  expect(cliCalls().slice(cut).map(c => c.verb)).toEqual(['wait', 'read']);
+  expect(after.run.mock.calls[0]![0].orcaCheckpoint).toMatchObject({ mode: 'resume', accepted: originalReceipt });
+  expect(after.reply).toHaveBeenCalledTimes(1);
+  expect(before.reply).not.toHaveBeenCalled();
+});
+
+it.each(['group', 'dm'])('prevents the final claim when a %s authorization is revoked during an accepted turn', async kind => {
+  vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', 'timeout_until_resume');
+  await saveProfile(undefined, [group]);
+  const h = await open();
+  const msg = await h.inject(original('om_withdrawn', selected, kind === 'group' ? group : undefined));
+  await vi.waitFor(() => expect(cliCalls()).toContainEqual(expect.objectContaining({ verb: 'wait', timedOut: true })), poll);
+  const accepted = (await ledger().get(key(msg.messageId)))!.accepted!;
+  if (kind === 'dm') await saveAccessConfig(h.controls, access => ({ ...access, allowedUsers: [] }));
+  else {
+    await saveProfile(undefined, []);
+    h.controls.profileConfig = (await loadRootConfig(configFile()))!.profiles[profile]!;
+  }
+  await writeFile(join(tmp.profile, 'resume'), '');
+  await vi.waitFor(async () => expect((await ledger().get(key(msg.messageId)))?.status).toBe('failed_terminal'), poll);
+  const row = (await ledger().get(key(msg.messageId)))!;
+  expect(row).toMatchObject({ accepted, verifiedAnswer: { requestId: accepted.requestId },
+    terminalFailure: { phase: 'outbound', reasonCode: 'authorization_denied' } });
+  expect(row.outboundClaim).toBeUndefined();
+  expect(row.sentReply).toBeUndefined();
+  expect(cliCalls().filter(c => c.verb === 'send')).toHaveLength(1);
+  expect(h.reply).not.toHaveBeenCalled();
+  expect(h.otherSend).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('rechecks the group after restart and keeps accepted work with its original evidence (strict intake=%s)', async strictIntake => {
+  vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', 'timeout_until_resume');
+  await saveProfile(undefined, strictIntake ? [group] : undefined);
+  const before = await open();
+  const msg = await before.inject(original('om_previous', selected, group));
+  await vi.waitFor(() => expect(cliCalls()).toContainEqual(expect.objectContaining({ verb: 'wait', timedOut: true })), poll);
+  await bridge!.disconnect();
+  const store = ledger();
+  const prior = (await store.get(key(msg.messageId)))!;
+  expect(prior.status).toBe('send_accepted');
+  await saveProfile(undefined, []); // Revoke the room before the new connection recovers.
+  await writeFile(join(tmp.profile, 'resume'), '');
+  const cut = cliCalls().length;
+  const after = await open(true);
+  const command = await after.inject(original('om_end', selected, undefined, '/status'));
+  await bridge!.activateOrcaDispatch!();
+  await vi.waitFor(() => expect(after.reply.mock.calls.map(([r]) => r.path.message_id)).toEqual([command.messageId]), poll);
+  const recovered = (await store.get(prior.key))!;
+  if (strictIntake) {
+    expect(cliCalls().slice(cut).map(c => c.verb)).toEqual(['wait', 'read']);
+    expect(recovered).toMatchObject({ accepted: prior.accepted, status: 'failed_terminal',
+      terminalFailure: { phase: 'outbound', reasonCode: 'authorization_denied' } });
+  } else {
+    expect(cliCalls().slice(cut)).toEqual([]);
+    expect(recovered).toEqual(prior);
+  }
+  expect(recovered.sentReply).toBeUndefined();
+  expect(recovered.outboundClaim).toBeUndefined();
+});
+
+it.each(['strict', 'CP4'] as const)('switches to dmOnly with an already accepted %s group request ahead of an allowed DM', async origin => {
+  vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', 'timeout_until_resume');
+  await saveProfile(undefined, origin === 'strict' ? [group] : undefined);
+  const first = await open();
+  const a = await first.inject(original('om_group_a', origin === 'strict' ? userB : selected, group, 'tokA'));
+  await vi.waitFor(() => expect(cliCalls().some(call => call.verb === 'wait' && call.timedOut)).toBe(true), poll);
+  await bridge!.disconnect();
+
+  const store = ledger();
+  const old = (await store.get(key(a.messageId)))!;
+  expect(old.status).toBe('send_accepted');
+  expect(Boolean(old.source.original)).toBe(origin === 'strict');
+  const oldId = old.accepted!.requestId;
+  expect(cliCalls().filter(call => call.verb === 'send').map(call => call.requestId)).toEqual([oldId]);
+  const lock = join(tmp.root, '.lark-channel', 'registry', 'locks', 'orca-ask', old.orcaSessionId + '.lock');
+  expect((await lstat(lock)).isSymbolicLink()).toBe(true);
+
+  await saveProfile(true);
+  await writeFile(join(tmp.profile, 'resume'), '');
+  const cut = cliCalls().length;
+  const after = await open(true);
+  await after.inject(original(a.messageId, old.source.senderId!, group, 'tokA')); // redelivery cannot upgrade the old row
+  const b = await after.inject(original('om_dm_b', selected, undefined, 'tokB'));
+  await bridge!.activateOrcaDispatch!();
+  // CP4's second local attempt proves it encountered the same fence on retry.
+  // A strict-origin resume and B's new turn also account for two local attempts.
+  await vi.waitFor(() => expect(after.run.mock.calls.length).toBeGreaterThanOrEqual(2), poll);
+  if (origin === 'CP4') {
+    await bridge!.disconnect();
+    expect(after.run.mock.calls.every(([opts]) => opts.prompt === 'tokB' && opts.orcaCheckpoint?.mode === 'new')).toBe(true);
+    expect(await store.get(old.key)).toEqual(old);
+    expect((await store.get(key(b.messageId)))?.status).toBe('received');
+    expect((await lstat(lock)).isSymbolicLink()).toBe(true);
+    expect(cliCalls().slice(cut)).toEqual([]);
+    expect(after.reply).not.toHaveBeenCalled();
+    return;
+  }
+
+  const completedA = (await store.get(old.key))!;
+  expect(completedA).toMatchObject({ status: 'failed_terminal', revision: old.revision + 3,
+    source: old.source, accepted: old.accepted, verifiedAnswer: { requestId: oldId, text: 'ACK-A' },
+    terminalFailure: { phase: 'outbound', reasonCode: 'authorization_denied' } });
+  // Exactly verify, prepare outbound, deny. A persisted outbound claim would require another revision.
+  expect(completedA.outboundClaim).toBeUndefined();
+  expect(completedA.sentReply).toBeUndefined();
+  await vi.waitFor(async () => expect((await store.get(key(b.messageId)))?.status).toBe('outbound_sent'), poll);
+  const completedB = (await store.get(key(b.messageId)))!;
+  const newId = completedB.accepted!.requestId;
+  expect(newId).not.toBe(oldId);
+  expect(completedB).toMatchObject({ orcaSessionId: old.orcaSessionId, verifiedAnswer: { requestId: newId, text: 'ACK-B' },
+    sentReply: { feishuMessageId: 'om_out_' + b.messageId } });
+  const trace = cliCalls().slice(cut).map(call => [call.verb, call.requestId]);
+  expect(trace).toEqual([['wait', oldId], ['read', undefined], ['read', undefined], ['send', newId], ['wait', newId], ['read', undefined]]);
+  expect(after.run.mock.calls.map(([o]) => o.orcaCheckpoint?.mode)).toEqual(['resume', 'new']);
+  expect(after.reply.mock.calls.map(([r]) => [r.path.message_id, JSON.parse(r.data.content).zh_cn.content[0][0].text]))
+    .toEqual([[b.messageId, 'ACK-B']]);
+  expect(first.reply).not.toHaveBeenCalled();
+  expect(after.otherSend).not.toHaveBeenCalled();
+  await expect(lstat(lock)).rejects.toMatchObject({ code: 'ENOENT' });
+  console.info('dmOnly recovery', { oldId, newId, a: completedA.status, b: completedB.sentReply!.feishuMessageId });
+});
+
+it('switches to dmOnly after a strict group beforeSend is persisted and before Orca submission', async () => {
+  await saveProfile(undefined, [group]);
+  const store = ledger();
+  const create = ledgerModule.createOrcaMessageLedger;
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const factory = vi.spyOn(ledgerModule, 'createOrcaMessageLedger').mockImplementationOnce(options => {
+    const dispatcherLedger = create(options);
+    const prepare = dispatcherLedger.prepareSend;
+    vi.spyOn(dispatcherLedger, 'prepareSend').mockImplementationOnce(async (...args) => {
+      const prepared = await prepare(...args);
+      await hold;
+      return prepared;
+    });
+    return dispatcherLedger;
+  });
+  try {
+    const h = await open();
+    const a = await h.inject(original('om_before_send', userB, group, 'tokA'));
+    await vi.waitFor(async () => expect((await store.get(key(a.messageId)))?.status).toBe('send_prepared'), poll);
+    await saveProfile(true);
+    h.controls.profileConfig = (await loadRootConfig(configFile()))!.profiles[profile]!;
+    release();
+    await vi.waitFor(async () => expect((await store.get(key(a.messageId)))?.status).not.toBe('send_prepared'), poll);
+    expect(cliCalls().map(call => call.verb)).toEqual(['read']);
+    const row = (await store.get(key(a.messageId)))!;
+    expect(row).toMatchObject({ status: 'received', lastOutcome: { phase: 'send', kind: 'proven_not_sent' } });
+    expect(row.accepted).toBeUndefined();
+    expect(row.outboundClaim).toBeUndefined();
+    expect(row.sentReply).toBeUndefined();
+    expect(h.reply).not.toHaveBeenCalled();
+  } finally {
+    release();
+    factory.mockRestore();
+  }
+});
+
+it('switches to dmOnly after a permitted strict-origin claim and rechecks before the HTTP reply', async () => {
+  await saveProfile(undefined, [group]);
+  const store = ledger();
+  const create = ledgerModule.createOrcaMessageLedger;
+  let controls: Controls;
+  const factory = vi.spyOn(ledgerModule, 'createOrcaMessageLedger').mockImplementationOnce(options => {
+    const dispatcherLedger = create(options);
+    const claim = dispatcherLedger.withOutboundClaim;
+    dispatcherLedger.withOutboundClaim = (key, owner, attempt, allowed) => claim(key, owner, async lease => {
+      expect(lease.record.status).toBe('outbound_claimed');
+      await saveProfile(true);
+      controls.profileConfig = (await loadRootConfig(configFile()))!.profiles[profile]!;
+      return attempt(lease);
+    }, allowed);
+    return dispatcherLedger;
+  });
+  try {
+    const h = await open();
+    controls = h.controls;
+    const a = await h.inject(original('om_claimed', userB, group));
+    await vi.waitFor(async () => expect((await store.get(key(a.messageId)))?.status).toBe('failed_terminal'), poll);
+    const row = (await store.get(key(a.messageId)))!;
+    expect(row.terminalFailure).toMatchObject({ phase: 'outbound', reasonCode: 'authorization_denied' });
+    expect(row.outboundClaim).toBeUndefined();
+    expect(row.sentReply).toBeUndefined();
+    expect(h.reply).not.toHaveBeenCalled();
+  } finally { factory.mockRestore(); }
 });

@@ -22,6 +22,15 @@ export interface OrcaLedgerSource {
   senderId?: string;
   /** Present only for a DM whose original raw open_id matched senderId at intake. */
   senderIdType?: 'open_id';
+  /** Copied from the first raw IM event under the strict policy. Topic rooms have raw type 'group'. */
+  original?: {
+    appId: string;
+    chatId: string;
+    chatType: 'p2p' | 'group';
+    senderOpenId: string;
+    senderType: 'user';
+    mentionedOpenId?: string;
+  };
 }
 
 export interface OrcaPrepared {
@@ -85,6 +94,7 @@ export type OrcaOutboundAttempt =
 
 export type OrcaOutboundClaimResult =
   | { kind: 'executed'; record: OrcaLedgerRecord }
+  | { kind: 'denied'; record: OrcaLedgerRecord }
   | { kind: 'already_delivered'; record: OrcaLedgerRecord }
   | { kind: 'busy'; record: OrcaLedgerRecord }
   | { kind: 'invalid_state'; record: OrcaLedgerRecord }
@@ -112,7 +122,8 @@ export interface OrcaMessageLedger {
   recordSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
   recordVerifiedAnswer(key: string, answer: Answer): Promise<OrcaLedgerRecord>;
   prepareOutbound(key: string): Promise<OrcaLedgerRecord>;
-  withOutboundClaim(key: string, ownerId: string, attempt: Attempt): Promise<OrcaOutboundClaimResult>;
+  withOutboundClaim(key: string, ownerId: string, attempt: Attempt,
+    allowed?: (source: OrcaLedgerSource) => boolean): Promise<OrcaOutboundClaimResult>;
   markUncertain(key: string, phase: OrcaLedgerPhase, reasonCode: string, expectedRevision: number): Promise<OrcaLedgerRecord>;
   recordRunOutcome(key: string, expectedRevision: number, outcome: OrcaRunOutcome): Promise<OrcaRunOutcomeResult>;
   resolveSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
@@ -149,7 +160,7 @@ const outcomeKinds = new Set<OutcomeKind>(['proven_not_sent', 'temporary_busy', 
 const maxRetryDelay = 24 * 60 * 60 * 1000;
 const safeReasons = new Set([
   ...outcomeKinds, 'target_busy', 'not_sent', 'resume_wait', 'reconcile', 'admission_unknown',
-  'wait_timeout', 'reply_unknown', 'attempt_threw', 'invalid_outcome', 'missing_reply_id', 'unclassified',
+  'wait_timeout', 'reply_unknown', 'attempt_threw', 'invalid_outcome', 'missing_reply_id', 'unclassified', 'authorization_denied',
 ]);
 
 // Callers supply short reason codes. Keep a closed disk vocabulary even if a secret happens
@@ -165,6 +176,11 @@ export function orcaLedgerKey(appId: string, sourceMessageId: string): string {
 }
 
 function validSource(s: OrcaLedgerSource): boolean {
+  const original = s?.original;
+  if (original !== undefined && (!original || original.appId !== s.appId || original.chatId !== s.chatId ||
+    original.chatType !== (s.chatType === 'topic' ? 'group' : s.chatType) || s.replyToMessageId !== s.messageId ||
+    original.senderType !== 'user' || !id(original.senderOpenId) || original.senderOpenId !== s.senderId ||
+    !optionalId(original.mentionedOpenId))) return false;
   return !!s && id(s.appId) && id(s.messageId) && id(s.chatId) && id(s.replyToMessageId) &&
     (s.senderIdType === undefined || (s.senderIdType === 'open_id' && s.chatType === 'p2p' && id(s.senderId))) &&
     optionalId(s.threadId) && optionalId(s.senderId) && ['topic', 'group', 'p2p'].includes(s.chatType);
@@ -292,7 +308,8 @@ function validateRecord(r: OrcaLedgerRecord): void {
     check(r.status === 'failed_terminal' && (f.phase !== 'outbound' || status === 'outbound_prepared') &&
       phaseFor(status) === f.phase &&
       validFailure(f, time, r.updatedAt) && equal(r.lastOutcome, { ...f, kind: 'terminal' }));
-    minRevision += f.phase === 'outbound' ? 2 : 1;
+    // A policy denial can be committed before a claim exists.
+    minRevision += f.phase === 'outbound' && f.reasonCode !== 'authorization_denied' ? 2 : 1;
   } else {
     check(r.status === status);
     if (r.lastOutcome) {
@@ -545,6 +562,7 @@ export function createOrcaMessageLedger(options: {
       requireThat(input && validSource(input.source) && id(input.scopeId) && optionalId(input.orcaSessionId) &&
         typeof input.inboundText === 'string', 'invalid_input');
       const { appId, messageId, chatId, replyToMessageId, threadId, chatType, senderId, senderIdType } = input.source;
+      const original = input.source.original && { ...input.source.original };
       const source = { appId, messageId, chatId, replyToMessageId, chatType,
         ...(threadId === undefined ? {} : { threadId }), ...(senderId === undefined ? {} : { senderId }) };
       const key = orcaLedgerKey(appId, messageId);
@@ -552,14 +570,14 @@ export function createOrcaMessageLedger(options: {
       const record = await transact(key, (r, at) => {
         if (r) {
           // Redelivery retains the first source's provenance, including its absence on CP4 rows.
-          const { senderIdType: _storedType, ...originalSource } = r.source;
+          const { senderIdType: _storedType, original: _storedOriginal, ...originalSource } = r.source;
           requireThat(equal(originalSource, source) && r.scopeId === input.scopeId && r.inboundText === input.inboundText &&
             (!input.orcaSessionId || !r.orcaSessionId || r.orcaSessionId === input.orcaSessionId), 'conflict');
           duplicate = true;
           return !r.orcaSessionId && input.orcaSessionId ? change(r, at, { orcaSessionId: input.orcaSessionId }) : r;
         }
         return { version: 1, key, appId, sourceMessageId: messageId,
-          source: senderIdType ? { ...source, senderIdType } : source, scopeId: input.scopeId,
+          source: { ...source, ...(senderIdType ? { senderIdType } : {}), ...(original ? { original } : {}) }, scopeId: input.scopeId,
           inboundText: input.inboundText, orcaSessionId: input.orcaSessionId, dispatchToken: mintToken(),
           status: 'received', revision: 1, createdAt: at, updatedAt: at };
       });
@@ -582,15 +600,19 @@ export function createOrcaMessageLedger(options: {
       requireThat(r.status === 'answer_verified', 'invalid_state');
       return change(r, at, { status: 'outbound_prepared', outboundPreparedAt: at });
     }),
-    withOutboundClaim: (key, ownerId, attempt) => withKeyLock<OrcaOutboundClaimResult>(key,
+    withOutboundClaim: (key, ownerId, attempt, allowed) => withKeyLock<OrcaOutboundClaimResult>(key,
       async () => ({ kind: 'busy', record: needed(await get(key)) }), async () => {
         requireThat(id(ownerId) && typeof attempt === 'function', 'invalid_input');
         let token: string | undefined;
         const record = await update(key, (r, at) => {
           if (r.status !== 'outbound_prepared') return r;
+          if (allowed && !allowed(r.source)) {
+            return finishAttempt(r, at, { kind: 'terminal', reasonCode: 'authorization_denied' });
+          }
           token = randomUUID();
           return change(r, at, { status: 'outbound_claimed', outboundClaim: { token, ownerId, claimedAt: at }, lastOutcome: undefined });
         });
+        if (record.terminalFailure?.reasonCode === 'authorization_denied') return { kind: 'denied', record };
         if (record.status === 'outbound_sent') return { kind: 'already_delivered', record };
         if (record.status === 'uncertain') return { kind: 'reconcile', reasonCode: record.uncertainty!.reasonCode, record };
         if (record.status !== 'outbound_claimed') return { kind: 'invalid_state', record };

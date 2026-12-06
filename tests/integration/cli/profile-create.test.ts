@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Command } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { runProfileCreate } from '../../../src/cli/commands/profile';
+import { runProfileCreate, runProfileMentionGroups } from '../../../src/cli/commands/profile';
 import { resolveAppPaths } from '../../../src/config/app-paths';
 import {
   createDefaultProfileConfig,
@@ -32,6 +32,30 @@ afterEach(async () => {
 });
 
 describe('profile create command', () => {
+  it('enables direct group mentions without changing DM grants or the existing sibling profile', async () => {
+    const root = await makeRoot();
+    await writeProfiles(root, 'codex', ['codex']);
+    const config = join(root, 'config.json');
+    await runProfileCreate('office', { rootDir: root, agent: 'orca', orcaSession: 'orca_session_id:office-home',
+      dmOnly: true, allowUser: ['ou_operator'], appId: 'cli_fixture', appSecret: 'fixture', workspace: root });
+    const before = JSON.parse(await readFile(config, 'utf8'));
+    const afterUpdate = async (...chats: string[]) => {
+      await runProfileMentionGroups('office', chats, { rootDir: root });
+      return JSON.parse(await readFile(config, 'utf8'));
+    };
+    const saved = await afterUpdate('oc_collective', 'oc_collective', 'oc_ops');
+    expect(saved.profiles.office.orca).toEqual({ session: 'orca_session_id:office-home', mentionGroups: ['oc_collective', 'oc_ops'] });
+    expect(saved.profiles.office.access).toEqual(before.profiles.office.access);
+    expect(saved.profiles.codex).toEqual(before.profiles.codex);
+    expect(saved.activeProfile).toBe('codex');
+    const validBytes = await readFile(config);
+    await expect(afterUpdate('ou_wrong_type')).rejects.toThrow();
+    await expect(runProfileMentionGroups('codex', ['oc_collective'], { rootDir: root })).rejects.toThrow();
+    expect(await readFile(config)).toEqual(validBytes);
+    await runProfileMentionGroups('office', [], { rootDir: root, clear: true });
+    expect((await loadRootConfig(config))?.profiles.office?.orca?.mentionGroups).toEqual([]);
+  });
+
   it('keeps a sibling provider when adding a profile with an encrypted app secret', async () => {
     const root = await makeRoot();
     await writeProfiles(root, 'existing', ['existing']);
