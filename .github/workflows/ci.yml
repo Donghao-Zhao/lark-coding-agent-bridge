@@ -4,6 +4,14 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS runner for this run
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15-intel
 
 jobs:
   test:
@@ -12,7 +20,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os:
+          - ${{ inputs.macos_runner || 'macos-latest' }}
+          - ubuntu-latest
+          - windows-latest
 
     steps:
       - name: Checkout
