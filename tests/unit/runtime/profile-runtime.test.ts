@@ -1,13 +1,14 @@
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdtemp } from 'node:fs/promises';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   materializeEnvSecretForService,
   resolveProfileRuntime,
 } from '../../../src/runtime/profile-runtime';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
+import * as profileStore from '../../../src/config/profile-store';
 import { resolveAppPaths } from '../../../src/config/app-paths';
 import { getSecret } from '../../../src/config/keystore';
 import { secretKeyForApp } from '../../../src/config/schema';
@@ -1148,6 +1149,125 @@ describe('profile runtime resolver', () => {
       LARK_CHANNEL_HOME: root,
       LARK_CHANNEL_PROFILE: 'codex-dev',
     });
+  });
+});
+
+describe('service env-secret materialization', () => {
+  const first = createDefaultProfileConfig({
+    agentKind: 'claude',
+    accounts: { app: { ...app, id: 'cli_first', secret: { source: 'env', id: 'BRIDGE_TEST_FIRST' } } },
+    preferences: { showToolCalls: false },
+  });
+  const second = createDefaultProfileConfig({
+    agentKind: 'claude',
+    accounts: { app: { ...app, id: 'cli_second', secret: { source: 'env', id: 'BRIDGE_TEST_SECOND' } } },
+  });
+  const fileProvider = { source: 'file', path: '/synthetic/files' };
+  const shared = { providers: { files: fileProvider }, defaults: { file: 'files' } };
+  const bridgeRef = (appId: string) => ({ source: 'exec', provider: 'bridge', id: secretKeyForApp(appId) });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('retains both profile updates and both private keystores when materializations overlap', async () => {
+    const root = await tmpRoot();
+    const config = join(root, 'config.json');
+    vi.stubEnv('BRIDGE_TEST_FIRST', 'synthetic-first');
+    vi.stubEnv('BRIDGE_TEST_SECOND', 'synthetic-second');
+    await writeProfileRoot(root, 'first', { first, second });
+
+    expect(await Promise.all(['first', 'second'].map(profile =>
+      materializeEnvSecretForService({ config, profile }),
+    ))).toEqual([true, true]);
+
+    const saved = JSON.parse(await readFile(config, 'utf8'));
+    for (const profile of ['first', 'second']) {
+      const appId = `cli_${profile}`;
+      expect(saved.profiles[profile].accounts.app.secret).toEqual(bridgeRef(appId));
+      const appPaths = resolveAppPaths({ rootDir: root, profile });
+      expect(await getSecret(secretKeyForApp(appId), appPaths)).toBe(`synthetic-${profile}`);
+      if (process.platform !== 'win32') {
+        expect((await stat(appPaths.secretsFile)).mode & 0o777).toBe(0o600);
+        expect((await stat(appPaths.keystoreSaltFile)).mode & 0o777).toBe(0o600);
+      }
+    }
+    if (process.platform !== 'win32') expect((await stat(config)).mode & 0o777).toBe(0o600);
+  });
+
+  it('adds the bridge provider while preserving shared defaults, profile overrides and other stored fields', async () => {
+    const root = await tmpRoot();
+    const config = join(root, 'config.json');
+    const local = { providers: { localFiles: fileProvider }, defaults: { file: 'localFiles' } };
+    vi.stubEnv('BRIDGE_TEST_FIRST', 'synthetic-first');
+    await writeProfileRoot(root, 'second', { first: { ...first, secrets: local }, second }, {
+      secrets: shared, migrations: { permissionDefaultsV1: ['second'] },
+    });
+    const expected = JSON.parse(await readFile(config, 'utf8'));
+    const bridge = { source: 'exec', command: expectedSecretsGetter(root), args: [] };
+    expected.secrets.providers.bridge = bridge;
+    expected.profiles.first.secrets.providers.bridge = bridge;
+    expected.profiles.first.accounts.app.secret = bridgeRef('cli_first');
+
+    await expect(materializeEnvSecretForService({ config, profile: 'first' })).resolves.toBe(true);
+    expect(JSON.parse(await readFile(config, 'utf8'))).toEqual(expected);
+  });
+
+  it('selects the active profile after acquiring the config lock', async () => {
+    const root = await tmpRoot();
+    const config = join(root, 'config.json');
+    await writeProfileRoot(root, 'first', { first, second });
+    vi.stubEnv('BRIDGE_TEST_SECOND', 'synthetic-second');
+    const withLock = profileStore.withConfigFileLock;
+    const lock = vi.spyOn(profileStore, 'withConfigFileLock').mockImplementation((path, fn) =>
+      withLock(path, async () => {
+        await profileStore.writeActiveProfile(root, 'second');
+        return fn();
+      }));
+    await expect(materializeEnvSecretForService({ config })).resolves.toBe(true);
+    expect(lock).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(await readFile(config, 'utf8'));
+    expect(saved.activeProfile).toBe('first');
+    expect(saved.profiles.first.accounts.app.secret).toEqual(first.accounts.app.secret);
+    expect(saved.profiles.second.accounts.app.secret).toEqual(bridgeRef('cli_second'));
+  });
+
+  it('reads and updates a legacy config under the same single config lock', async () => {
+    const root = await tmpRoot();
+    const config = join(root, 'legacy.json');
+    vi.stubEnv('BRIDGE_TEST_FIRST', 'synthetic-first');
+    vi.stubEnv('BRIDGE_TEST_SECOND', 'synthetic-second');
+    await writeFile(config, JSON.stringify({ accounts: first.accounts }));
+    const withLock = profileStore.withConfigFileLock;
+    const lock = vi.spyOn(profileStore, 'withConfigFileLock').mockImplementation((path, fn) =>
+      withLock(path, async () => {
+        await writeFile(config, JSON.stringify({ accounts: second.accounts, secrets: shared }));
+        return fn();
+      }));
+    await expect(materializeEnvSecretForService({ config })).resolves.toBe(true);
+    expect(lock).toHaveBeenCalledTimes(1);
+    expect(lock).toHaveBeenCalledWith(config, expect.any(Function));
+    const saved = JSON.parse(await readFile(config, 'utf8'));
+    expect(saved.accounts.app.secret).toEqual(bridgeRef('cli_second'));
+    expect(saved.secrets).toMatchObject(shared);
+    const appPaths = resolveAppPaths({ rootDir: root, profile: 'claude' });
+    expect(await getSecret(secretKeyForApp('cli_second'), appPaths)).toBe('synthetic-second');
+  });
+
+  it('leaves missing and non-env secrets untouched and rejects an unknown root profile', async () => {
+    const root = await tmpRoot();
+    const config = join(root, 'config.json');
+    await expect(materializeEnvSecretForService({ config })).resolves.toBe(false);
+    await expect(stat(config)).rejects.toMatchObject({ code: 'ENOENT' });
+    await writeProfileRoot(root, 'first', {
+      first: { ...first, accounts: { app: { ...first.accounts.app, secret: bridgeRef('cli_first') } } },
+    });
+    const before = await readFile(config, 'utf8');
+    await expect(materializeEnvSecretForService({ config })).resolves.toBe(false);
+    await expect(materializeEnvSecretForService({ config, profile: 'missing' })).rejects.toThrow('profile not found');
+    expect(await readFile(config, 'utf8')).toBe(before);
+    await expect(stat(resolveAppPaths({ rootDir: root, profile: 'first' }).secretsFile)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });
 

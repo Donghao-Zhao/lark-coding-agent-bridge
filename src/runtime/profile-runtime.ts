@@ -23,11 +23,13 @@ import {
   agentKindFromString,
   createRootConfig,
   hasPermissionDefaultsMigration,
+  isRootConfig,
   loadRootConfig,
   markPermissionDefaultsMigration,
   readActiveProfile,
   runtimeProfileConfig,
   saveRootConfig,
+  withConfigFileLock,
   writeActiveProfile,
 } from '../config/profile-store';
 import {
@@ -38,7 +40,7 @@ import {
   type RootConfig,
 } from '../config/profile-schema';
 import { permissionsToLegacySandbox } from '../config/permissions';
-import type { AppConfig, SecretInput, TenantBrand } from '../config/schema';
+import type { AppConfig, SecretInput, SecretsConfig, TenantBrand } from '../config/schema';
 import { isComplete, isSecretRef, secretKeyForApp } from '../config/schema';
 import { resolveAppSecret } from '../config/secret-resolver';
 import {
@@ -48,6 +50,7 @@ import {
   saveConfig,
 } from '../config/store';
 import { log } from '../core/logger';
+import { writeFileAtomic } from '../platform/atomic-write';
 import {
   hasLegacyLarkCliSourceOverlay,
   recoverLegacyLarkCliSourceOverlay,
@@ -542,47 +545,36 @@ function assertBootstrapAppMatchesExistingConfig(
 export async function materializeEnvSecretForService(
   opts: MaterializeEnvSecretForServiceOptions = {},
 ): Promise<boolean> {
-  const rootDir = opts.config ? dirname(opts.config) : undefined;
-  const explicitProfile = opts.profile;
-  const activeProfile = explicitProfile ?? (await readActiveProfile(rootDir));
-  let profile = activeProfile ?? 'claude';
-  let appPaths = resolveAppPaths({ rootDir, profile });
-  const configPath = opts.config ?? appPaths.configFile;
+  const configPath = opts.config ?? resolveAppPaths().configFile;
+  const rootDir = dirname(configPath);
+  return withConfigFileLock(configPath, async () => {
+    // Keep the stored shape: normalizing and reserializing the entire root
+    // here would also rewrite legacy fields in unrelated profiles.
+    const stored = await loadConfig(configPath);
+    const root = isRootConfig(stored) ? stored : undefined;
+    const profile = opts.profile ?? await readActiveProfile(rootDir) ?? root?.activeProfile ?? 'claude';
+    if (root && !Object.hasOwn(root.profiles, profile)) throw new Error(`profile not found: ${profile}`);
+    const target = root ? root.profiles[profile] : stored;
+    if (!target || !isComplete(target) || !isEnvBackedSecret(target.accounts.app.secret)) return false;
 
-  const rootConfig = await loadRootConfig(configPath);
-  if (rootConfig) {
-    if (!explicitProfile && !activeProfile) {
-      profile = rootConfig.activeProfile;
-      appPaths = resolveAppPaths({ rootDir, profile });
-    }
-    const profileConfig = rootConfig.profiles[profile];
-    if (!profileConfig) throw new Error(`profile not found: ${profile}`);
-    const cfg = runtimeProfileConfig(rootConfig, profile);
-    if (!isEnvBackedSecret(cfg.accounts.app.secret)) return false;
-
+    const appPaths = resolveAppPaths({ rootDir, profile });
+    const cfg = { ...target, secrets: target.secrets ?? root?.secrets };
     const encrypted = await encryptedConfigForResolvedSecret(
       cfg,
       await resolveAppSecret(cfg, appPaths),
       appPaths,
     );
-    rootConfig.profiles[profile] = {
-      ...profileConfig,
-      accounts: encrypted.accounts,
-    };
-    if (encrypted.secrets) rootConfig.secrets = encrypted.secrets;
-    await saveRootConfig(rootConfig, configPath);
+    target.accounts.app.secret = encrypted.accounts.app.secret;
+    if (root) root.secrets = addServiceSecretProvider(root.secrets, encrypted);
+    // A profile-level secrets block takes precedence over the shared one.
+    if (!root || target.secrets) target.secrets = addServiceSecretProvider(target.secrets, encrypted);
+    await writeFileAtomic(configPath, `${JSON.stringify(stored, null, 2)}\n`, { mode: 0o600 });
     return true;
-  }
+  });
+}
 
-  const existing = await loadConfig(configPath);
-  if (!isComplete(existing) || !isEnvBackedSecret(existing.accounts.app.secret)) return false;
-  const encrypted = await encryptedConfigForResolvedSecret(
-    existing,
-    await resolveAppSecret(existing, appPaths),
-    appPaths,
-  );
-  await saveConfig(encrypted, configPath);
-  return true;
+function addServiceSecretProvider(existing: SecretsConfig | undefined, encrypted: AppConfig): SecretsConfig {
+  return { ...existing, providers: { ...existing?.providers, ...encrypted.secrets?.providers } };
 }
 
 function formatAmbiguousAgentSelectionError(

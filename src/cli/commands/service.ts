@@ -6,11 +6,11 @@ import { daemonStderrPath, daemonStdoutPath, SUPERVISOR_SERVICE_ID } from '../..
 import {
   getServiceAdapter,
   type ServiceAdapter,
-  type ServiceResultLike,
 } from '../../daemon/service-adapter';
 import {
   materializeEnvSecretForService,
   resolveProfileRuntime,
+  type ProfileRuntime,
 } from '../../runtime/profile-runtime';
 import { readAndPrune, type ProcessEntry } from '../../runtime/registry';
 import { checkRuntimeLock, type RuntimeLockMeta } from '../../runtime/locks';
@@ -79,14 +79,30 @@ function serviceFileExists(serviceId: string): boolean {
   return getServiceAdapter(serviceId)?.fileExists() ?? false;
 }
 
-/** Find the live registry entry (with botName) for a classic profile, if any. */
+interface ConnectionCheck {
+  classic?: boolean;
+  pid?: number;
+  beforePids?: ReadonlySet<number>;
+}
+
+function findConnectedEntry(runtime: ProfileRuntime, check: ConnectionCheck): ProcessEntry | undefined {
+  const appId = runtime.cfg.accounts?.app?.id;
+  if (!appId) return undefined;
+  return readAndPrune().find((entry) =>
+    entry.profileName === runtime.profile &&
+    entry.appId === appId &&
+    Boolean(entry.botName) &&
+    !check.beforePids?.has(entry.pid) &&
+    (check.pid === undefined || entry.pid === check.pid) &&
+    (!check.classic || (
+      entry.configPath === runtime.configPath && entry.agentKind === runtime.profileConfig.agentKind
+    )),
+  );
+}
+
 async function lookupProfileEntry(profile: string): Promise<ProcessEntry | undefined> {
   const runtime = await maybeResolveProfileRuntime(profile);
-  const appId = runtime?.cfg.accounts?.app?.id;
-  if (!appId) return undefined;
-  return readAndPrune().find(
-    (e) => e.appId === appId && e.profileName === profile && Boolean(e.botName),
-  );
+  return runtime && findConnectedEntry(runtime, {});
 }
 
 /**
@@ -240,35 +256,45 @@ async function confirmStopRuntimeLockProcess(): Promise<boolean> {
   }
 }
 
-/**
- * Poll `~/.lark-channel/processes.json` for a freshly-registered bridge
- * instance whose appId matches our config and whose `botName` is filled —
- * the latter only happens AFTER the WS handshake to Feishu succeeds, so
- * by the time we see it the daemon is genuinely online.
- *
- * `beforePids` is the set of pids already running before we kicked off
- * the start/restart; we exclude them so the previous daemon instance
- * (in restart scenarios, briefly) or a separate foreground `run` doesn't
- * get misreported as our newly-spawned one.
- */
+function serviceManagerStatus(adapter: ServiceAdapter): { pid?: number; lastExit?: string } {
+  const { pid, lastExit } = adapter.parseStatus(adapter.describeStatus());
+  const mainPid = Number(pid);
+  return { pid: Number.isSafeInteger(mainPid) && mainPid > 0 ? mainPid : undefined, lastExit };
+}
+
+// These adapters expose the main PID once the daemon starts. A loaded
+// launchd job may have no PID yet. Task Scheduler may omit it altogether.
+function expectsMainPid(adapter: ServiceAdapter): boolean {
+  return /^(launchd|systemd)\b/.test(adapter.platformName);
+}
+
+function connectionFailure(profile: string, reason: string): Error {
+  return new Error(`${reason}\n  查看日志: tail -f ${daemonStderrPath(profile)}\n              tail -f ${daemonStdoutPath(profile)}`);
+}
+
 async function waitForServiceConnect(
-  appId: string,
-  profile: string,
+  runtime: ProfileRuntime,
   beforePids: ReadonlySet<number>,
-  timeoutMs = 30_000,
+  classicAdapter?: ServiceAdapter,
 ): Promise<ProcessEntry | undefined> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = Date.now() + 30_000;
+  const requiresPid = classicAdapter && expectsMainPid(classicAdapter);
+  let sawPid = false;
   while (Date.now() < deadline) {
-    const live = readAndPrune();
-    const fresh = live.find(
-      (e) =>
-        e.appId === appId &&
-        e.profileName === profile &&
-        !beforePids.has(e.pid) &&
-        Boolean(e.botName),
-    );
-    if (fresh) return fresh;
+    const running = !classicAdapter || classicAdapter.isRunning();
+    const pid = classicAdapter && running ? serviceManagerStatus(classicAdapter).pid : undefined;
+    if (sawPid && !pid) {
+      throw connectionFailure(runtime.profile, '服务管理器已无法确认后台主进程，未确认 bot 连接。');
+    }
+    if (pid) sawPid = true;
+    if (running && (pid || !requiresPid)) {
+      const entry = findConnectedEntry(runtime, { classic: Boolean(classicAdapter), pid, beforePids });
+      if (entry) return entry;
+    }
     await new Promise((r) => setTimeout(r, 500));
+  }
+  if (requiresPid || sawPid) {
+    throw connectionFailure(runtime.profile, '30 秒内未确认后台服务进程的 bot 连接。');
   }
   return undefined;
 }
@@ -281,17 +307,18 @@ async function waitForServiceConnect(
 async function reportConnectAfter(
   verb: 'started' | 'restarted',
   profile: string,
-  fn: () => ServiceResultLike,
+  adapter: ServiceAdapter,
+  webUi = false,
 ): Promise<void> {
-  const { cfg } = await resolveProfileRuntime({ profile, allowBootstrap: false });
-  const appId = cfg.accounts?.app?.id ?? '';
+  const runtime = await resolveProfileRuntime({ profile, allowBootstrap: false });
+  const appId = runtime.cfg.accounts?.app?.id ?? '';
   const beforePids = new Set(
     readAndPrune()
       .filter((e) => e.appId === appId && e.profileName === profile)
       .map((e) => e.pid),
   );
 
-  const r = await fn();
+  const r = await (verb === 'started' ? adapter.start() : adapter.restart());
   if (!r.ok) {
     printServiceFailure(verb, r.stderr);
     process.exit(1);
@@ -300,7 +327,7 @@ async function reportConnectAfter(
   const action = verb === 'started' ? '正在等待 bot 连接...' : '正在等待 bot 重新连接...';
   console.log(action);
 
-  const entry = await waitForServiceConnect(appId, profile, beforePids);
+  const entry = await waitForServiceConnect(runtime, beforePids, webUi ? undefined : adapter);
   if (entry) {
     const verbZh = verb === 'started' ? '已启动' : '已重启';
     const agent = agentDisplay(entry.agentKind);
@@ -372,7 +399,7 @@ export async function runServiceStart(opts: ServiceStartOptions = {}): Promise<v
     }
   }
 
-  await reportConnectAfter('started', profile, adapter.start);
+  await reportConnectAfter('started', profile, adapter);
 }
 
 /**
@@ -426,7 +453,7 @@ async function runServiceStartWebUi(opts: ServiceStartOptions): Promise<void> {
     }
   }
 
-  await reportConnectAfter('started', profile, adapter.start);
+  await reportConnectAfter('started', profile, adapter, true);
   console.log('  控制台由后台 supervisor 托管；用 `lark-channel-bridge ui` 打开');
 }
 
@@ -506,11 +533,7 @@ export async function runServiceRestart(opts: ServiceProfileOptions = {}): Promi
   // Health-check waits on a profile connecting: classic → the service's own
   // profile; web-ui → whatever the supervisor auto-starts (the active profile).
   const waitProfile = webUi ? await resolveServiceProfile(undefined) : serviceId;
-  if (adapter.isRunning()) {
-    await reportConnectAfter('restarted', waitProfile, adapter.restart);
-    return;
-  }
-  await reportConnectAfter('started', waitProfile, adapter.start);
+  await reportConnectAfter(adapter.isRunning() ? 'restarted' : 'started', waitProfile, adapter, webUi);
 }
 
 /** `bridge status` — report whether the daemon is running, with pid + log paths. */
@@ -530,9 +553,12 @@ export async function runServiceStatus(opts: ServiceProfileOptions = {}): Promis
     return;
   }
 
-  const entry = !webUi && profile ? await lookupProfileEntry(profile) : undefined;
-
-  const { pid, lastExit } = adapter.parseStatus(adapter.describeStatus());
+  const runtime = !webUi && profile ? await maybeResolveProfileRuntime(profile) : undefined;
+  const { pid, lastExit } = serviceManagerStatus(adapter);
+  const entry = runtime && findConnectedEntry(runtime, { classic: true, pid });
+  if (!webUi && (pid || expectsMainPid(adapter)) && (!pid || !entry)) {
+    throw connectionFailure(serviceId, '后台服务缺少与主进程及当前配置匹配的 bot 连接记录。');
+  }
 
   if (webUi) {
     console.log('✓ 控制面 supervisor 正在后台运行');

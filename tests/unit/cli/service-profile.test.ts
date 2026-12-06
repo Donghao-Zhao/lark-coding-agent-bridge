@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServiceAdapter } from '../../../src/daemon/service-adapter';
 import type { ProcessEntry } from '../../../src/runtime/registry';
 
@@ -59,7 +59,7 @@ vi.mock('../../../src/cli/preflight', () => ({
   preFlightChecks: mocks.preFlightChecks,
 }));
 
-const { runServiceStart, runServiceStatus, runServiceStop, runServiceUnregister } = await import('../../../src/cli/commands/service');
+const { runServiceRestart, runServiceStart, runServiceStatus, runServiceStop, runServiceUnregister } = await import('../../../src/cli/commands/service');
 
 describe('profile-aware service commands', () => {
   beforeEach(() => {
@@ -70,7 +70,10 @@ describe('profile-aware service commands', () => {
       isRunning: vi.fn(() => false),
       servicePath: vi.fn(() => '/tmp/service'),
       install: vi.fn(async () => {}),
-      start: vi.fn(() => ({ ok: true, stderr: '' })),
+      start: vi.fn(() => {
+        vi.mocked(mocks.adapter.isRunning).mockReturnValue(true);
+        return { ok: true, stderr: '' };
+      }),
       stop: vi.fn(() => ({ ok: true, stderr: '' })),
       stopAndDisableAutostart: vi.fn(() => ({ ok: true, stderr: '' })),
       disableAutostart: vi.fn(() => ({ ok: true, stderr: '' })),
@@ -85,6 +88,7 @@ describe('profile-aware service commands', () => {
     mocks.stopProcessEntry.mockResolvedValue('terminated');
     mocks.resolveProfileRuntime.mockResolvedValue({
       profile: 'codex-dev',
+      profileConfig: { agentKind: 'codex' },
       configPath: '/tmp/lark-channel-home/config.json',
       appPaths: {
         profile: 'codex-dev',
@@ -153,6 +157,7 @@ describe('profile-aware service commands', () => {
     expect(mocks.materializeEnvSecretForService).toHaveBeenCalledWith({ profile: 'codex-dev' });
     expect(mocks.preFlightChecks).toHaveBeenCalledWith({
       skipCheckLarkCli: true,
+      profileConfig: { agentKind: 'codex' },
       bridgeConfig: expect.objectContaining({
         accounts: {
           app: {
@@ -213,6 +218,7 @@ describe('profile-aware service commands', () => {
     mocks.resolveProfileRuntime
       .mockResolvedValueOnce({
         profile: 'codex-dev',
+        profileConfig: { agentKind: 'codex' },
         configPath: '/tmp/lark-channel-home/config.json',
         appPaths: {
           profile: 'codex-dev',
@@ -235,6 +241,7 @@ describe('profile-aware service commands', () => {
       })
       .mockResolvedValueOnce({
         profile: 'codex-dev',
+        profileConfig: { agentKind: 'codex' },
         configPath: '/tmp/lark-channel-home/config.json',
         appPaths: {
           profile: 'codex-dev',
@@ -248,6 +255,7 @@ describe('profile-aware service commands', () => {
       })
       .mockResolvedValueOnce({
         profile: 'codex-dev',
+        profileConfig: { agentKind: 'codex' },
         configPath: '/tmp/lark-channel-home/config.json',
         appPaths: {
           profile: 'codex-dev',
@@ -419,6 +427,8 @@ describe('profile-aware service commands', () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     mocks.resolveProfileRuntime.mockResolvedValue({
       profile: 'claude',
+      profileConfig: { agentKind: 'claude' },
+      configPath: '/tmp/lark-channel-home/config.json',
       appPaths: {
         profileLockFile: '/tmp/lark-channel-home/registry/locks/profile/claude.lock',
         appLockFile: (appId: string) => `/tmp/lark-channel-home/registry/locks/app/${appId}.lock`,
@@ -474,6 +484,123 @@ describe('profile-aware service commands', () => {
     expect(mocks.materializeEnvSecretForService).toHaveBeenCalledWith({ profile: 'claude' });
     expect(mocks.adapter.install).toHaveBeenCalled();
     expect(mocks.adapter.start).toHaveBeenCalled();
+  });
+
+  describe('service-manager identity', () => {
+    const profile = 'codex-dev';
+    const connected = processEntry({
+      id: 'service-entry', pid: 12345, profileName: profile, appId: 'cli_codex',
+      agentKind: 'codex', botName: 'Service Bot',
+    });
+    const mismatches: Array<[string, Partial<ProcessEntry>]> = [
+      ['foreground PID', { pid: 23456 }],
+      ['config root', { configPath: '/tmp/other-root/config.json' }],
+      ['agent kind', { agentKind: 'orca' }],
+      ['app ID', { appId: 'cli_other' }],
+      ['profile name', { profileName: 'other' }],
+      ['missing bot name', { botName: '' }],
+    ];
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      mocks.adapter = { ...mocks.adapter, platformName: 'launchd (macOS)' };
+      mocks.getServiceAdapter.mockReturnValue(mocks.adapter);
+      vi.mocked(mocks.adapter.parseStatus).mockReturnValue({ pid: String(connected.pid) });
+      mocks.readAndPrune.mockReturnValue([]);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    it.each(mismatches)('rejects a mismatched row on start (%s)', async (_label, changes) => {
+      mocks.readAndPrune.mockReturnValueOnce([]).mockReturnValue([{ ...connected, ...changes }]);
+      const result = Promise.allSettled([runServiceStart({ profile })]);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await result).toMatchObject([{
+        status: 'rejected', reason: expect.objectContaining({ message: expect.stringContaining('30 秒') }),
+      }]);
+      expect(mocks.adapter.start).toHaveBeenCalledOnce();
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('✓ 已启动'));
+    });
+
+    it('rejects an accepted start with no connected row and gives the daemon log path', async () => {
+      const result = Promise.allSettled([runServiceStart({ profile })]);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await result).toMatchObject([{
+        status: 'rejected', reason: expect.objectContaining({ message: expect.stringContaining('/logs/daemon/stderr.log') }),
+      }]);
+      expect(mocks.adapter.start).toHaveBeenCalledOnce();
+    });
+
+    it('waits for launchd to publish a PID and reports its exact row', async () => {
+      vi.mocked(mocks.adapter.parseStatus).mockReturnValueOnce({});
+      mocks.readAndPrune.mockReturnValueOnce([]).mockReturnValue([
+        { ...connected, pid: 23456, id: 'foreground-entry' }, connected,
+      ]);
+      const started = runServiceStart({ profile });
+      await vi.advanceTimersByTimeAsync(500);
+      await started;
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining('进程: service-entry'));
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('foreground-entry'));
+    });
+
+    it.each(['missing PID', 'stopped service'])('fails promptly on restart after PID loss (%s)', async cause => {
+      vi.mocked(mocks.adapter.isRunning).mockReturnValue(true);
+      if (cause === 'missing PID') {
+        vi.mocked(mocks.adapter.parseStatus).mockReturnValueOnce({ pid: '12345' }).mockReturnValue({});
+      } else {
+        vi.mocked(mocks.adapter.isRunning).mockReturnValueOnce(true).mockReturnValueOnce(true).mockReturnValue(false);
+      }
+      mocks.readAndPrune.mockReturnValueOnce([]).mockReturnValueOnce([])
+        .mockReturnValue([{ ...connected, pid: 23456 }]);
+      const result = Promise.allSettled([runServiceRestart({ profile })]);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(await result).toMatchObject([{
+        status: 'rejected', reason: expect.objectContaining({ message: expect.stringContaining('无法确认后台主进程') }),
+      }]);
+      expect(mocks.adapter.restart).toHaveBeenCalledOnce();
+    });
+
+    it.each(mismatches)('rejects a mismatched row on status (%s)', async (_label, changes) => {
+      vi.mocked(mocks.adapter.isRunning).mockReturnValue(true);
+      mocks.readAndPrune.mockReturnValue([{ ...connected, ...changes }]);
+      await expect(runServiceStatus({ profile })).rejects.toThrow(/连接记录/);
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('正在后台运行'));
+    });
+
+    it('requires a main PID for a loaded launchd service and reports the exact connected bot', async () => {
+      vi.mocked(mocks.adapter.isRunning).mockReturnValue(true);
+      vi.mocked(mocks.adapter.parseStatus).mockReturnValueOnce({});
+      mocks.readAndPrune.mockReturnValue([connected]);
+      await expect(runServiceStatus({ profile })).rejects.toThrow(/连接记录/);
+      await runServiceStatus({ profile });
+      expect(console.log).toHaveBeenCalledWith('✓ bot Service Bot (cli_codex) 正在后台运行');
+    });
+
+    it('keeps the PID-less service fallback and its warning-only timeout', async () => {
+      mocks.adapter = { ...mocks.adapter, platformName: 'Task Scheduler (Windows)' };
+      mocks.getServiceAdapter.mockReturnValue(mocks.adapter);
+      vi.mocked(mocks.adapter.parseStatus).mockReturnValue({});
+      const started = runServiceStart({ profile });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await started;
+      expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('30 秒'));
+      await runServiceStatus({ profile });
+      expect(console.log).toHaveBeenCalledWith('✓ bot 正在后台运行');
+    });
+
+    it('uses the active profile connection for web-ui health independently of the supervisor PID', async () => {
+      mocks.readAndPrune.mockReturnValueOnce([]).mockReturnValue([{ ...connected, pid: 23456 }]);
+      await runServiceStart({ webUi: true });
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining('✓ 已启动'));
+      await runServiceStatus({ webUi: true });
+      expect(console.log).toHaveBeenCalledWith('✓ 控制面 supervisor 正在后台运行');
+      expect(console.log).toHaveBeenCalledWith('  在线 bot: Service Bot');
+    });
   });
 
   it('uses the active profile when --profile is omitted and fails if none exists', async () => {
@@ -576,7 +703,7 @@ function processEntry(overrides: Partial<ProcessEntry>): ProcessEntry {
     tenant: 'feishu',
     profileName: 'claude',
     agentKind: 'claude',
-    configPath: '/tmp/config.json',
+    configPath: '/tmp/lark-channel-home/config.json',
     startedAt: new Date().toISOString(),
     version: '0.1.32',
     ...overrides,
