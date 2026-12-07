@@ -171,12 +171,7 @@ function crashWorker(mode: string) {
 }
 
 describe('request-scoped /stop through SDK 0.6.1 events', () => {
-  it.each([
-    { name: 'shared failure with late stop', code: 0, terminal: { status: 'done', turn: 'shared', outcome: 'failure' }, stopA: true },
-    { name: 'pre-turn refusal with late stop', code: 1, terminal: { status: 'refused', reason: 'rejected_before_turn' }, stopA: true },
-    { name: 'own failure without stop', code: 0, terminal: { status: 'done', turn: 'own', outcome: 'failure' }, stopA: false },
-    { name: 'own cancellation without stop', code: 0, terminal: { status: 'done', turn: 'own', outcome: 'cancellation' }, stopA: false },
-  ])('recovers $name after SIGKILL following Home release with the runtime receipt unreadable', async ({ code, terminal, stopA }) => {
+  it('recovers a stopped request only after its exact own-success proof, without resending A', async () => {
     await seedQuestionPair();
     await hold('hold-wait-tokA');
     const exited = crashWorker('terminal-release');
@@ -184,67 +179,48 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
     try {
       await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
       const a = (await row('om_a'))!.accepted!;
-      const lease = await readlink(leaseLink());
-      await overrideWait(a, code, terminal);
-      await hold('capture-terminal-wire');
+      const h = await open();
+      await h.inject(command);
+      await vi.waitFor(async () => expect((await row('om_stop_terminal'))?.stopCommand?.ack?.state).toBe('sent'), poll);
+      await stop();
+      await overrideWait(a, 0, { status: 'done', turn: 'own', outcome: 'success' });
       await release('hold-wait-tokA');
-      await vi.waitFor(async () => expect(await readFile(marker('after-terminal-read'), 'utf8')).toBe('paused'), poll);
-      expect((await row('om_a'))?.stoppedTerminal).toBeUndefined();
-      if (stopA) {
-        const h = await open();
-        await h.inject(command);
-        await vi.waitFor(async () => expect((await row('om_stop_terminal'))?.stopCommand?.ack?.state).toBe('sent'), poll);
-        await stop();
-      }
-      expect(await readlink(leaseLink())).toBe(lease);
-      await hold('terminal-return');
       expect(await exited).toMatchObject({ signal: 'SIGKILL', killed: false });
       await expect(readlink(leaseLink())).rejects.toMatchObject({ code: 'ENOENT' });
       expect((await row('om_a'))?.status).toBe('send_accepted');
-      expect((await row('om_a'))?.stoppedTerminal).toMatchObject({ requestId: a.requestId, ...terminal });
+      expect((await row('om_a'))?.stoppedTerminal).toMatchObject({ requestId: a.requestId, status: 'done', turn: 'own', outcome: 'success' });
+      expect(replyText('om_a')).toEqual([]);
 
       const waits = waitCalls(a.requestId).length;
-      await overrideWait(a, 1, { status: 'unproven', reason: 'receipt_unreadable' });
-      const restarted = await open();
-      if (stopA) await restarted.inject(command);
+      await open();
       await sent('om_b', 'B');
       expect(waitCalls(a.requestId)).toHaveLength(waits);
-      expect((await row('om_a'))?.terminalFailure?.reasonCode).toBe(stopA ? 'stopped' : 'terminal');
+      expect((await row('om_a'))?.terminalFailure?.reasonCode).toBe('stopped');
       checkSends('tokA', 'tokB');
-      checkBodies('om_b', ...(stopA ? ['om_stop_terminal'] : []));
+      checkBodies('om_b', 'om_stop_terminal');
     } finally {
       await release('hold-wait-tokA');
-      await hold('terminal-return');
       await exited;
     }
   }, 16000);
 
-  it('recovers an unstopped shared completion from Home after SIGKILL before its ledger checkpoint', async () => {
+  it('keeps Home and adjacent B fenced after an unstopped shared completion', async () => {
     await seedQuestionPair();
     await hold('hold-wait-tokA');
-    const exited = crashWorker('terminal-proof');
-    try {
-      await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
-      const a = (await row('om_a'))!.accepted!;
-      const lease = await readlink(leaseLink());
-      await overrideWait(a, 0, { status: 'done', turn: 'shared', outcome: 'success' });
-      await release('hold-wait-tokA');
-      expect(await exited).toMatchObject({ signal: 'SIGKILL', killed: false });
-      expect(await readlink(leaseLink())).toBe(lease);
-      expect((await row('om_a'))?.stoppedTerminal).toBeUndefined();
-      const waits = waitCalls(a.requestId).length;
-      await overrideWait(a, 1, { status: 'unproven', reason: 'receipt_unreadable' });
-      await open();
-      await sent('om_b', 'B');
-      expect(waitCalls(a.requestId)).toHaveLength(waits);
-      expect((await row('om_a'))?.stoppedTerminal).toMatchObject({ requestId: a.requestId, status: 'done', turn: 'shared' });
-      expect((await row('om_a'))?.terminalFailure?.reasonCode).toBe('terminal');
-      checkSends('tokA', 'tokB');
-      checkBodies('om_b');
-    } finally {
-      await release('hold-wait-tokA');
-      await exited;
-    }
+    const h = await open();
+    await h.inject(message('om_a'));
+    await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+    const a = (await row('om_a'))!.accepted!;
+    await overrideWait(a, 0, { status: 'done', turn: 'shared', outcome: 'success' });
+    await release('hold-wait-tokA');
+    await vi.waitFor(async () => expect((await row('om_a'))?.uncertainty?.phase).toBe('answer'), poll);
+    expect((await row('om_a'))?.stoppedTerminal).toBeUndefined();
+    expect((await row('om_a'))?.terminalFailure).toBeUndefined();
+    await expect(readlink(leaseLink())).resolves.toBeTruthy();
+    expect((await row('om_b'))?.status).toBe('received');
+    expect(sentRequests()).toHaveLength(1);
+    expect(service.events('reply')).toEqual([]);
+    await stop();
   }, 16000);
 
   it('reconciles a stop accepted by the replacement SDK connection before dispatch activation', async () => {
@@ -488,7 +464,7 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
   it('waits for A in a shared turn without sending a runtime command or treating a command with arguments as a stop', async () => {
     const h = await open();
     await hold('hold-wait');
-    expectAdds('om_a');
+    expectAdds('om_a', 'om_b');
     await h.inject(message('om_a'));
     await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
     const commandLike = stopMessage('om_args', 'om_a');
@@ -496,15 +472,21 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
     await h.inject(commandLike);
     expect((await row('om_args'))?.stopCommand).toBeUndefined();
     expect((await row('om_a'))?.stopRequestedBy).toBeUndefined();
+    await h.inject(message('om_b', { text: 'tokB' }));
     await h.inject(stopMessage('om_stop_shared', 'om_a'));
     await vi.waitFor(() => expect(replyText('om_stop_shared')).toEqual([expect.stringContaining('Orca 运行取消未获确认')]), poll);
     expect((await row('om_a'))?.stoppedTerminal).toBeUndefined();
     await hold('shared-wait');
     await release('hold-wait');
-    await vi.waitFor(async () => expect((await row('om_a'))?.stoppedTerminal).toMatchObject({ status: 'done', turn: 'shared' }), poll);
-    await vi.waitFor(() => expect(replyText('om_args')).toEqual(['此 Orca 会话支持普通文字提问。']), poll);
+    await vi.waitFor(() => expect(count('cli-wait')).toBe(1), poll);
+    await stop();
+    expect((await row('om_a'))?.status).toBe('send_accepted');
+    expect((await row('om_a'))?.stoppedTerminal).toBeUndefined();
+    expect((await row('om_b'))?.status).toBe('received');
+    expect((await row('om_args'))?.status).toBe('received');
     expect(service.events().filter(e => e.op.startsWith('cli-')).map(e => e.op)).toEqual(['cli-read', 'cli-send', 'cli-wait']);
     expect(replyText('om_a')).toEqual([]);
+    expect(replyText('om_args')).toEqual([]);
   });
 
   it('holds Home on lost admission evidence across restart without a second send or a false cancellation ack', async () => {
@@ -826,7 +808,7 @@ describe('Gate 6B source-message Typing', { timeout: 40000 }, () => {
       expectAdds(id);
       const foreign = service.seed(id);
       await h.inject(message(id));
-      await vi.waitFor(async () => expect((await row(id))?.status).toBe(name.startsWith('18') ? 'failed_terminal' : 'uncertain'), poll);
+      await vi.waitFor(async () => expect((await row(id))?.status).toBe('uncertain'), poll);
       await cleaned(id, { reply: false });
       await h.inject(message(id));
       await stop();

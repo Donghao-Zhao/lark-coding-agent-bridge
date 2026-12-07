@@ -2,11 +2,12 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { OrcaSendNotAdmitted, isRequestId, sendOrcaText, validChatReceipt, validateOrcaText } from './send';
 import { acquireOrcaHome, recoverStoppedOrcaTerminal } from './home-lock';
 import { hasOwnSuccessfulTurn, OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
   type OrcaTerminal } from './checkpoint';
-import { frame, isRecord, readLimit, validPrepared, validEntry } from './prepared';
+import { frame, isRecord, readLimit, toolSummary, validPrepared, validEntry, validCompletedTool } from './prepared';
 
 const localTarget = ['--environment=local', '--json'];
 
@@ -89,13 +90,16 @@ function verifiedAnswer(
   before: OrcaPrepared['baseline'], after: Awaited<ReturnType<typeof readChat>>,
   prompt: string, start: string, end: string,
 ) {
-  const prefix = after.entries.slice(0, -2);
-  const user = after.entries.at(-2);
-  const assistant = after.entries.at(-1);
+  const prefix = after.entries.slice(0, before.entries.length);
+  const suffix = after.entries.slice(before.entries.length);
+  const user = suffix[0];
+  const assistant = suffix.at(-1);
+  const tools = suffix.slice(1, -1);
   // Both reads end at newest. With an omitted prefix, require the ENTIRE baseline to survive.
   // A new byte limit that evicts even one old entry fails closed.
   if (!isDeepStrictEqual(before.entries, prefix) || before.limited !== after.limited ||
-      !completeMessage(user, 'user') || user.text !== prompt || !completeMessage(assistant, 'assistant')) {
+      suffix.length < 2 || !completeMessage(user, 'user') || user.text !== prompt ||
+      !tools.every(validCompletedTool) || !completeMessage(assistant, 'assistant')) {
     throw new Error('Orca read window changed or lost the exact user and complete final answer.');
   }
   const reply = assistant.text;
@@ -104,7 +108,8 @@ function verifiedAnswer(
   const answer = reply.slice(start.length + 1, -(end.length + 1));
   if (answer.trim().length === 0) throw new Error('Orca reply frame contains no answer.');
   if (/\[\/?bridge-reply\b/i.test(answer)) throw new Error('Multiple or nested Orca reply frames.');
-  return answer;
+  const summary = toolSummary(tools);
+  return summary ? answer + '\n\n' + summary : answer;
 }
 
 function validateResume(a: OrcaAccepted, token: string, session: string, id: string, text: string) {
@@ -153,6 +158,20 @@ export async function askOrcaText(
       throw new OrcaAskError('Orca request ended without a bridge answer.', 'terminal');
     }
   }
+  async function finishAnswerUnverifiable(a: OrcaAccepted, t: OrcaTerminal) {
+    let persisted: boolean | undefined;
+    try {
+      persisted = await checkpoint?.onAnswerUnverifiable?.(t, () => lock.recordStoppedTerminal(a, t));
+    } catch {
+      // A ledger terminal fact may already be durable. Keep this lease fenced;
+      // normal recovery can finish its exact Home proof and cleanup.
+      throw new OrcaAskError('Could not persist answer-unverifiable terminal evidence.', 'resume_wait');
+    }
+    if (persisted) {
+      release = true;
+      throw new OrcaAskError('Orca completed the request but its answer could not be verified.', 'terminal');
+    }
+  }
   try {
     if (!accepted) {
       const before = await readChat(session, id, readLimit - 2, remaining(deadline), signal);
@@ -195,16 +214,35 @@ export async function askOrcaText(
     proof ??= await waitForTerminal(id, accepted.requestId, accepted.runtimeId, deadline, signal);
     await finishCheckpointedTerminal(accepted, proof);
     if (!hasOwnSuccessfulTurn(proof)) {
-      if (checkpoint) throw new OrcaAskError('Exact Orca terminal evidence was not persisted.', 'resume_wait');
-      release = true; // Standalone ask has no durable inbound request to resume.
-      disposition = 'terminal';
-      throw new Error('Orca request ended without a successful own turn.');
+      release = false; // Shared, failed, refused or non-own results cannot retire this request's Home.
+      throw new OrcaAskError('Orca terminal result is not exclusive authority for this request.', 'reconcile');
     }
     // A checkpointed successful turn remains fenced through verified-answer persistence.
     release = !checkpoint;
-    const after = await readChat(session, id, readLimit, remaining(deadline), signal, accepted.runtimeId);
-    const answer = verifiedAnswer(accepted.baseline, after, accepted.prompt, '[bridge-reply ' + nonce + ']',
-      '[/bridge-reply ' + nonce + ']');
+    let answer: string | undefined;
+    let verificationError: unknown;
+    const attempts = checkpoint && hasOwnSuccessfulTurn(proof) ? 3 : 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      try {
+        const after = await readChat(session, id, readLimit, remaining(deadline), signal, accepted.runtimeId);
+        answer = verifiedAnswer(accepted.baseline, after, accepted.prompt, '[bridge-reply ' + nonce + ']',
+          '[/bridge-reply ' + nonce + ']');
+        verificationError = undefined;
+        break;
+      } catch (err) {
+        verificationError = err;
+        if (attempt + 1 < attempts && !signal?.aborted && performance.now() < deadline) {
+          try { await delay(Math.min(50, Math.max(1, remaining(deadline))), undefined, signal ? { signal } : undefined); }
+          catch { /* Preserve the local interruption/deadline classification below. */ }
+        }
+      }
+    }
+    if (answer === undefined) {
+      if (!signal?.aborted && performance.now() < deadline && accepted && proof && hasOwnSuccessfulTurn(proof)) {
+        await finishAnswerUnverifiable(accepted, proof);
+      }
+      throw verificationError instanceof Error ? verificationError : new Error('Orca answer verification failed.');
+    }
     signal?.throwIfAborted();
     remaining(deadline);
     if (checkpoint) {

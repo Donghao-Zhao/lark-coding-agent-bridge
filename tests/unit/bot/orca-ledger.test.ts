@@ -88,24 +88,37 @@ afterEach(async () => {
 });
 
 describe('local Orca message ledger', () => {
-  it('pins accepted no-answer terminal evidence and fences stale outcome or answer writes', async () => {
-    const accepted = await accept();
+  it('persists only an exact own-success stop terminal and fences stale answer writes', async () => {
     const ledger = openLedger();
-    const original = (await ledger.get(key))!;
-    const proof = { status: 'done' as const, turn: 'own' as const, outcome: 'failure' as const,
+    const dm: OrcaLedgerSource = {
+      appId: source.appId, messageId: 'om_terminal_target', chatId: 'oc_terminal',
+      replyToMessageId: 'om_terminal_target', chatType: 'p2p', senderId: 'ou_terminal',
+      original: { appId: source.appId, chatId: 'oc_terminal', chatType: 'p2p', senderOpenId: 'ou_terminal', senderType: 'user' },
+    };
+    const { record: pending } = await ledger.recordInbound({ source: dm, scopeId: dm.chatId, inboundText: prompt,
+      orcaSessionId: session });
+    const { prepared, accepted } = evidence(pending.dispatchToken);
+    await ledger.prepareSend(pending.key, prepared);
+    await ledger.recordSendAccepted(pending.key, accepted);
+    const stopSource = { ...dm, messageId: 'om_terminal_stop', replyToMessageId: 'om_terminal_stop' };
+    await ledger.recordStop({ source: stopSource, scopeId: dm.chatId, orcaSessionId: session, inboundText: '/stop' },
+      dm.messageId, () => true);
+    const original = (await ledger.get(pending.key))!;
+    const proof = { status: 'done' as const, turn: 'own' as const, outcome: 'success' as const,
       requestId: accepted.requestId, orcaSessionId: accepted.orcaSessionId, runtimeId: accepted.runtimeId };
-    await expect(ledger.recordStoppedTerminal(key, { ...proof, requestId: '00000000-0000-4000-8000-000000000003' }))
+    await expect(ledger.recordStoppedTerminal(pending.key, { ...proof, requestId: '00000000-0000-4000-8000-000000000003' }))
       .rejects.toThrow('orca_ledger_conflict');
-    await expect(ledger.recordStoppedTerminal(key, { ...proof, outcome: 'success' }))
-      .rejects.toThrow('orca_ledger_invalid_state');
-    const terminal = await ledger.recordStoppedTerminal(key, proof);
-    expect(terminal).toMatchObject({ status: 'send_accepted', stoppedTerminal: proof });
+    await expect(ledger.recordStoppedTerminal(pending.key, { ...proof, turn: 'shared' }))
+      .rejects.toThrow('orca_ledger_conflict');
+    const terminal = await ledger.recordStoppedTerminal(pending.key, proof);
+    expect(terminal).toMatchObject({ status: 'send_accepted', stoppedTerminal: proof, stopRequestedBy: 'test-app\0om_terminal_stop' });
     expect(JSON.parse(await readFile(ledger.filePath, 'utf8')).version).toBe(2);
-    expect(await ledger.markUncertain(key, 'answer', 'reconcile', original.revision)).toEqual(terminal);
-    expect(await ledger.recordRunOutcome(key, original.revision, { kind: 'terminal', phase: 'answer', reasonCode: 'terminal' }))
+    expect(await ledger.markUncertain(pending.key, 'answer', 'reconcile', original.revision)).toEqual(terminal);
+    expect(await ledger.recordRunOutcome(pending.key, original.revision, { kind: 'terminal', phase: 'answer', reasonCode: 'terminal' }))
       .toMatchObject({ applied: false, reason: 'revision_mismatch' });
-    await expect(ledger.recordVerifiedAnswer(key, answer)).rejects.toThrow('orca_ledger_invalid_state');
-    expect(await openLedger().get(key)).toEqual(terminal);
+    await expect(ledger.recordVerifiedAnswer(pending.key, { ...answer, requestId: accepted.requestId }))
+      .rejects.toThrow('orca_ledger_invalid_state');
+    expect(await openLedger().get(pending.key)).toEqual(terminal);
   });
 
   it('fences even settled stop commands from older readers and upgrades an earlier stop envelope unchanged', async () => {
@@ -410,6 +423,44 @@ describe('local Orca message ledger', () => {
     const verified = await openLedger().resolveVerifiedAnswer(key, answer);
     expect(verified).toMatchObject({ status: 'answer_verified', accepted: accepted, verifiedAnswer: answer });
     await expect(openLedger().recordVerifiedAnswer(key, { ...answer, text: 'replacement' })).rejects.toThrow();
+  });
+
+  it('persists successful request termination separately from an unverifiable answer with revision CAS', async () => {
+    const accepted = await accept();
+    const before = (await openLedger().get(key))!;
+    const proof = { status: 'done' as const, turn: 'own' as const, outcome: 'success' as const,
+      requestId: accepted.requestId, orcaSessionId: accepted.orcaSessionId, runtimeId: accepted.runtimeId };
+    expect(await openLedger().recordAnswerUnverifiable(key, before.revision - 1, proof))
+      .toMatchObject({ applied: false, reason: 'revision_mismatch' });
+    const uncertain = await openLedger().markUncertain(key, 'answer', 'reconcile', before.revision);
+    expect(await openLedger().recordAnswerUnverifiable(key, uncertain.revision,
+      { ...proof, requestId: '00000000-0000-4000-8000-000000000003' }))
+      .toMatchObject({ applied: false, reason: 'invalid_state', record: expect.objectContaining({
+        status: 'uncertain', revision: uncertain.revision,
+      }) });
+    const result = await openLedger().recordAnswerUnverifiable(key, uncertain.revision, proof);
+    expect(result).toMatchObject({ applied: true, record: { status: 'failed_terminal', accepted,
+      answerTerminal: proof, terminalFailure: { phase: 'answer', reasonCode: 'answer_unverifiable' } } });
+    expect(await openLedger().listRecoverable()).toEqual([result.record]);
+    await expect(openLedger().recordRunOutcome(key, result.record.revision,
+      { kind: 'terminal', phase: 'answer', reasonCode: 'answer_unverifiable' }))
+      .resolves.toMatchObject({ applied: false, reason: 'invalid_state' });
+    const settled = await openLedger().settleAnswerHome(key, proof);
+    expect(settled).toMatchObject({ answerHomeSettled: true, answerTerminal: proof });
+    expect(await openLedger().listRecoverable()).toEqual([]);
+    await expect(openLedger().recordVerifiedAnswer(key, answer)).rejects.toThrow('orca_ledger_invalid_state');
+  });
+
+  it('reads an old accepted answer-reconcile row without requiring new terminal fields', async () => {
+    const accepted = await accept();
+    const current = (await openLedger().get(key))!;
+    const oldRow = await openLedger().markUncertain(key, 'answer', 'reconcile', current.revision);
+    const records = [oldRow];
+    const checksum = createHash('sha256').update(JSON.stringify(records)).digest('hex');
+    await writeFile(openLedger().filePath, JSON.stringify({ version: 1, records, checksum }));
+    expect(await openLedger().get(key)).toEqual(oldRow);
+    expect((await openLedger().get(key))?.accepted).toEqual(accepted);
+    expect(await openLedger().listRecoverable()).toEqual([oldRow]);
   });
 
   it('requires an outbound intent and a real reply ID, and fences every later attempt', async () => {

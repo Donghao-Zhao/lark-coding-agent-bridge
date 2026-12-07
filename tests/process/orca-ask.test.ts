@@ -31,7 +31,7 @@ beforeEach(async () => {
 });
 afterEach(() => rm(dir, { recursive: true, force: true }));
 
-async function setup(scenario: string, entries: Array<typeof history[number] & { shortened?: boolean }> = history) {
+async function setup(scenario: string, entries: Record<string, unknown>[] = history) {
   await writeFile(join(dir, 'case.json'), JSON.stringify({ scenario, answer, history: entries, session: session() }));
 }
 function run(args = ['--session', session(), '--text', business], channelHome = 'bridge-state', cli = process.execPath) {
@@ -99,6 +99,45 @@ it('accepts the production-shaped 52-entry history with one completed shell tool
   expect(JSON.parse(result.stdout).answer).toBe(answer + '\n\n工具 · shell 已完成（1 次）');
 });
 
+it('summarizes multiple completed tools in stable name order and counts repeats', async () => {
+  await setup('multiple repeated tools');
+  const result = await run();
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout).answer).toBe(answer + '\n\n工具 · apply\\_patch 已完成（1 次）；shell 已完成（2 次）');
+});
+
+it('does not summarize or expose a completed tool from the immutable prior-turn baseline', async () => {
+  const baseline = [history[0]!, { kind: 'tool', name: 'shell', state: 'completed',
+    args: 'SYNTHETIC_OLD_COMMAND', result: 'SYNTHETIC_OLD_OUTPUT' }, history[1]!];
+  await setup('normal', baseline);
+  const result = await run();
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout).answer).toBe(answer);
+  expect(result.stdout).not.toContain('SYNTHETIC_OLD_');
+});
+
+it('preserves a 98-entry baseline at the exact 100-entry read limit when no tools ran', async () => {
+  const baseline = Array.from({ length: 98 }, (_, i) => ({
+    kind: 'message', role: i % 2 === 0 ? 'user' : 'assistant', text: 'full window ' + i,
+  }));
+  await setup('normal', baseline);
+  const result = await run();
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout).answer).toBe(answer);
+  expect(JSON.parse(await readFile(join(dir, 'history.json'), 'utf8'))).toHaveLength(100);
+});
+
+it('fails closed when a 98-entry baseline cannot survive the added tool in the full window', async () => {
+  const baseline = Array.from({ length: 98 }, (_, i) => ({
+    kind: 'message', role: i % 2 === 0 ? 'user' : 'assistant', text: 'full window ' + i,
+  }));
+  await setup('production shell tool', baseline);
+  expectRefusal(await run());
+  const observed = JSON.parse(await readFile(join(dir, 'history.json'), 'utf8'));
+  expect(observed).toHaveLength(101);
+  expect((await calls()).map(x => x.verb)).toEqual(['read', 'send', 'wait', 'read']);
+});
+
 it('uses the retained boundary even when read limited the old history', async () => {
   const entries = Array.from({ length: 120 }, (_, i) => ({ ...history[i % 2]!, text: 'old ' + i }));
   await setup('normal', entries);
@@ -118,7 +157,9 @@ it.each(['late B', 'interposed', 'before own user', 'duplicate user', 'extra can
   'nested stale frame', 'wrong frame', 'trailing text', 'missing close', 'partial body', 'partial user',
   'edited user', 'no assistant', 'lost baseline', 'replaced baseline', 'replayed baseline', 'stale nonce',
   'pending approval', 'after working', 'read session', 'read runtime', 'absent meta', 'with tools', 'empty answer',
-  'blank answer',
+  'blank answer', 'pending tool', 'running tool', 'failed tool', 'unknown tool state', 'missing tool state',
+  'malformed tool name', 'unsafe tool name', 'tool extra fields', 'tool before user', 'tool after assistant',
+  'too many tools', 'too many distinct tools',
 ])('withholds the answer on an ambiguous or incomplete read: %s', async scenario => {
   await setup(scenario);
   expectRefusal(await run());
@@ -146,12 +187,13 @@ it.each(['send runtime', 'send unknown', 'wait runtime', 'wait session', 'wait i
   });
 
 it.each(['shared', 'failure', 'cancellation', 'refused'])(
-  'withholds delivery and releases the Home after confirmed terminal status %s', async scenario => {
+  'withholds delivery and retains Home without exclusive own-success proof for %s', async scenario => {
     await setup(scenario);
     expectRefusal(await run());
     expect((await calls()).map(x => x.verb)).toEqual(['read', 'send', 'wait']);
     await setup('normal');
-    expect((await run()).code).toBe(0);
+    expectRefusal(await run());
+    expect((await calls()).map(x => x.verb)).toEqual(['read', 'send', 'wait']);
   });
 
 it('releases the Home after a verified pre-admission Orca refusal', async () => {

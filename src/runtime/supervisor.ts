@@ -297,6 +297,14 @@ export class Supervisor {
     return this.managed.get(profile)?.bridge.channel;
   }
 
+  /** Explicit one-shot recovery for one authorized Orca source message. */
+  recoverOrcaAnswerOnce(profile: string, appId: string, sourceMessageId: string):
+    Promise<'recovered' | 'refused' | 'deferred'> {
+    const bridge = this.managed.get(profile)?.bridge;
+    if (!bridge?.recoverOrcaAnswerOnce) return Promise.resolve('refused');
+    return bridge.recoverOrcaAnswerOnce(appId, sourceMessageId);
+  }
+
   list(): ManagedStatus[] {
     return [...this.managed.values()].map((m) => m.status(process.pid));
   }

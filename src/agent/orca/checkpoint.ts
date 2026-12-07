@@ -46,6 +46,10 @@ export function hasOwnSuccessfulTurn(proof: OrcaTerminal): boolean {
   return proof.status === 'done' && proof.turn === 'own' && proof.outcome === 'success';
 }
 
+export function isExclusiveTerminalProof(accepted: OrcaAccepted, value: unknown): value is OrcaTerminal {
+  return matchesOrcaTerminal(accepted, value) && hasOwnSuccessfulTurn(value);
+}
+
 export function matchesOrcaTerminal(a: OrcaAccepted, value: unknown): value is OrcaTerminal {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const t = value as Record<string, unknown>;
@@ -68,8 +72,12 @@ export type OrcaRunCheckpoint = (
   | { mode: 'resume'; dispatchToken: string; accepted: OrcaAccepted }
 ) & {
   onVerified(answer: OrcaVerified): Promise<void>;
-  // True authorizes release without an answer after both terminal writes.
+  // True authorizes /stop cleanup after exact own-success proof is durable in both places.
   onTerminal?(proof: OrcaTerminal, persistHomeProof: () => Promise<void>): Promise<boolean>;
+  // A successful own turn whose final text stays unverifiable has a separate
+  // durable terminal path. The ledger records the request proof before this
+  // callback writes the same proof into the exact Home lease.
+  onAnswerUnverifiable?(proof: OrcaTerminal, persistHomeProof: () => Promise<void>): Promise<boolean>;
 };
 
 export type OrcaDisposition = 'target_busy' | 'not_sent' | 'resume_wait' | 'reconcile' | 'terminal';

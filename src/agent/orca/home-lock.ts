@@ -5,7 +5,7 @@ import { basename, dirname, join, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { writeFileAtomic } from '../../platform/atomic-write';
 import { canonicalizeJcs } from '../../session/jcs';
-import { matchesOrcaTerminal, OrcaAskError, type OrcaAccepted, type OrcaPrepared, type OrcaTerminal, type OrcaVerified } from './checkpoint';
+import { isExclusiveTerminalProof, OrcaAskError, type OrcaAccepted, type OrcaPrepared, type OrcaTerminal, type OrcaVerified } from './checkpoint';
 import { validPrepared } from './prepared';
 import { isRequestId, validChatReceipt, validateOrcaSession } from './send';
 
@@ -206,7 +206,7 @@ function terminalBinding(dir: string, accepted: OrcaAccepted, proof: OrcaTermina
 
 async function readTerminalProof(dir: string, accepted: OrcaAccepted, encoded: string): Promise<OrcaTerminal> {
   const { version, proof, generation, pid, binding } = JSON.parse(encoded);
-  if (version !== 1 || !matchesOrcaTerminal(accepted, proof) || !Number.isSafeInteger(generation) || generation < 0 ||
+  if (version !== 1 || !isExclusiveTerminalProof(accepted, proof) || !Number.isSafeInteger(generation) || generation < 0 ||
       !Number.isInteger(pid) || pid <= 0 || pid > 0x7fff_ffff ||
       binding !== terminalBinding(dir, accepted, proof, generation, pid)) throw unresolved();
   const owner = join(dir, 'owner-' + generation);
@@ -302,7 +302,7 @@ export async function acquireOrcaHome(id: string, nonce: string, accepted?: Orca
       else if (previous !== hash) throw unresolved();
     },
     async recordStoppedTerminal(a: OrcaAccepted, proof: OrcaTerminal) {
-      if (a.orcaSessionId !== id || a.nonce !== nonce || !matchesOrcaTerminal(a, proof)) throw unresolved();
+      if (a.orcaSessionId !== id || a.nonce !== nonce || !isExclusiveTerminalProof(a, proof)) throw unresolved();
       const file = join(dir, 'stopped-terminal');
       const previous = await optionalFile(file);
       if (previous !== undefined && previous !== digest([a, proof])) {
@@ -357,7 +357,7 @@ export async function releaseUnstartedOrcaHome(p: OrcaPrepared): Promise<OrcaVer
 
 /** The ledger row and the matching lease independently hold terminal proof. */
 export async function releaseStoppedOrcaHome(a: OrcaAccepted, proof: OrcaTerminal): Promise<OrcaVerifiedRelease> {
-  if (!validPrepared(a) || !matchesOrcaTerminal(a, proof)) return 'unmatched';
+  if (!validPrepared(a) || !isExclusiveTerminalProof(a, proof)) return 'unmatched';
   return releaseStoppedLease(a, async (dir, paths) => {
     await requireReceipt(paths, a, dir);
     const encoded = await optionalFile(join(dir, 'stopped-terminal'));

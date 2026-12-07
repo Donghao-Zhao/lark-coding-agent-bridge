@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { hasOwnSuccessfulTurn, matchesOrcaTerminal, type OrcaTerminal } from '../agent/orca/checkpoint';
+import { hasOwnSuccessfulTurn, isExclusiveTerminalProof, matchesOrcaTerminal, type OrcaTerminal } from '../agent/orca/checkpoint';
 import { validateOrcaText } from '../agent/orca/send';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
@@ -108,8 +108,11 @@ export interface OrcaLedgerRecord {
   typing?: OrcaTypingState;
   stopRequestedBy?: string;
   stopHomeSettled?: true;
-  /** Accepted terminal evidence used to retire Home without an answer. Retains the original field name. */
+  /** Exact own-success proof for the accepted /stop request. Retains the legacy field name. */
   stoppedTerminal?: OrcaTerminal;
+  /** Own successful wait proof paired with a definitive answer-unverifiable failure. */
+  answerTerminal?: OrcaTerminal;
+  answerHomeSettled?: true;
   stopCommand?: { targetKey?: string; ack?: StopAck };
 }
 
@@ -137,6 +140,10 @@ type RunRejection = 'revision_mismatch' | 'accepted_exists' | 'invalid_state';
 export type OrcaRunOutcomeResult =
   | { applied: true; record: OrcaLedgerRecord }
   | { applied: false; reason: RunRejection; record: OrcaLedgerRecord };
+type AnswerTerminalRejection = 'revision_mismatch' | 'invalid_state';
+export type OrcaAnswerTerminalResult =
+  | { applied: true; record: OrcaLedgerRecord }
+  | { applied: false; reason: AnswerTerminalRejection; record: OrcaLedgerRecord };
 
 type Inbound = {
   source: OrcaLedgerSource; scopeId: string; inboundText: string; orcaSessionId?: string; typing?: true;
@@ -157,6 +164,8 @@ export interface OrcaMessageLedger {
     allowed?: (source: OrcaLedgerSource) => boolean): Promise<OrcaOutboundClaimResult>;
   markUncertain(key: string, phase: OrcaLedgerPhase, reasonCode: string, expectedRevision: number): Promise<OrcaLedgerRecord>;
   recordRunOutcome(key: string, expectedRevision: number, outcome: OrcaRunOutcome): Promise<OrcaRunOutcomeResult>;
+  recordAnswerUnverifiable(key: string, expectedRevision: number, proof: OrcaTerminal): Promise<OrcaAnswerTerminalResult>;
+  settleAnswerHome(key: string, proof: OrcaTerminal): Promise<OrcaLedgerRecord>;
   resolveSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
   resolveVerifiedAnswer(key: string, answer: Answer): Promise<OrcaLedgerRecord>;
   resolveOutboundSent(key: string, feishuMessageId: string): Promise<OrcaLedgerRecord>;
@@ -205,7 +214,8 @@ const outcomeKinds = new Set<OutcomeKind>(['proven_not_sent', 'temporary_busy', 
 const maxRetryDelay = 24 * 60 * 60 * 1000;
 const safeReasons = new Set([
   ...outcomeKinds, 'target_busy', 'not_sent', 'resume_wait', 'reconcile', 'admission_unknown',
-  'wait_timeout', 'reply_unknown', 'attempt_threw', 'invalid_outcome', 'missing_reply_id', 'unclassified', 'authorization_denied', 'stopped',
+  'wait_timeout', 'reply_unknown', 'attempt_threw', 'invalid_outcome', 'missing_reply_id', 'unclassified',
+  'authorization_denied', 'stopped', 'answer_unverifiable',
 ]);
 const stopNotices = new Set<StopNotice>(['choose_source', 'not_admitted', 'admission_unknown',
   'answer_suppressed', 'reply_unknown', 'already_sent']);
@@ -418,6 +428,11 @@ function validateRecord(r: OrcaLedgerRecord): void {
     check(r.status === 'failed_terminal' && (f.phase !== 'outbound' || status === 'outbound_prepared') &&
       phaseFor(status) === f.phase &&
       validFailure(f, time, r.updatedAt) && equal(r.lastOutcome, { ...f, kind: 'terminal' }));
+    if (f.reasonCode === 'answer_unverifiable') {
+      check(f.phase === 'answer' && r.accepted && r.answerTerminal &&
+        matchesOrcaTerminal(r.accepted, r.answerTerminal) && hasOwnSuccessfulTurn(r.answerTerminal) &&
+        !r.verifiedAnswer && !r.stoppedTerminal && !r.outboundClaim && !r.sentReply);
+    } else check(r.answerTerminal === undefined && r.answerHomeSettled === undefined);
     // A policy denial can be committed before a claim exists.
     minRevision += f.phase === 'outbound' && f.reasonCode !== 'authorization_denied' ? 2 : 1;
   } else {
@@ -429,6 +444,9 @@ function validateRecord(r: OrcaLedgerRecord): void {
       minRevision += 2;
     }
   }
+  check(r.answerTerminal === undefined || r.terminalFailure?.reasonCode === 'answer_unverifiable');
+  check(r.answerHomeSettled === undefined || r.answerHomeSettled === true && r.answerTerminal);
+  if (r.answerHomeSettled) minRevision++;
   check(r.revision >= minRevision);
 }
 
@@ -815,6 +833,7 @@ export function createOrcaMessageLedger(options: {
       const record = await update(key, (r, at) => {
         if (expectedRevision !== r.revision) rejection = 'revision_mismatch';
         else if (outcome.kind !== 'terminal' && r.accepted) rejection = 'accepted_exists';
+        else if (outcome.kind === 'terminal' && outcome.reasonCode === 'answer_unverifiable') rejection = 'invalid_state';
         else if (outcome.kind === 'terminal') {
           const confirmed = r.uncertainty?.lastConfirmedStatus ?? r.status;
           if (confirmed !== 'uncertain' && (outcome.phase === 'send' || outcome.phase === 'answer') &&
@@ -836,6 +855,33 @@ export function createOrcaMessageLedger(options: {
       });
       return rejection ? { applied: false, reason: rejection, record } : { applied: true, record };
     },
+    async recordAnswerUnverifiable(key, expectedRevision, proof) {
+      let rejection: AnswerTerminalRejection | undefined;
+      const record = await update(key, (r, at) => {
+        if (expectedRevision !== r.revision) { rejection = 'revision_mismatch'; return r; }
+        if (r.status === 'failed_terminal' && r.terminalFailure?.reasonCode === 'answer_unverifiable' &&
+            equal(r.answerTerminal, proof)) return r;
+        const confirmed = r.uncertainty?.lastConfirmedStatus ?? r.status;
+        if (!r.accepted || r.stopRequestedBy || r.verifiedAnswer || r.stoppedTerminal ||
+            confirmed !== 'send_accepted' || phaseFor(confirmed) !== 'answer' ||
+            !(r.status === 'send_accepted' || r.status === 'uncertain' && r.uncertainty?.phase === 'answer') ||
+            !matchesOrcaTerminal(r.accepted, proof) || !hasOwnSuccessfulTurn(proof)) {
+          rejection = 'invalid_state';
+          return r;
+        }
+        const failure: Failure = { phase: 'answer', reasonCode: 'answer_unverifiable', at };
+        return change(r, at, { status: 'failed_terminal', terminalFailure: failure, nextRetryAt: undefined,
+          uncertainty: undefined, lastOutcome: { ...failure, kind: 'terminal' }, answerTerminal: proof,
+          answerHomeSettled: undefined });
+      });
+      return rejection ? { applied: false, reason: rejection, record } : { applied: true, record };
+    },
+    settleAnswerHome: (key, proof) => update(key, (r, at) => {
+      requireThat(r.status === 'failed_terminal' && r.terminalFailure?.reasonCode === 'answer_unverifiable' &&
+        r.accepted && equal(r.answerTerminal, proof) && matchesOrcaTerminal(r.accepted, proof) &&
+        hasOwnSuccessfulTurn(proof), 'conflict');
+      return r.answerHomeSettled ? r : change(r, at, { answerHomeSettled: true });
+    }),
     resolveOutboundSent: (key, messageId) => withKeyLock(ownerFile(key), busyError,
       () => update(key, (r, at) => delivered(r, at, messageId))),
     // This owner spans only reaction I/O. Never let a reaction write advance the
@@ -922,20 +968,20 @@ export function createOrcaMessageLedger(options: {
         ack: { ...ack, ...(replyId ? { state: 'sent', replyId } : { state: 'unknown' }) } } });
     }),
     recordStoppedTerminal: (key, proof) => update(key, (r, at) => {
-      requireThat(r.accepted && matchesOrcaTerminal(r.accepted, proof), 'conflict');
+      requireThat(r.accepted && isExclusiveTerminalProof(r.accepted, proof), 'conflict');
       if (r.stoppedTerminal) {
         requireThat(equal(r.stoppedTerminal, proof), 'conflict');
         return r;
       }
-      requireThat((r.status === 'send_accepted' || r.uncertainty?.phase === 'answer') &&
-        (r.stopRequestedBy || !hasOwnSuccessfulTurn(proof)), 'invalid_state');
+      requireThat(r.stopRequestedBy && (r.status === 'send_accepted' || r.uncertainty?.phase === 'answer'), 'invalid_state');
       return change(r, at, { stoppedTerminal: proof });
     }),
     settleStoppedHome: key => update(key, r => r.stopHomeSettled || r.outboundClaim || r.sentReply
       ? r : { ...r, stopHomeSettled: true }),
     listRecoverable: () => safe(async () => (await readForRecovery())
       .filter(r => !r.stopCommand && !r.stopHomeSettled && r.status !== 'outbound_sent' &&
-        (r.status !== 'failed_terminal' || r.prepared && stoppedBeforeAdmission(r)))
+        (r.status !== 'failed_terminal' || r.prepared && stoppedBeforeAdmission(r) ||
+          r.terminalFailure?.reasonCode === 'answer_unverifiable' && !r.answerHomeSettled))
       .sort((a, b) => a.createdAt - b.createdAt || (a.key < b.key ? -1 : Number(a.key > b.key)))),
   };
 }

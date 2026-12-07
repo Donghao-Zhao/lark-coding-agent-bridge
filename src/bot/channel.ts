@@ -176,6 +176,7 @@ export interface BridgeChannel {
   channel: LarkChannel;
   disconnect(): Promise<void>;
   activateOrcaDispatch?(): Promise<void>;
+  recoverOrcaAnswerOnce?(appId: string, sourceMessageId: string): Promise<'recovered' | 'refused' | 'deferred'>;
 }
 
 export interface StartChannelDeps {
@@ -564,6 +565,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   return {
     channel,
     ...(orca && deps.deferOrcaDispatch ? { activateOrcaDispatch: () => orca.start(true) } : {}),
+    ...(orca ? { recoverOrcaAnswerOnce: (appId: string, sourceMessageId: string) =>
+      orca.recoverAnswerOnce(appId, sourceMessageId) } : {}),
     disconnect: async () => {
       const orcaStopped = orca?.stop();
       activeRuns.pauseNewRuns('bridge-disconnect');

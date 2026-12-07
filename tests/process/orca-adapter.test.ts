@@ -216,12 +216,39 @@ it.each(['malformed', 'contradictory'])('rejects a %s nested Orca receipt before
   await expect(file('accepted.json')).rejects.toMatchObject({ code: 'ENOENT' });
   expect((await calls()).map(x => x.verb)).toEqual(['read', 'send']);
 });
-it('keeps an accepted but unverifiable read fenced from a new send', async () => {
-  await scenario('missing close');
-  expect((await run()).events).toEqual(error('reconcile'));
-  expect((await run()).events).toEqual(error('reconcile'));
-  expect((await calls()).filter(c => c.verb === 'send')).toHaveLength(1);
-});
+it.each(['missing close', 'empty after history', 'limited after history'])(
+  'records definitive success but fails terminally after bounded %s answer reads', async historyScenario => {
+    await scenario(historyScenario);
+    expect((await run('new')).events).toEqual(error('terminal'));
+    const accepted = await file('accepted.json');
+    expect(await file('answer-terminal.json')).toMatchObject({ status: 'done', turn: 'own', outcome: 'success',
+      requestId: accepted.requestId, orcaSessionId: accepted.orcaSessionId, runtimeId: accepted.runtimeId });
+    expect(await readFile(join(dir, 'answer-home-proof.json'), 'utf8')).toBe('persisted');
+    const before = await calls();
+    expect(before.map(c => c.verb)).toEqual(['read', 'send', 'wait', 'read', 'read', 'read']);
+    expect(before.filter(c => c.verb === 'send')).toHaveLength(1);
+    expect((await run('resume')).events).toEqual(error('resume_wait'));
+    expect(await calls()).toEqual(before);
+  });
+
+it.each(['answer-terminal-before-home-crash', 'answer-terminal-after-home-crash'] as const)(
+  'recovers the exact accepted Home after process death at %s', async phase => {
+    await scenario('missing close');
+    expect((await run('new', phase)).code).toBe(44);
+    const accepted = await file('accepted.json');
+    const before = await calls();
+    expect(before.filter(c => c.verb === 'send')).toHaveLength(1);
+    expect(before.filter(c => c.verb === 'wait').map(c => c.args[0])).toEqual([accepted.requestId]);
+    if (phase.endsWith('after-home-crash')) await readFile(join(dir, 'answer-home-proof.json'), 'utf8');
+    else await expect(access(join(dir, 'answer-home-proof.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    expect((await run('resume')).events).toEqual(error('terminal'));
+    const after = await calls();
+    expect(after.filter(c => c.verb === 'send')).toHaveLength(1);
+    expect(after.filter(c => c.verb === 'wait').map(c => c.args[0])).toEqual([accepted.requestId, accepted.requestId]);
+    expect(after.filter(c => c.verb === 'read')).toHaveLength(7);
+    await readFile(join(dir, 'answer-home-proof.json'), 'utf8');
+  });
 it('persists the authentic optional nested ownership evidence through restart', async () => {
   await scenario('chat genuine');
   expect((await run('new', 'accepted-crash')).code).toBe(44);
