@@ -79,6 +79,26 @@ it('returns the full answer twice for identical input, independently binding eac
   expect(new Set(ids).size).toBe(2);
 });
 
+it('accepts the production-shaped 52-entry history with one completed shell tool in the same turn', async () => {
+  const baseline = Array.from({ length: 52 }, (_, i) => ({
+    kind: 'message', role: i % 2 === 0 ? 'user' : 'assistant', text: 'saved history ' + i,
+  }));
+  await setup('production shell tool', baseline);
+  const result = await run();
+  const receipt = JSON.parse(await readFile(join(dir, 'receipt.json'), 'utf8'));
+  const observed = JSON.parse(await readFile(join(dir, 'history.json'), 'utf8'));
+  const nonce = receipt.text.match(/\[bridge-reply ([a-f0-9-]{36})\]/)?.[1];
+  expect(baseline).toHaveLength(52);
+  expect(observed).toHaveLength(55);
+  expect(observed.slice(0, 52)).toEqual(baseline);
+  expect(observed[52]).toEqual({ kind: 'message', role: 'user', text: receipt.text });
+  expect(observed[53]).toEqual({ kind: 'tool', name: 'shell', state: 'completed' });
+  expect(observed[54]).toEqual({ kind: 'message', role: 'assistant',
+    text: '[bridge-reply ' + nonce + ']\n' + answer + '\n[/bridge-reply ' + nonce + ']' });
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout).answer).toBe(answer + '\n\n工具 · shell 已完成（1 次）');
+});
+
 it('uses the retained boundary even when read limited the old history', async () => {
   const entries = Array.from({ length: 120 }, (_, i) => ({ ...history[i % 2]!, text: 'old ' + i }));
   await setup('normal', entries);

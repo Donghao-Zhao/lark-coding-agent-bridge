@@ -75,6 +75,7 @@ async function main() {
     const other = message('user', 'Synthetic interruption');
     let tail = [user, assistant];
     switch (scenario) {
+      case 'production shell tool': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'completed' }); break;
       case 'late B': tail.push(other, message('assistant', '[bridge-reply other]\nB\n[/bridge-reply other]')); break;
       case 'interposed': tail.splice(1, 0, other); break;
       case 'before own user': tail.unshift(other); break;
