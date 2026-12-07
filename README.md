@@ -4,6 +4,18 @@ Feishu / Lark bots for local Claude Code, Codex CLI, or a dedicated Orca Home. [
 
 ## Install this fork
 
+**Local owner-pairing candidate (0.8.2-6e.0).** With Node.js ≥20.12.0, run the following next to the candidate archive. Keep this directory while its service is installed.
+
+```sh
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/lark-orca-owner.XXXXXXXX")"
+npm install --global --prefix "$scratch/npm" --cache "$scratch/npm-cache" ./lark-channel-bridge-0.8.2-6e.0.tgz
+export PATH="$scratch/npm/bin:$PATH"
+export LARK_CHANNEL_HOME="$scratch/bridge"
+lark-channel-bridge --version
+```
+
+The released v0.8.1 below uses the manual allowlist route. For the candidate's setup see [Pair one private user](#pair-one-private-user).
+
 **GitHub Release.** From the [v0.8.1 release](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/tag/v0.8.1), download [lark-channel-bridge-0.8.1.tgz](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.1/lark-channel-bridge-0.8.1.tgz). In the download directory, run the following with Node.js **≥20.12.0** and npm. The `./` selects the downloaded file. The bare npm package name resolves to the upstream project.
 
 ```sh
@@ -60,6 +72,36 @@ Send the bot a short text DM from the listed account. In this mode even the owne
 | `access.allowedUsers` | `["ou_<sender-id>"]` for the designated sender. An empty array denies every DM. |
 
 Preserve the other profiles, credentials and file permissions (0600 on POSIX). Start this profile explicitly after saving. `profile create` creates a new profile. The first profile becomes active, and adding another leaves the existing selection in place.
+
+### Pair one private user
+
+Use a fresh App, a unique profile name and a dedicated local structured Home as described above. Set the scratch root in both terminals. The following example uses Bash or zsh. Replace the App and Home placeholders before running it.
+
+```sh
+profile=orca-owner-test
+app_id='cli_<app-id>'
+orca_home='orca_session_id:<home-id>'
+lark-channel-bridge profile create "$profile" --agent orca --orca-session "$orca_home" --pair-owner --app-id "$app_id"
+lark-channel-bridge run --profile "$profile"
+```
+
+The credential wizard reads the App Secret at a hidden prompt. For QR registration, omit `--app-id` during creation, then use the App ID you chose during registration. For a Lark global App using the credential wizard, also pass `--tenant lark`. The new personal profile starts in DM-only mode with an empty DM allowlist. It can receive a pairing claim while the Home is idle and ordinary messages are denied.
+
+In a second local terminal with the same `PATH`, `LARK_CHANNEL_HOME` and variable values, run:
+
+```sh
+lark-channel-bridge profile pair-owner "$profile" --app-id "$app_id" --orca-session "$orca_home"
+lark-channel-bridge profile pair-owner-status "$profile" --app-id "$app_id" --orca-session "$orca_home"
+lark-channel-bridge profile pair-owner-confirm "$profile" --app-id "$app_id" --orca-session "$orca_home"
+```
+
+Run the first command and send the line it displays as a standalone text DM to the selected App from your own Feishu account. The line starts with `/pair-owner` and contains a five-minute, single-use code. Use a private local terminal and keep the line out of shell arguments, screenshots and other conversations. The bridge silently consumes the event before normal message processing. It accepts the first matching verified private event with a human sender and the original App-scoped `open_id`. The App sends no chat reply. Use the status command to see the claimant's `open_id`, chat ID and message ID. Check those fields against your own claim and type `yes` in the confirmation prompt only when they match. The App owner and admins go through the same checks.
+
+The status values are `ready`, `pending`, `claimed`, `expired`, `cancelled`, `changed` and `bound`. A pending attempt stores a code hash and expiration. The first claim removes the verifier and stores the candidate for local review. Confirmation atomically sets the single-user DM allowlist and replaces the attempt with the bound state. Before confirmation, restart or interruption preserves the committed state and grants no access. If the code expires, the claim is wrong, or the terminal displaying the code is lost, use `profile pair-owner-cancel "$profile" --app-id "$app_id" --orca-session "$orca_home"` and run `pair-owner` again. For a changed or copied App/profile/Home configuration, check the selected tuple before attempting recovery. A bound profile requires its original App, profile, Home and root. To pair a different user, create a new dedicated profile.
+
+The grant takes effect on the next full profile reload. Once status reports `bound`, stop the foreground process with Ctrl-C and repeat `run --profile "$profile"`. For a classic service, use `restart --profile "$profile"`. For a supervisor, stop and start that profile in its local console. Send one ordinary DM from the approved account and check the reply on that original message.
+
+To run this profile in the background, stop the foreground process and run `start --profile "$profile"` with the installed candidate on PATH and the same root. Use the [service commands](#background-service) with that profile name. Use a distinct service label, App and Home when another bot is running. Keep its installation and state root separate. The local Orca request fence also uses the OS user's home, so an offline synthetic test should use a separate OS-home environment and a synthetic Orca CLI. For teardown, stop and unregister just the test profile, run `npm uninstall --global --prefix "$scratch/npm" --cache "$scratch/npm-cache" lark-channel-bridge`, and remove only the scratch directory created above after checking its path. The original Orca Home and any other services or installation paths are managed separately.
 
 ### Separate private access and direct group mentions (development branch)
 

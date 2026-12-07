@@ -1,4 +1,5 @@
 import { validateOrcaSession } from '../agent/orca/send';
+import { normalizeOrcaOwnerBinding, type OrcaOwnerBinding } from './orca-owner-binding-schema';
 import type {
   AppCredentials,
   AppPreferences,
@@ -27,6 +28,8 @@ export interface OrcaConfig {
   dmOnly?: boolean;
   /** Present on personal profiles that gate DMs by allowedUsers and groups by direct mention. */
   mentionGroups?: string[];
+  /** Local, single-owner pairing state for profiles created with --pair-owner. */
+  ownerBinding?: OrcaOwnerBinding;
 }
 
 /** Creation input only. The explicit list becomes access.allowedUsers in the saved profile. */
@@ -35,7 +38,7 @@ export interface OrcaBootstrapConfig extends OrcaConfig {
 }
 
 export function normalizeOrcaAccess(input: unknown, agentKind: AgentKind, mode: unknown): Pick<OrcaConfig, 'dmOnly' | 'mentionGroups'> {
-  const { dmOnly, mentionGroups } = (input ?? {}) as Partial<OrcaConfig>;
+  const { dmOnly, mentionGroups, ownerBinding } = (input ?? {}) as Partial<OrcaConfig>;
   const personal = agentKind === 'orca' && (mode === undefined || mode === 'personal');
   if (dmOnly !== undefined && typeof dmOnly !== 'boolean') throw new Error('orca.dmOnly must be a boolean.');
   if (mentionGroups !== undefined) {
@@ -46,6 +49,9 @@ export function normalizeOrcaAccess(input: unknown, agentKind: AgentKind, mode: 
     }
   }
   if (dmOnly && !personal) throw new Error('orca.dmOnly requires a personal Orca profile.');
+  if (ownerBinding !== undefined && (!personal || dmOnly !== true || mentionGroups !== undefined)) {
+    throw new Error('Orca owner binding requires a personal, DM-only profile.');
+  }
   return {
     ...(dmOnly === undefined ? {} : { dmOnly }),
     ...(mentionGroups === undefined ? {} : { mentionGroups: [...new Set(mentionGroups)] }),
@@ -64,6 +70,7 @@ export function normalizeOrcaConfig(input: unknown, mode?: unknown): OrcaConfig 
     session: raw.session,
     ...(raw.timeoutMs === undefined ? {} : { timeoutMs: raw.timeoutMs }),
     ...access,
+    ...(raw.ownerBinding === undefined ? {} : { ownerBinding: normalizeOrcaOwnerBinding(raw.ownerBinding) }),
   };
 }
 export type SandboxMode = CodexSandboxMode;

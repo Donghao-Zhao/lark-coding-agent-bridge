@@ -4,6 +4,7 @@ import { askOrcaText } from '../agent/orca/ask';
 import { sendOrcaText } from '../agent/orca/send';
 import { formatAgentPreflightDiagnostic, getAgentPreflightDiagnostic } from '../agent/preflight';
 import { runMigrate } from './commands/migrate';
+import { runPairOwner, runPairOwnerCancel, runPairOwnerConfirm, runPairOwnerStatus } from './commands/orca-owner-pairing';
 import { runKillCli, runPs } from './commands/ps';
 import {
   runSecretsGet,
@@ -124,6 +125,7 @@ profile
   .option('--agent <kind>', 'agent kind (claude, codex or orca)')
   .option('--orca-session <address>', 'fixed local Orca chat address for a new Orca profile')
   .option('--dm-only', 'admit only DMs from --allow-user entries, denying everyone if empty (Orca only)')
+  .option('--pair-owner', 'create a DM-only Orca profile for local, single-owner pairing')
   .option('--allow-user <open-id>', 'add a DM sender (Orca only, repeatable). Use --dm-only or --mention-group for strict DM access',
     (id: string, users: string[] = []) => [...users, id])
   .option('--mention-group <chat-id>', 'allow direct mentions by members of this chat; DMs use only --allow-user (Orca only, repeatable)',
@@ -133,6 +135,19 @@ profile
   .option('--app-secret <secret>', 'App Secret for --app-id; prefer interactive input on shared machines')
   .option('--tenant <tenant>', 'tenant for --app-id (feishu or lark; default feishu)')
   .action(runProfileCreate);
+
+for (const [name, description, action] of [
+  ['pair-owner', 'Show a short-lived owner pairing code in a local terminal', runPairOwner],
+  ['pair-owner-status', 'Show this profile’s local owner pairing state', runPairOwnerStatus],
+  ['pair-owner-confirm', 'Review and approve the first verified DM claim', runPairOwnerConfirm],
+  ['pair-owner-cancel', 'Cancel the current unapproved pairing attempt', runPairOwnerCancel],
+] as const) {
+  profile.command(`${name} <name>`)
+    .description(description)
+    .requiredOption('--app-id <id>', 'App ID of the selected profile')
+    .requiredOption('--orca-session <address>', 'dedicated Orca Home of the selected profile')
+    .action(action);
+}
 
 profile
   .command('mention-groups <name> [chat-ids...]')
@@ -306,6 +321,11 @@ if (orcaCommand === 'orca-send' || orcaCommand === 'orca-ask') {
   // Let --text consume even a root option like --version. Parser errors can contain raw argv.
   program.enablePositionalOptions().configureOutput({
     outputError: (_message, write) => write(`Invalid ${orcaCommand} arguments. See ${orcaCommand} --help.\n`),
+  });
+}
+if (orcaCommand === 'profile' && /^pair-owner(?:-(status|confirm|cancel))?$/u.test(process.argv[3] ?? '')) {
+  program.configureOutput({
+    outputError: (_message, write) => write('Invalid owner pairing arguments. Use --help for command options.\n'),
   });
 }
 program.parseAsync(process.argv).catch((err: unknown) => {

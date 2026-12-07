@@ -4,6 +4,18 @@
 
 ## 安装此分支
 
+**本人绑定本地候选版 0.8.2-6e.0。** 使用 Node.js ≥20.12.0，在候选包所在目录执行。后台服务注册期间须保留该目录。
+
+```sh
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/lark-orca-owner.XXXXXXXX")"
+npm install --global --prefix "$scratch/npm" --cache "$scratch/npm-cache" ./lark-channel-bridge-0.8.2-6e.0.tgz
+export PATH="$scratch/npm/bin:$PATH"
+export LARK_CHANNEL_HOME="$scratch/bridge"
+lark-channel-bridge --version
+```
+
+候选版用法见[一次性绑定本人私聊](#一次性绑定本人私聊)。下方 v0.8.1 发布版使用手工名单。
+
 **通过 GitHub Release 安装。** 从 [v0.8.1 发布页面](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/tag/v0.8.1)下载 [lark-channel-bridge-0.8.1.tgz](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.1/lark-channel-bridge-0.8.1.tgz)。预构建包需要 Node.js **≥20.12.0** 和 npm。在下载目录执行下面的命令。`./` 指向刚下载的本地文件，直接给 npm 同名包名会安装上游项目。
 
 ```sh
@@ -60,6 +72,36 @@ lark-channel-bridge run --profile orca
 | `access.allowedUsers` | `["ou_<sender-id>"]`，填目标发送者的 ID。空数组会拒绝全部私聊。 |
 
 保留其他 profile、凭据及原有文件权限（POSIX 下为 0600）。保存后显式启动该 profile。`profile create` 用于新建，第一个 profile 自动成为活动项，再添加其他 profile 会保留原有选择。
+
+### 一次性绑定本人私聊
+
+按上文准备专用飞书 App、新的 profile 名称和本机结构化 Home。两个终端使用相同的候选程序路径和独立的 `LARK_CHANNEL_HOME`。以下命令适用于 Bash 或 zsh，先替换 App ID 和 Home 地址。
+
+```sh
+profile=orca-owner-test
+app_id='cli_<app-id>'
+orca_home='orca_session_id:<home-id>'
+lark-channel-bridge profile create "$profile" --agent orca --orca-session "$orca_home" --pair-owner --app-id "$app_id"
+lark-channel-bridge run --profile "$profile"
+```
+
+按隐藏输入提示填写 App Secret。扫码注册时，创建命令省略 `--app-id`，后续填写扫码时选择的 App ID。已有 Lark 国际版 App 的凭据向导需加 `--tenant lark`。新建的个人 profile 使用仅私聊模式和空白名单，绑定前普通消息不会触发 Home。
+
+在第二个本机终端依次使用以下命令，沿用相同的变量值：
+
+```sh
+lark-channel-bridge profile pair-owner "$profile" --app-id "$app_id" --orca-session "$orca_home"
+lark-channel-bridge profile pair-owner-status "$profile" --app-id "$app_id" --orca-session "$orca_home"
+lark-channel-bridge profile pair-owner-confirm "$profile" --app-id "$app_id" --orca-session "$orca_home"
+```
+
+发码命令在本机交互终端显示以 `/pair-owner` 开头的一行，含五分钟有效的一次性码。仅从本人飞书账号向选定 App 私聊发送整行纯文本。避免传入 CLI 参数、截图或其他会话。桥接在普通消息处理前静默消费配对行，只接受 SDK 验证的该 App 首条有效真人私聊，并使用事件原始的 App 内 `open_id`。机器人不会回复。通过状态命令读取候选的 `open_id`、聊天 ID 和消息 ID，核对为自己的认领后，再在本机确认提示输入 `yes`。应用 owner 和管理员同样需经过这些检查。
+
+状态包括 `ready` 待开始、`pending` 待认领、`claimed` 待确认、`expired` 已过期、`cancelled` 已取消、`changed` 作用域有变、`bound` 已绑定。待认领时配置只保存码的哈希和到期时间。首次认领后移除哈希并保存候选供本机复核。确认在同一次原子写入内提交单人 DM 白名单和已绑定状态。重启或中断后以已提交状态为准，确认前始终没有新的权限。遇到选错候选、码过期或发码终端丢失时，执行 `profile pair-owner-cancel "$profile" --app-id "$app_id" --orca-session "$orca_home"`，再重新发码。绑定完成后以原 App、profile、Home 和状态根为准。给另一名用户绑定时新建专用 profile。
+
+授权在下一次完整重载该 profile 时生效。看到 `bound` 后，按 Ctrl-C 停止前台实例，再用 `run --profile "$profile"` 启动。已注册的单 profile 服务用 `restart --profile "$profile"`。Supervisor 管理的实例在本机控制台停止再启动该 profile。随后用本人账号发普通私聊，检查原消息下的回复。
+
+若需常驻，先停止前台实例，用同一候选程序和状态根运行 `start --profile "$profile"`。共存时为测试选择独立的服务标签、App 和 Home，独立保留安装与配置路径。Orca 请求锁还用到系统用户的家目录。合成离线测试需使用独立的系统 HOME 环境和合成 Orca CLI。卸载时按[后台运行](#后台运行)的命令仅停止并注销测试 profile，用 `npm uninstall --global --prefix "$scratch/npm" --cache "$scratch/npm-cache" lark-channel-bridge` 卸载候选。核对路径后，只清理上面创建的 scratch 目录。
 
 ### 分开授权私聊和指定群提及（开发分支）
 

@@ -63,7 +63,7 @@ export async function withLegacyLarkCliSourceOverlay<T>(
   });
 }
 
-async function recoverLegacyLarkCliSourceOverlayUnlocked(configFile: string): Promise<void> {
+export async function recoverLegacyLarkCliSourceOverlayUnlocked(configFile: string): Promise<void> {
   const marker = await readMarker(configFile);
   if (!marker) return;
   await restoreLegacyLarkCliSourceOverlayUnlocked(configFile, marker);

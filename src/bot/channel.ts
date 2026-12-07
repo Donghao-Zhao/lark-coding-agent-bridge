@@ -41,6 +41,7 @@ import {
   getShowToolCalls,
 } from '../config/schema';
 import { resolveAppSecret } from '../config/secret-resolver';
+import { claimOrcaOwnerPairing, loadOrcaOwnerGrant, orcaOwnerPairTraffic } from '../config/orca-owner-binding';
 import { log, reportMetric, withTrace } from '../core/logger';
 import { MediaCache, type LocalAttachment } from '../media/cache';
 import {
@@ -67,6 +68,7 @@ import { PendingQueue } from './pending-queue';
 import { OrcaImDispatcher } from './orca-im-dispatcher';
 import { createOrcaMessageLedger, type OrcaLedgerSource } from './orca-ledger';
 import { createOrcaSdkCache } from './orca-sdk-cache';
+import { installOrcaOwnerPairingBoundary } from './orca-owner-pairing-boundary';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { lookupMessageThreadId } from './thread-id';
@@ -290,21 +292,38 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   const channel = createLarkChannel(opts);
   const appId = cfg.accounts.app.id;
+  const ownerBinding = controls.profileConfig.orca?.ownerBinding;
+  const ownerSelection = { configPath: controls.configPath, profile: controls.profile, appId,
+    session: controls.profileConfig.orca?.session ?? '' };
+  const verifiedOwnerGrant = ownerBinding ? await loadOrcaOwnerGrant(ownerSelection, ownerBinding) : undefined;
+  const ownerGrant = ownerBinding ? verifiedOwnerGrant ?? (() => false) : undefined;
+  const startOrcaDispatch = !ownerBinding || !!verifiedOwnerGrant;
+  let transportClosed = false;
+  installOrcaOwnerPairingBoundary(channel, ownerBinding ? {
+    appId,
+    async receive(raw) {
+      if (!transportClosed && ownerBinding.phase !== 'bound') {
+        await claimOrcaOwnerPairing(ownerSelection, ownerBinding.profileId, raw, channel.botIdentity?.openId);
+      }
+    },
+  } : undefined);
+  const canAccess = (source: ImSource) => imAccess(controls, source, channel.botIdentity?.openId, ownerGrant);
   const orca = isOrca ? new OrcaImDispatcher({
     agent, channel, appId, session: controls.profileConfig.orca!.session,
     ledger: createOrcaMessageLedger({ rootDir: join(
       deps.appPaths?.rootDir ?? dirname(controls.configPath), 'orca-inbox',
       createHash('sha256').update(appId).digest('hex'),
+      ...(ownerBinding ? [`owner-${ownerBinding.profileId}`] : []),
     ) }),
-    allowed: source => !!source.senderId && imAccess(controls, source, channel.botIdentity?.openId).ok,
+    allowed: source => !!source.senderId && canAccess(source).ok,
     allowedStop: source => {
       const bot = channel.botIdentity?.openId;
       const origin = source.original ?? source.stopOrigin;
       return origin?.appId === appId && origin.senderOpenId !== bot &&
         (source.chatType === 'p2p' || !!bot && origin.mentionedOpenId === bot) &&
-        imAccess(controls, source, bot).ok;
+        canAccess(source).ok;
     },
-    strictPolicy: () => controls.profileConfig.orca?.mentionGroups !== undefined,
+    strictPolicy: () => !!ownerBinding || controls.profileConfig.orca?.mentionGroups !== undefined,
   }) : undefined;
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 
@@ -370,11 +389,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // Preserve arrival order through asynchronous chat/thread lookups and ledger writes.
   // Waiting for an agent answer is separate, so intake can persist the next message.
   let intakeTail = Promise.resolve();
-  let transportClosed = false;
-
   channel.on({
     message: async (msg) => {
-      if (orca && transportClosed) return;
+      if ((orca && transportClosed) || orcaOwnerPairTraffic.test(msg.content)) return;
       const intake = () => withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
           appId,
@@ -392,6 +409,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           executor,
           pool,
           orca,
+          ownerGrant,
         }),
       );
       if (!orca) return intake().catch(err => log.fail('intake', err));
@@ -522,7 +540,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     appId: cfg.accounts.app.id,
   });
   await ownerRefresh.start();
-  if (!deps.deferOrcaDispatch) await orca?.start().catch(async (err) => {
+  if (startOrcaDispatch && !deps.deferOrcaDispatch) await orca?.start().catch(async (err) => {
     ownerRefresh.stop();
     await channel.disconnect();
     throw err;
@@ -563,7 +581,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   return {
     channel,
-    ...(orca && deps.deferOrcaDispatch ? { activateOrcaDispatch: () => orca.start(true) } : {}),
+    ...(orca && startOrcaDispatch && deps.deferOrcaDispatch ? { activateOrcaDispatch: () => orca.start(true) } : {}),
     disconnect: async () => {
       const orcaStopped = orca?.stop();
       activeRuns.pauseNewRuns('bridge-disconnect');
@@ -682,6 +700,7 @@ interface IntakeDeps {
   executor: RunExecutor;
   pool: ProcessPool;
   orca?: OrcaImDispatcher;
+  ownerGrant?: (openId: string) => boolean;
 }
 
 type LogThreadModeOverride = (input: {
@@ -727,9 +746,17 @@ function dmSenderIdType(msg: NormalizedMessage): ImSource['senderIdType'] {
   }
 }
 
-function imAccess(controls: Controls, source: ImSource, botOpenId?: string): AccessDecision {
+function imAccess(controls: Controls, source: ImSource, botOpenId?: string, ownerGrant?: (openId: string) => boolean): AccessDecision {
   const cfg = controls.profileConfig;
   const { chatType, chatId, senderId = '' } = source;
+  if (cfg.orca?.ownerBinding || ownerGrant) {
+    if (chatType !== 'p2p') return { ok: false, reason: 'denied-chat' };
+    const original = source.original;
+    const ok = !!botOpenId && senderId !== botOpenId && original?.appId === cfg.accounts.app.id &&
+      original.appId === source.appId && original.chatType === 'p2p' && original.chatId === chatId &&
+      original.senderOpenId === senderId && original.senderType === 'user' && ownerGrant?.(senderId) === true;
+    return { ok, reason: ok ? 'allowed-user' : 'denied-user' };
+  }
   const groups = cfg.orca?.mentionGroups;
   if (cfg.agentKind === 'orca' && groups !== undefined) {
     const original = source.original;
@@ -777,14 +804,14 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   } = deps;
   if (deps.orca && (msg.senderId === channel.botIdentity?.openId || msg.senderId === controls.profileConfig.accounts.app.id)) return;
   const senderIdType = deps.orca ? dmSenderIdType(msg) : undefined;
-  const strict = !!deps.orca && controls.profileConfig.orca?.mentionGroups !== undefined;
+  const strict = !!deps.orca && (!!deps.ownerGrant || controls.profileConfig.orca?.mentionGroups !== undefined);
   const botOpenId = channel.botIdentity?.openId;
   const provenance = deps.orca ? originalImSource(msg, botOpenId) : undefined;
   const trusted = provenance?.appId === deps.appId ? provenance : undefined;
   const original = strict ? trusted : undefined;
   const accessDecision = imAccess(controls, {
     appId: deps.appId, chatType: msg.chatType, chatId: msg.chatId, senderId: msg.senderId, senderIdType, original,
-  }, botOpenId);
+  }, botOpenId, deps.ownerGrant);
   if (!accessDecision.ok) {
     log.info('intake', 'skip-not-allowed-user', {
       chatId: msg.chatId,
