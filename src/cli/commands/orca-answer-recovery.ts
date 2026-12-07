@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { resolveAppPaths } from '../../config/app-paths';
 import { loadRootConfig, runtimeProfileConfig } from '../../config/profile-store';
 import { orcaLedgerRootDir } from '../../bot/orca-ledger';
-import { createOrcaAnswerRecoveryRequest, waitForOrcaAnswerRecoveryRequest } from '../../bot/orca-recovery-control';
+import { createOrcaAnswerRecoveryRequest, discardCompletedOrcaAnswerRecoveryRequest, waitForOrcaAnswerRecoveryRequest } from '../../bot/orca-recovery-control';
 import { readAndPrune, isAlive } from '../../runtime/registry';
 
 export interface OrcaAnswerRecoveryOptions {
@@ -30,13 +30,18 @@ export async function runOrcaAnswerRecovery(options: OrcaAnswerRecoveryOptions):
   if (config.agentKind !== 'orca' || config.accounts.app.id !== appId || !config.orca?.session) {
     throw new Error('profile, app ID and Orca Home do not match');
   }
+  const ownerBinding = (config.orca as typeof config.orca & { ownerBinding?: { phase?: string; profileId?: string } }).ownerBinding;
+  if (ownerBinding && (ownerBinding.phase !== 'bound' || !ownerBinding.profileId)) {
+    throw new Error('Orca owner binding is not complete');
+  }
   const active = readAndPrune(paths.userRegistryFile).some(entry => entry.profileName === profile &&
     entry.appId === appId && isAlive(entry.pid));
   if (!active) throw new Error('matching bridge service is not running; no recovery request was queued');
 
-  const ledgerRoot = orcaLedgerRootDir(paths.rootDir, appId);
+  const ledgerRoot = orcaLedgerRootDir(paths.rootDir, appId, ownerBinding?.profileId);
   const { requestId, file } = await createOrcaAnswerRecoveryRequest(join(ledgerRoot, 'orca-ledger', 'messages.json'), appId, sourceMessageId);
   const result = await waitForOrcaAnswerRecoveryRequest(file, timeoutMs);
+  await discardCompletedOrcaAnswerRecoveryRequest(file, requestId);
   console.log(JSON.stringify({ requestId: result.requestId, outcome: result.outcome, sourceMessageId }));
   return result.outcome;
 }

@@ -80,6 +80,7 @@ async function main() {
       case 'production shell tool': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'completed' }); break;
       case 'multiple repeated tools': tail.splice(1, 0,
         { kind: 'tool', name: 'shell', state: 'completed' },
+        { kind: 'tool', name: 'read', state: 'completed' },
         { kind: 'tool', name: 'apply_patch', state: 'completed' },
         { kind: 'tool', name: 'shell', state: 'completed' }); break;
       case 'pending tool': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'pending' }); break;
@@ -90,6 +91,8 @@ async function main() {
       case 'malformed tool name': tail.splice(1, 0, { kind: 'tool', name: '', state: 'completed' }); break;
       case 'unsafe tool name': tail.splice(1, 0, { kind: 'tool', name: 'shell\nprivate output', state: 'completed' }); break;
       case 'tool extra fields': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'completed', text: 'private output' }); break;
+      case 'tool input output': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'completed',
+        input: 'SYNTHETIC_TOOL_INPUT_SENTINEL', output: 'SYNTHETIC_TOOL_OUTPUT_SENTINEL' }); break;
       case 'tool before user': tail = [{ kind: 'tool', name: 'shell', state: 'completed' }, user, assistant]; break;
       case 'tool after assistant': tail = [user, assistant, { kind: 'tool', name: 'shell', state: 'completed' }]; break;
       case 'too many tools': tail.splice(1, 0, ...Array.from({ length: 25 }, () => ({ kind: 'tool', name: 'shell', state: 'completed' }))); break;

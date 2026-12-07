@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, readdir, readFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, readFile, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { withConfigFileLock } from '../config/profile-store';
@@ -103,6 +103,13 @@ export async function finishOrcaAnswerRecoveryRequest(
     const current = await readRequest(file);
     if (!current || current.requestId !== requestId || current.state !== 'claimed') return;
     await writeFileAtomic(file, JSON.stringify({ ...current, state: 'completed', outcome }), { mode: 0o600 });
+  });
+}
+
+export async function discardCompletedOrcaAnswerRecoveryRequest(file: string, requestId: string): Promise<void> {
+  await withConfigFileLock(file, async () => {
+    const current = await readRequest(file);
+    if (current?.requestId === requestId && current.state === 'completed') await unlink(file).catch(() => {});
   });
 }
 

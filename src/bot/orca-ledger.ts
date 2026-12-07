@@ -237,9 +237,10 @@ export function orcaLedgerKey(appId: string, sourceMessageId: string): string {
   return appId + '\0' + sourceMessageId;
 }
 
-export function orcaLedgerRootDir(rootDir: string, appId: string): string {
+export function orcaLedgerRootDir(rootDir: string, appId: string, ownerProfileId?: string): string {
   requireThat(id(rootDir) && id(appId), 'invalid_input');
-  return join(rootDir, 'orca-inbox', hash(appId));
+  requireThat(ownerProfileId === undefined || id(ownerProfileId), 'invalid_input');
+  return join(rootDir, 'orca-inbox', hash(appId), ...(ownerProfileId ? ['owner-' + ownerProfileId] : []));
 }
 
 function validSource(s: OrcaLedgerSource): boolean {

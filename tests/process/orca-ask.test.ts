@@ -54,6 +54,8 @@ function expectRefusal(result: Awaited<ReturnType<typeof run>>) {
   expect(result.stderr).not.toContain(business);
   expect(result.stderr).not.toContain(answer);
   expect(result.stderr).not.toContain('synthetic private child diagnostic');
+  expect(result.stdout + result.stderr).not.toContain('SYNTHETIC_TOOL_INPUT_SENTINEL');
+  expect(result.stdout + result.stderr).not.toContain('SYNTHETIC_TOOL_OUTPUT_SENTINEL');
 }
 
 it('returns the full answer twice for identical input, independently binding each send and its wait', async () => {
@@ -103,7 +105,7 @@ it('summarizes multiple completed tools in stable name order and counts repeats'
   await setup('multiple repeated tools');
   const result = await run();
   expect(result.code).toBe(0);
-  expect(JSON.parse(result.stdout).answer).toBe(answer + '\n\n工具 · apply\\_patch 已完成（1 次）；shell 已完成（2 次）');
+  expect(JSON.parse(result.stdout).answer).toBe(answer + '\n\n工具 · apply\\_patch 已完成（1 次）；read 已完成（1 次）；shell 已完成（2 次）');
 });
 
 it('does not summarize or expose a completed tool from the immutable prior-turn baseline', async () => {
@@ -158,7 +160,7 @@ it.each(['late B', 'interposed', 'before own user', 'duplicate user', 'extra can
   'edited user', 'no assistant', 'lost baseline', 'replaced baseline', 'replayed baseline', 'stale nonce',
   'pending approval', 'after working', 'read session', 'read runtime', 'absent meta', 'with tools', 'empty answer',
   'blank answer', 'pending tool', 'running tool', 'failed tool', 'unknown tool state', 'missing tool state',
-  'malformed tool name', 'unsafe tool name', 'tool extra fields', 'tool before user', 'tool after assistant',
+  'malformed tool name', 'unsafe tool name', 'tool extra fields', 'tool input output', 'tool before user', 'tool after assistant',
   'too many tools', 'too many distinct tools',
 ])('withholds the answer on an ambiguous or incomplete read: %s', async scenario => {
   await setup(scenario);
