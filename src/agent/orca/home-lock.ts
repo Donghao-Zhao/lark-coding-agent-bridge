@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, readFile, readdir, readlink, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { writeFileAtomic } from '../../platform/atomic-write';
 import { canonicalizeJcs } from '../../session/jcs';
@@ -200,6 +200,35 @@ const requireNonce = async (dir: string, nonce: string) => {
   if (await readFile(join(dir, 'nonce'), 'utf8') !== nonce) throw unresolved();
 };
 
+function terminalBinding(dir: string, accepted: OrcaAccepted, proof: OrcaTerminal, generation: number, pid: number) {
+  return digest([basename(dir), accepted, proof, generation, pid]);
+}
+
+async function readTerminalProof(dir: string, accepted: OrcaAccepted, encoded: string): Promise<OrcaTerminal> {
+  const { version, proof, generation, pid, binding } = JSON.parse(encoded);
+  if (version !== 1 || !matchesOrcaTerminal(accepted, proof) || !Number.isSafeInteger(generation) || generation < 0 ||
+      !Number.isInteger(pid) || pid <= 0 || pid > 0x7fff_ffff ||
+      binding !== terminalBinding(dir, accepted, proof, generation, pid)) throw unresolved();
+  const owner = join(dir, 'owner-' + generation);
+  if (!(await lstat(owner)).isFile() || await readFile(owner, 'utf8') !== String(pid)) throw unresolved();
+  return proof;
+}
+
+/** Recover the original terminal data only from its exact accepted lease. */
+export async function recoverStoppedOrcaTerminal(accepted: OrcaAccepted): Promise<OrcaTerminal | undefined> {
+  try {
+    if (!validPrepared(accepted) || accepted.session !== 'orca_session_id:' + accepted.orcaSessionId) return;
+    const paths = pathsFor(validateOrcaSession(accepted.session));
+    const lease = await inspectLeaseIdentity(paths);
+    await requireNonce(lease.dir, accepted.nonce);
+    await requireReceipt(paths, accepted, lease.dir);
+    const encoded = await optionalFile(join(lease.dir, 'stopped-terminal'));
+    if (!encoded || /^[a-f0-9]{64}$/u.test(encoded)) return; // Legacy digests need the ledger proof.
+    const proof = await readTerminalProof(lease.dir, accepted, encoded);
+    if (isDeepStrictEqual(lease, await inspectLeaseIdentity(paths))) return proof;
+  } catch { /* Missing or contradictory proof leaves the request fenced. */ }
+}
+
 export async function acquireOrcaHome(id: string, nonce: string, accepted?: OrcaAccepted, guarded = false) {
   const paths = pathsFor(id);
   await mkdir(paths.parent, { recursive: true, mode: 0o700 });
@@ -270,11 +299,17 @@ export async function acquireOrcaHome(id: string, nonce: string, accepted?: Orca
       else if (previous !== hash) throw unresolved();
     },
     async recordStoppedTerminal(a: OrcaAccepted, proof: OrcaTerminal) {
+      if (a.orcaSessionId !== id || a.nonce !== nonce || !matchesOrcaTerminal(a, proof)) throw unresolved();
       const file = join(dir, 'stopped-terminal');
-      const hash = digest([a, proof]);
       const previous = await optionalFile(file);
-      if (previous === undefined) await writeFileAtomic(file, hash);
-      else if (previous !== hash) throw unresolved();
+      if (previous !== undefined && previous !== digest([a, proof])) {
+        if (!isDeepStrictEqual(await readTerminalProof(dir, a, previous), proof)) throw unresolved();
+        return;
+      }
+      // Keep the normalized terminal receipt with its binding. The runtime
+      // may lose its copy while this lease still holds the transcript fence.
+      await writeFileAtomic(file, JSON.stringify({ version: 1, proof, generation, pid: process.pid,
+        binding: terminalBinding(dir, a, proof, generation, process.pid) }));
     },
   };
 }
@@ -321,8 +356,10 @@ export async function releaseUnstartedOrcaHome(p: OrcaPrepared): Promise<OrcaVer
 export async function releaseStoppedOrcaHome(a: OrcaAccepted, proof: OrcaTerminal): Promise<OrcaVerifiedRelease> {
   if (!validPrepared(a) || !matchesOrcaTerminal(a, proof)) return 'unmatched';
   return releaseStoppedLease(a, async (dir, paths) => {
-    if (await optionalFile(join(dir, 'stopped-terminal')) !== digest([a, proof])) throw unresolved();
     await requireReceipt(paths, a, dir);
+    const encoded = await optionalFile(join(dir, 'stopped-terminal'));
+    if (encoded === undefined || encoded !== digest([a, proof]) &&
+        !isDeepStrictEqual(await readTerminalProof(dir, a, encoded), proof)) throw unresolved();
   });
 }
 

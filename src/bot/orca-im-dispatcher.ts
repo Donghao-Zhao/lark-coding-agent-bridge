@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import type { AgentAdapter, AgentEvent } from '../agent/types';
 import {
-  inspectPreparedOrcaHome, recoverOrcaHomeAcceptance, releaseStoppedOrcaHome, releaseUnstartedOrcaHome,
+  inspectPreparedOrcaHome, recoverOrcaHomeAcceptance, recoverStoppedOrcaTerminal, releaseStoppedOrcaHome, releaseUnstartedOrcaHome,
   releaseVerifiedOrcaHome, type OrcaRunCheckpoint,
 } from '../agent/orca/checkpoint';
 import { log } from '../core/logger';
@@ -16,7 +16,7 @@ import { OrcaTyping } from './orca-typing';
 
 const slashCommand = /^\s*\/[\w-]+(?:\s|$)/u;
 const stopNotices: Record<StopNotice, string> = {
-  choose_source: '请在同一会话或话题中引用你发给我的原提问，再发送 /stop。',
+  choose_source: '请用「回复」引用你发给我的原提问。私聊只发 /stop，群里直接 @ 我并发送 /stop。若原提问是话题根消息，目前无法从飞书的引用信息确认目标。普通群还需机器人可读取该群、指令消息和原提问，请联系群管理员检查权限。',
   not_admitted: '已取消这条提问的桥接发送。',
   admission_unknown: '已记录停止请求。这条提问是否送达 Orca 尚未确认，桥接不会重发或发送后续答案。',
   answer_suppressed: '已停止桥接发送这条提问的答案。Orca 运行取消未获确认。',
@@ -38,7 +38,7 @@ interface DispatcherOptions {
 /** One configured Home serves all the profile's IM scopes. Keep the queue
  * durable at intake, and keep only the order of work in memory. */
 export class OrcaImDispatcher {
-  private readonly keys = new Set<string>();
+  private readonly keys = new Map<string, symbol>();
   private readonly acks = new Set<string>();
   private readonly retries = new Map<string, { delayMs: number; at: number }>();
   private readonly stopSignal = new AbortController();
@@ -159,7 +159,7 @@ export class OrcaImDispatcher {
     // allowing even a previously received message to extend that transcript.
     for (const record of records.filter(r => r.accepted)) this.enqueue(record);
     for (const record of records.filter(r => !r.accepted)) this.enqueue(record);
-    for (const key of arriving) this.keys.add(key);
+    for (const [key, visit] of arriving) this.keys.set(key, visit);
     for (const command of commands) this.acks.add(command.key);
     this.ready = true;
     this.typing.start();
@@ -217,7 +217,7 @@ export class OrcaImDispatcher {
         record.status === 'failed_terminal' && !(record.prepared && stoppedBeforeAdmission(record)) ||
         record.status === 'uncertain' && !record.stopRequestedBy) return;
     if (record.status === 'send_prepared' && !this.keys.has(record.key)) log.warn('orca', 'send-awaiting-receipt');
-    this.keys.add(record.key);
+    this.keys.set(record.key, Symbol());
   }
 
   private wake(): void {
@@ -231,7 +231,7 @@ export class OrcaImDispatcher {
   private async drain(): Promise<void> {
     let deferred = false;
     let homeBlocked = false;
-    for (const key of this.keys) {
+    for (const [key, visit] of this.keys) {
       if (this.stopSignal.signal.aborted) return;
       try {
         const record = await this.opts.ledger.get(key);
@@ -249,7 +249,10 @@ export class OrcaImDispatcher {
           // leaves the key queued for the next drain, including after restart.
           await this.opts.ledger.stopTyping(key, source => !this.stopSignal.signal.aborted && !this.opts.allowed(source));
         }
-        if (record && (allowed || finishAccepted || record.stopRequestedBy) && await this.process(record) === 'defer') {
+        // Confirmed local non-admission can retire the exact lease after
+        // revocation. The next received visit still needs current access.
+        if (record && (allowed || finishAccepted || record.stopRequestedBy || record.sendNotAdmitted) &&
+            await this.process(record) === 'defer') {
           deferred = true;
           if (!record.verifiedAnswer) homeBlocked = true;
           continue;
@@ -259,6 +262,15 @@ export class OrcaImDispatcher {
         // Always reread durable state on retry. A failed commit after an
         // external call must never repeat that call using an in-memory guess.
         log.warn('orca', 'ledger-operation-failed');
+        deferred = true;
+        homeBlocked = true;
+        continue;
+      }
+      // A later intake may have committed stop after this visit read or
+      // wrote its snapshot. That intake owns a new visit even on the same key.
+      // Another receiver queues on its own dispatcher. Supervisor handoff
+      // scans durable rows after the outgoing dispatcher has finished.
+      if (this.keys.get(key) !== visit) {
         deferred = true;
         homeBlocked = true;
         continue;
@@ -304,6 +316,17 @@ export class OrcaImDispatcher {
       return;
     }
     if (record.status === 'failed_terminal') return;
+    if (record.sendNotAdmitted && record.prepared) {
+      const released = await releaseUnstartedOrcaHome(record.prepared);
+      if (released === 'busy' || released === 'unmatched') return 'defer';
+      await ledger.recordRunOutcome(record.key, record.revision,
+        { kind: 'proven_not_sent', phase: 'send', reasonCode: 'not_sent', retryAfterMs: 1000 });
+      return 'defer';
+    }
+    if (record.stopRequestedBy && record.accepted && !record.verifiedAnswer && !record.stoppedTerminal) {
+      const proof = await recoverStoppedOrcaTerminal(record.accepted);
+      if (proof) record = await ledger.recordStoppedTerminal(record.key, proof);
+    }
     if (record.stoppedTerminal && record.accepted) {
       const released = await releaseStoppedOrcaHome(record.accepted, record.stoppedTerminal);
       if (released === 'busy' || released === 'unmatched') return 'defer';
@@ -440,12 +463,10 @@ export class OrcaImDispatcher {
               this.requiresStrictCheck(record.source) && !this.opts.allowed(record.source)) throw new Error('orca-send-unavailable');
         },
         onNotAdmitted: async () => {
-          const current = await ledger.get(key);
-          if (current?.stopRequestedBy && current.status === 'send_prepared' && current.revision === record.revision) {
-            const result = await ledger.recordRunOutcome(key, record.revision,
-              { kind: 'proven_not_sent', phase: 'send', reasonCode: 'not_sent' });
-            if (!result.applied) throw new Error('orca-non-admission-not-persisted');
-            record = result.record;
+          // The adapter still owns this lease. Commit positive non-admission
+          // for its exact nonce before release, regardless of stop timing.
+          if (record.status === 'send_prepared' && record.prepared) {
+            record = await ledger.recordSendNotAdmitted(key, record.prepared.nonce);
           }
         },
         onAccepted: async (accepted) => {
@@ -475,6 +496,7 @@ export class OrcaImDispatcher {
     // example, cancellation after beforeSend but before invoking the CLI).
     if (signal.aborted && !disposition) return;
     if (disposition === 'target_busy' || (disposition === 'resume_wait' && record.accepted)) return 'defer';
+    if (record.sendNotAdmitted && disposition !== 'not_sent') return 'defer';
     const phase = record.accepted ? 'answer' : 'send';
     if (!record.accepted && (disposition === 'not_sent' || record.status === 'received' && disposition === 'reconcile')) {
       // Before this run's beforeSend succeeds, a Home fence describes a

@@ -64,11 +64,12 @@ async function waitForTerminal(
       throw new Error('Orca wait target or request ID could not be verified.');
     }
     if (r.blockedOn !== undefined) throw new Error('Orca wait requires human input.');
-    if (wait.code === 0 && r.status === 'done' && (r.turn === 'own' || r.turn === 'shared') &&
+    if (wait.code === 0 && r.status === 'done' && r.stage === undefined && r.reason === undefined &&
+        (r.turn === 'own' || r.turn === 'shared') &&
         (r.outcome === 'success' || r.outcome === 'failure' || r.outcome === 'cancellation')) {
       return { requestId, orcaSessionId: id, runtimeId, status: 'done', turn: r.turn, outcome: r.outcome };
     }
-    if (wait.code === 1 && r.status === 'refused' &&
+    if (wait.code === 1 && r.status === 'refused' && r.stage === undefined && r.turn === undefined && r.outcome === undefined &&
         (r.reason === 'rejected_before_turn' || r.reason === 'send_refused')) {
       return { requestId, orcaSessionId: id, runtimeId, status: 'refused', reason: r.reason };
     }
@@ -220,8 +221,8 @@ export async function askOrcaText(
     // A stop may have landed after the wait receipt and during answer read.
     if (accepted && proof && disposition === 'resume_wait') await finishStopped(accepted, proof);
     if (err instanceof OrcaSendNotAdmitted || disposition === 'not_sent') {
-      // Commit a stopped request's positive non-admission before releasing
-      // its lease. If this write fails, keep the original attempt fenced.
+      // Commit the attempt's positive non-admission before releasing its
+      // lease. A concurrent stop may be durable before this process sees it.
       release = false;
       if (checkpoint?.mode === 'new') await checkpoint.onNotAdmitted?.();
       release = true;

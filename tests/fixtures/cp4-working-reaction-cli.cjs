@@ -29,6 +29,21 @@ function barrier() {
 async function main() {
   record({ op: 'cli-' + verb, prompt, requestId });
   await barrier();
+  if (verb === 'send' && fs.existsSync(file('inject-refusal'))) {
+    const { session } = JSON.parse(fs.readFileSync(file('scenario.json'), 'utf8'));
+    fs.appendFileSync(file('calls.jsonl'), JSON.stringify({ verb, session, prompt, refused: true }) + '\n');
+    console.log(JSON.stringify({ ok: false, _meta: { runtimeId: 'cp4-local-runtime' }, error: { code: 'agent_unknown' } }));
+    process.exitCode = 1;
+    return;
+  }
+  if (verb === 'wait' && fs.existsSync(file('override-wait.json'))) {
+    const { code, wanted, wire } = JSON.parse(fs.readFileSync(file('override-wait.json'), 'utf8'));
+    if (requestId === wanted) {
+      console.log(JSON.stringify(wire));
+      process.exitCode = code;
+      return;
+    }
+  }
   if (verb === 'wait' && fs.existsSync(file('blocked-wait'))) {
     const { session } = JSON.parse(fs.readFileSync(file('scenario.json'), 'utf8'));
     console.log(JSON.stringify({ ok: true, _meta: { runtimeId: 'cp4-local-runtime' },

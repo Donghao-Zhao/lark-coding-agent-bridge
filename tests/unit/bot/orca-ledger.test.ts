@@ -88,6 +88,44 @@ afterEach(async () => {
 });
 
 describe('local Orca message ledger', () => {
+  it('fences even settled stop commands from older readers and upgrades an earlier stop envelope unchanged', async () => {
+    const ledger = openLedger();
+    const dm: OrcaLedgerSource = {
+      appId: source.appId, messageId: 'om_stop', chatId: 'oc_dm', replyToMessageId: 'om_stop',
+      chatType: 'p2p', senderId: 'ou_fixture',
+      original: { appId: source.appId, chatId: 'oc_dm', chatType: 'p2p', senderOpenId: 'ou_fixture', senderType: 'user' },
+    };
+    await ledger.recordInbound(input);
+    const envelope = async () => JSON.parse(await readFile(ledger.filePath, 'utf8'));
+    expect((await envelope()).version).toBe(1);
+    const stop = (await ledger.recordStop({ source: dm, scopeId: dm.chatId, orcaSessionId: session, inboundText: '/stop' },
+      undefined, () => true))!;
+    await ledger.claimStopAck(stop.key, () => true);
+    await ledger.finishStopAck(stop.key, 'om_ack');
+    const updated = await envelope();
+    expect(updated.version).toBe(2);
+    await writeFile(ledger.filePath, JSON.stringify({ ...updated, version: 1 }));
+    expect((await openLedger().listRecoverable()).map(r => r.key)).toEqual([key]);
+    expect(await envelope()).toEqual(updated);
+  });
+
+  it('pins non-admission to one exact preparation and rejects a stale proof after re-preparation', async () => {
+    const { prepared } = await received();
+    const ledger = openLedger();
+    await ledger.prepareSend(key, prepared, true);
+    await ledger.claimSend(key, prepared.nonce);
+    const refusal = await ledger.recordSendNotAdmitted(key, prepared.nonce);
+    expect((await openLedger().get(key))?.sendNotAdmitted).toBe(true);
+    expect((await ledger.recordRunOutcome(key, refusal.revision,
+      { kind: 'proven_not_sent', phase: 'send', reasonCode: 'not_sent' })).applied).toBe(true);
+    const next = { ...prepared, nonce: '00000000-0000-4000-8000-000000000003' };
+    await ledger.prepareSend(key, next, true);
+    const started = await ledger.claimSend(key, next.nonce);
+    await expect(ledger.recordSendNotAdmitted(key, prepared.nonce)).rejects.toThrow('orca_ledger_conflict');
+    expect(await openLedger().get(key)).toEqual(started);
+    expect(JSON.parse(await readFile(ledger.filePath, 'utf8')).version).toBe(2);
+  });
+
   it.each([false, true])('preserves initial open-ID evidence when a duplicate DM has different evidence (initially typed=%s)', async typed => {
     const dm: OrcaLedgerSource = { appId: source.appId, messageId: source.messageId, replyToMessageId: source.messageId,
       chatId: 'dm-1', chatType: 'p2p', senderId: 'sender-1' };

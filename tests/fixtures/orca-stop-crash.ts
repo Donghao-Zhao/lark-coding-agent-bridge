@@ -1,5 +1,7 @@
 import type { LarkChannel } from '@larksuite/channel';
-import { dirname } from 'node:path';
+import { existsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { OrcaAdapter } from '../../src/agent/orca/adapter';
 import { OrcaImDispatcher } from '../../src/bot/orca-im-dispatcher';
@@ -20,6 +22,24 @@ const channel = { rawClient: { im: { v1: { message: {
   async reply() { throw Error('unexpected child delivery'); },
 } } } } } as unknown as LarkChannel;
 if (mode === 'receipt') ledger.recordSendAccepted = async () => die();
+if (mode === 'terminal-proof') ledger.recordStoppedTerminal = async () => die();
+if (mode === 'refusal-proof') {
+  const commit = ledger.recordSendNotAdmitted;
+  ledger.recordSendNotAdmitted = async (...args) => { await commit(...args); die(); };
+}
+if (mode === 'refusal') {
+  const root = process.env.CP4_FAKE_ORCA_DIR;
+  const commit = ledger.recordSendNotAdmitted;
+  ledger.recordSendNotAdmitted = async (target, nonce) => {
+    const snapshot = await ledger.get(target);
+    if (target !== key || snapshot?.sendGate !== 'started' || snapshot.stopRequestedBy) throw Error('unexpected refusal state');
+    await writeFile(join(root, 'after-refusal-read'), 'paused');
+    while (!existsSync(join(root, 'refusal-return'))) await delay(20);
+    return commit(target, nonce);
+  };
+  // The adapter has released Home by the time it publishes its outer outcome.
+  ledger.recordRunOutcome = async () => die();
+}
 if (mode === 'terminal') {
   const commit = ledger.recordStoppedTerminal;
   ledger.recordStoppedTerminal = async (...args) => {

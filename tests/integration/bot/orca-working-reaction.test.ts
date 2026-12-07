@@ -1,19 +1,21 @@
 import type { LarkChannelOptions } from '@larksuite/channel';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, readlink, rename, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { recoverStoppedOrcaTerminal, releaseStoppedOrcaHome } from '../../../src/agent/orca/checkpoint';
 import { startChannel, type BridgeChannel } from '../../../src/bot/channel';
 import * as ledgerModule from '../../../src/bot/orca-ledger';
-import { createOrcaMessageLedger, orcaLedgerKey } from '../../../src/bot/orca-ledger';
+import { createOrcaMessageLedger, orcaLedgerKey, type OrcaAccepted } from '../../../src/bot/orca-ledger';
 import type { Controls } from '../../../src/commands';
 import { resolveAppPaths } from '../../../src/config/app-paths';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import { createRuntimeAgent } from '../../../src/runtime/agent-runtime';
+import { canonicalizeJcs } from '../../../src/session/jcs';
 import { SessionStore } from '../../../src/session/store';
 import { WorkspaceStore } from '../../../src/workspace/store';
 import { admin, allowed, appId, barrier, FeishuService, listed, message, offlineChannel, other, owner,
@@ -108,7 +110,7 @@ afterEach(async context => {
   }
 });
 
-async function open(timeoutMs = 12000, allowedUsers = [allowed], mentionGroups = [listed]) {
+async function open(timeoutMs = 12000, allowedUsers = [allowed], mentionGroups = [listed], deferOrcaDispatch = false) {
   const cfg = createDefaultProfileConfig({
     agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs, mentionGroups },
     accounts: { app: { id: appId, tenant: 'feishu', secret: 'synthetic-gate6b' } },
@@ -124,10 +126,10 @@ async function open(timeoutMs = 12000, allowedUsers = [allowed], mentionGroups =
     transport = offlineChannel(opts, service);
     return transport.channel;
   });
-  bridge = await startChannel({ cfg, controls, appPaths: paths, agent: createRuntimeAgent(cfg, paths),
+  bridge = await startChannel({ cfg, controls, appPaths: paths, agent: createRuntimeAgent(cfg, paths), deferOrcaDispatch,
     sessions: new SessionStore(paths.sessionsFile), workspaces: new WorkspaceStore(paths.workspacesFile) });
   expect(controls.ownerRefreshState).toBe('ok');
-  return { inject: transport.inject, cfg };
+  return { inject: transport.inject, cfg, connection: bridge };
 }
 
 function expectAdds(...ids: string[]) { expectedAdds.push(...ids); }
@@ -144,8 +146,149 @@ const sentRequests = () => calls().filter(call => call.verb === 'send');
 const waitCalls = (requestId: string) => service.events('cli-wait').filter(event => event.requestId === requestId);
 const replyText = (id: string) => service.events('reply', id).map(({ request }) =>
   JSON.parse(request!.data.content).zh_cn.content[0][0].text as string);
+const leaseLink = () => join(tmp.root, '.lark-channel', 'registry', 'locks', 'orca-ask', 'gate6b_synthetic.lock');
+
+function overrideWait(a: OrcaAccepted, code: number, result: Record<string, unknown>) {
+  return writeFile(marker('override-wait.json'), JSON.stringify({ code, wanted: a.requestId,
+    wire: { ok: true, _meta: { runtimeId: a.runtimeId },
+      result: { requestId: a.requestId, orcaSessionId: a.orcaSessionId, ...result } } }));
+}
 
 describe('request-scoped /stop through SDK 0.6.1 events', () => {
+  it('reconciles a stop accepted by the replacement SDK connection before dispatch activation', async () => {
+    const old = await open();
+    let outgoingStopped = false;
+    try {
+      await hold('hold-wait-tokA');
+      expectAdds('om_a', 'om_b');
+      await old.inject(message('om_a'));
+      await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+      const a = (await row('om_a'))!.accepted!;
+      const replacement = await open(12000, [allowed], [listed], true);
+      await replacement.inject(stopMessage('om_stop_handoff', 'om_a'));
+      await replacement.inject(message('om_b', { text: 'tokB' }));
+      expect((await row('om_a'))?.stopRequestedBy).toBeDefined();
+      expect((await row('om_b'))?.status).toBe('received');
+      expect((await row('om_stop_handoff'))?.stopCommand?.ack).toBeUndefined();
+      await old.connection.disconnect();
+      outgoingStopped = true;
+      await release('hold-wait-tokA');
+      await replacement.connection.activateOrcaDispatch!();
+      await sent('om_b', 'B');
+      await vi.waitFor(async () => expect((await row('om_stop_handoff'))?.stopCommand?.ack?.state).toBe('sent'), poll);
+      expect((await row('om_a'))?.stoppedTerminal?.requestId).toBe(a.requestId);
+      checkBodies('om_stop_handoff', 'om_b');
+      checkSends('tokA', 'tokB');
+    } finally {
+      if (bridge !== old.connection && !outgoingStopped) await old.connection.disconnect();
+    }
+  }, 12000);
+
+  it('revisits A when a durable stop arrives after the uncertain CAS but before its visit returns', async () => {
+    const committed = barrier(), returnSnapshot = barrier();
+    const factory = ledgerModule.createOrcaMessageLedger;
+    const mock = vi.spyOn(ledgerModule, 'createOrcaMessageLedger').mockImplementationOnce(options => {
+      const store = factory(options);
+      const mark = store.markUncertain;
+      store.markUncertain = async (...args) => {
+        const beforeStop = await mark(...args);
+        if (args[0] === orcaLedgerKey(appId, 'om_a') && args[1] === 'answer') {
+          committed.release();
+          await returnSnapshot.promise;
+        }
+        return beforeStop;
+      };
+      return store;
+    });
+    try {
+      const h = await open();
+      await hold('hold-wait-tokA');
+      expectAdds('om_a', 'om_b');
+      await h.inject(message('om_a'));
+      await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+      const a = (await row('om_a'))!.accepted!;
+      await hold('blocked-wait');
+      await release('hold-wait-tokA');
+      await vi.waitFor(async () => expect((await row('om_a'))?.uncertainty?.phase).toBe('answer'), poll);
+      await committed.promise;
+      const priorWaits = waitCalls(a.requestId).length;
+      await h.inject(stopMessage('om_stop_race', 'om_a'));
+      await vi.waitFor(async () => expect((await row('om_stop_race'))?.stopCommand?.ack?.state).toBe('sent'), poll);
+      await h.inject(message('om_b', { text: 'tokB' }));
+      expect((await row('om_b'))?.status).toBe('received');
+      await release('blocked-wait');
+      returnSnapshot.release();
+
+      await sent('om_b', 'B');
+      expect(waitCalls(a.requestId)).toHaveLength(priorWaits + 1);
+      expect((await row('om_a'))?.stoppedTerminal?.requestId).toBe(a.requestId);
+      checkSends('tokA', 'tokB');
+      checkBodies('om_stop_race', 'om_b');
+    } finally {
+      returnSnapshot.release();
+      mock.mockRestore();
+    }
+  }, 12000);
+
+  it.each([
+    { status: 'done', turn: 'own', outcome: 'success', stage: 'turn_running' },
+    { status: 'refused', reason: 'rejected_before_turn', turn: 'shared', stage: 'turn_running' },
+  ])('retains the fence on contradictory terminal wire status $status', async wire => {
+    const h = await open();
+    await hold('hold-wait-tokA');
+    expectAdds('om_a', 'om_b');
+    await h.inject(message('om_a'));
+    await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+    const a = (await row('om_a'))!.accepted!;
+    const aLease = await readlink(leaseLink());
+    await h.inject(message('om_b', { text: 'tokB' }));
+    await h.inject(stopMessage('om_stop_wire', 'om_a'));
+    await vi.waitFor(async () => expect((await row('om_stop_wire'))?.stopCommand?.ack?.state).toBe('sent'), poll);
+    await overrideWait(a, wire.status === 'done' ? 0 : 1, wire);
+    await release('hold-wait-tokA');
+    await vi.waitFor(() => expect(waitCalls(a.requestId).length).toBeGreaterThanOrEqual(2), poll);
+    expect((await row('om_a'))?.stoppedTerminal).toBeUndefined();
+    expect(await readlink(leaseLink())).toBe(aLease);
+    expect((await row('om_b'))?.status).toBe('received');
+    checkSends('tokA');
+    checkBodies('om_stop_wire');
+  }, 12000);
+
+  it('retries a live unstopped question after exact pre-admission refusal', async () => {
+    const h = await open();
+    await hold('inject-refusal');
+    expectAdds('om_a');
+    await h.inject(message('om_a'));
+    await vi.waitFor(async () => expect((await row('om_a'))?.lastOutcome?.kind).toBe('proven_not_sent'), poll);
+    await release('inject-refusal');
+    await sent('om_a');
+    checkSends('tokA', 'tokA');
+    checkBodies('om_a');
+  }, 12000);
+
+  it('retires an exact non-admission lease after SIGKILL and drops retry when the source is revoked', async () => {
+    const target = session.slice('orca_session_id:'.length);
+    for (const [messageId, senderId, inboundText] of [['om_a', other, 'tokA'], ['om_b', allowed, 'tokB']] as const) {
+      const chatId = 'oc_dm_' + senderId;
+      const original = { appId, chatId, chatType: 'p2p' as const, senderOpenId: senderId, senderType: 'user' as const };
+      await ledger.recordInbound({ source: { appId, chatId, chatType: 'p2p', senderId, original,
+        messageId, replyToMessageId: messageId }, scopeId: chatId, inboundText, orcaSessionId: target });
+    }
+    await hold('inject-refusal');
+    const crash = promisify(execFile)(process.execPath,
+      [viteNode, crashFixture, dirname(dirname(ledger.filePath)), 'refusal-proof', appId, session],
+      { cwd: checkout, env: process.env, timeout: 9000, killSignal: 'SIGKILL' });
+    await expect(crash).rejects.toMatchObject({ signal: 'SIGKILL', killed: false });
+    expect((await row('om_a'))?.sendNotAdmitted).toBe(true);
+    expect(await readlink(leaseLink())).toContain('gate6b_synthetic.lease-');
+    await release('inject-refusal');
+    await open();
+    await sent('om_b', 'B');
+    expect((await row('om_a'))?.lastOutcome?.kind).toBe('proven_not_sent');
+    checkBodies('om_b');
+    checkSends('tokA', 'tokB');
+  }, 16000);
+
   it('suppresses accepted A through a blocked wait and restart, and ignores a delayed duplicate while B owns Home', async () => {
     let h = await open();
     await hold('hold-wait-tokA');
@@ -357,7 +500,7 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
     }
   });
 
-  it.each(['intent', 'terminal', 'receipt', 'prepared'] as const)(
+  it.each(['intent', 'terminal', 'terminal-proof', 'receipt', 'prepared', 'refusal'] as const)(
     'recovers exact Home work after SIGKILL at the %s checkpoint', async mode => {
       const chatId = 'oc_dm_' + allowed;
       const original = { appId, chatId, chatType: 'p2p' as const, senderOpenId: allowed, senderType: 'user' as const };
@@ -367,20 +510,26 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
           messageId, replyToMessageId: messageId },
           scopeId: chatId, inboundText, orcaSessionId });
       }
-      if (mode === 'terminal' || mode === 'intent' || mode === 'receipt') await hold('hold-wait-tokA');
+      if (mode === 'terminal' || mode === 'terminal-proof' || mode === 'intent' || mode === 'receipt') await hold('hold-wait-tokA');
+      if (mode === 'refusal') await hold('inject-refusal');
       const command = stopMessage('om_stop_crashed', 'om_a');
       const child = promisify(execFile)(process.execPath, [viteNode, crashFixture, dirname(dirname(ledger.filePath)), mode, appId, session],
         { cwd: checkout, env: process.env, timeout: 9000, killSignal: 'SIGKILL' });
       const exited = child.then(() => undefined, (err: unknown) => err);
-      if (mode === 'terminal') {
-        await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+      if (mode === 'terminal' || mode === 'terminal-proof' || mode === 'refusal') {
+        if (mode === 'refusal') {
+          await vi.waitFor(async () => expect(await readFile(marker('after-refusal-read'), 'utf8')).toBe('paused'), poll);
+        } else {
+          await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+        }
         // A stop can be committed by a replacement Feishu connection while
         // the outgoing process retains the original runtime lease.
         const { inject } = await open();
         await inject(command);
         await vi.waitFor(async () => expect((await row('om_stop_crashed'))?.stopCommand?.ack?.state).toBe('sent'), poll);
         await stop();
-        await release('hold-wait-tokA');
+        if (mode === 'refusal') await hold('refusal-return');
+        else await release('hold-wait-tokA');
       }
       expect(await exited).toMatchObject({ signal: 'SIGKILL', killed: false });
       const before = (await row('om_a'))!;
@@ -390,6 +539,28 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
       } else if (mode === 'terminal') {
         expect(before.stoppedTerminal?.requestId).toBe(before.accepted?.requestId);
         expect(before.status).toBe('send_accepted');
+        const legacyDigest = createHash('sha256').update(canonicalizeJcs([before.accepted, before.stoppedTerminal])).digest('hex');
+        await writeFile(join(await readlink(leaseLink()), 'stopped-terminal'), legacyDigest);
+      } else if (mode === 'terminal-proof') {
+        const a = before.accepted!;
+        expect(before.stoppedTerminal).toBeUndefined();
+        await overrideWait(a, 1, { status: 'unproven', reason: 'receipt_unreadable' });
+        const home = await readlink(leaseLink());
+        const markerPath = join(home, 'stopped-terminal');
+        const receipt = await readFile(markerPath, 'utf8');
+        const { generation, proof } = JSON.parse(receipt);
+        const ownerPath = join(home, 'owner-' + generation);
+        const pid = await readFile(ownerPath, 'utf8');
+        await writeFile(ownerPath, pid + '0');
+        expect(await recoverStoppedOrcaTerminal(a)).toBeUndefined();
+        await writeFile(ownerPath, pid);
+        expect(await recoverStoppedOrcaTerminal({ ...a, runtimeId: 'another-runtime' })).toBeUndefined();
+        expect(await recoverStoppedOrcaTerminal(a)).toEqual(proof);
+      } else if (mode === 'refusal') {
+        await expect(readlink(leaseLink())).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(before).toMatchObject({ status: 'send_prepared', sendGate: 'started', sendNotAdmitted: true });
+        expect(before.uncertainty).toBeUndefined();
+        await release('inject-refusal');
       } else {
         expect(before.status).toBe('send_prepared');
         expect(before.sendGate).toBe(mode === 'prepared' ? 'prepared' : 'started');
@@ -404,10 +575,16 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
       await h.inject(command);
       await release('hold-wait-tokA');
       await vi.waitFor(async () => expect((await row('om_b'))?.status).toBe('send_accepted'), poll);
-      if (mode === 'terminal') {
+      if (mode === 'terminal' || mode === 'terminal-proof') {
         const after = service.events('cli-wait').slice(waitsBefore);
         const requestB = (await row('om_b'))?.accepted?.requestId;
         expect(after.every(e => e.requestId === requestB)).toBe(true);
+        if (mode === 'terminal-proof') {
+          const nextLease = await readlink(leaseLink());
+          const stopped = (await row('om_a'))!.stoppedTerminal!;
+          expect(await releaseStoppedOrcaHome(before.accepted!, stopped)).toBe('absent');
+          expect(await readlink(leaseLink())).toBe(nextLease);
+        }
       }
       const sendA = sentRequests().find(call => call.prompt?.includes('tokA'));
       expect(Boolean(sendA)).toBe(mode !== 'prepared');
@@ -417,7 +594,7 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
       expect(service.events('reply').map(e => e.id).sort()).toEqual(['om_b', 'om_stop_crashed']);
       expect(sentRequests()).toHaveLength(requests);
       expect((await row('om_a'))?.terminalFailure?.reasonCode).toBe('stopped');
-    }, 12000);
+    }, 16000);
 });
 function until(op: string, id?: string, timeout = poll.timeout) {
   return vi.waitFor(() => expect(count(op, id), op + ' ' + (id ?? '')).toBeGreaterThan(0), { ...poll, timeout });

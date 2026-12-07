@@ -1,5 +1,5 @@
 export {
-  inspectPreparedOrcaHome, recoverOrcaHomeAcceptance, releaseStoppedOrcaHome, releaseUnstartedOrcaHome,
+  inspectPreparedOrcaHome, recoverOrcaHomeAcceptance, recoverStoppedOrcaTerminal, releaseStoppedOrcaHome, releaseUnstartedOrcaHome,
   releaseVerifiedOrcaHome, type OrcaPreparedOwner, type OrcaVerifiedRelease,
 } from './home-lock';
 
@@ -42,11 +42,17 @@ export type OrcaTerminal = {
 } & ({ status: 'done'; turn: 'own' | 'shared'; outcome: 'success' | 'failure' | 'cancellation' } |
   { status: 'refused'; reason: 'rejected_before_turn' | 'send_refused' });
 
-export function matchesOrcaTerminal(a: OrcaAccepted, t: OrcaTerminal): boolean {
-  return !!t && t.requestId === a.requestId && t.orcaSessionId === a.orcaSessionId && t.runtimeId === a.runtimeId &&
-    (t.status === 'done' && (t.turn === 'own' || t.turn === 'shared') &&
-      ['success', 'failure', 'cancellation'].includes(t.outcome) ||
-      t.status === 'refused' && ['rejected_before_turn', 'send_refused'].includes(t.reason));
+export function matchesOrcaTerminal(a: OrcaAccepted, value: unknown): value is OrcaTerminal {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const t = value as Record<string, unknown>;
+  if (t.requestId !== a.requestId || t.orcaSessionId !== a.orcaSessionId || t.runtimeId !== a.runtimeId ||
+      t.stage !== undefined || t.blockedOn !== undefined) return false;
+  if (t.status === 'done') {
+    return t.reason === undefined && (t.turn === 'own' || t.turn === 'shared') &&
+      (t.outcome === 'success' || t.outcome === 'failure' || t.outcome === 'cancellation');
+  }
+  return t.status === 'refused' && t.turn === undefined && t.outcome === undefined &&
+    (t.reason === 'rejected_before_turn' || t.reason === 'send_refused');
 }
 
 export type OrcaRunCheckpoint = (

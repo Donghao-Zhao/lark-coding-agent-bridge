@@ -93,6 +93,8 @@ export interface OrcaLedgerRecord {
   updatedAt: number;
   sendPreparedAt?: number;
   sendGate?: 'prepared' | 'started';
+  /** A positive non-admission observed while holding this prepared attempt's lease. */
+  sendNotAdmitted?: true;
   prepared?: OrcaPrepared;
   accepted?: OrcaAccepted;
   verifiedAnswer?: Answer & { verifiedAt: number };
@@ -146,6 +148,7 @@ export interface OrcaMessageLedger {
   recordInbound(input: Inbound): Promise<{ record: OrcaLedgerRecord; duplicate: boolean }>;
   prepareSend(key: string, prepared: OrcaPrepared, guarded?: boolean): Promise<OrcaLedgerRecord>;
   claimSend(key: string, nonce: string): Promise<OrcaLedgerRecord>;
+  recordSendNotAdmitted(key: string, nonce: string): Promise<OrcaLedgerRecord>;
   recordSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
   recordVerifiedAnswer(key: string, answer: Answer): Promise<OrcaLedgerRecord>;
   prepareOutbound(key: string): Promise<OrcaLedgerRecord>;
@@ -247,6 +250,7 @@ function stopNotice(target?: OrcaLedgerRecord): StopNotice {
   if (target.sentReply) return 'already_sent';
   if (target.outboundClaim) return 'reply_unknown';
   if (target.accepted) return 'answer_suppressed';
+  if (target.sendNotAdmitted) return 'not_admitted';
   if (target.uncertainty || target.prepared && target.terminalFailure?.reasonCode !== 'stopped') return 'admission_unknown';
   return 'not_admitted';
 }
@@ -335,6 +339,8 @@ function validateRecord(r: OrcaLedgerRecord): void {
   check(id(r.scopeId) && optionalId(r.orcaSessionId) && id(r.dispatchToken) && typeof r.inboundText === 'string');
   check(r.typing === undefined || validTyping(r.typing, r));
   check(r.sendGate === undefined || r.prepared && (r.sendGate === 'started' || r.sendGate === 'prepared' && !r.accepted));
+  check(r.sendNotAdmitted === undefined || r.sendNotAdmitted === true && r.prepared && r.sendGate &&
+    !r.accepted && (r.status === 'send_prepared' || stoppedBeforeAdmission(r)));
   check(r.stoppedTerminal === undefined || r.stopRequestedBy && r.accepted && matchesOrcaTerminal(r.accepted, r.stoppedTerminal));
   check(r.stopHomeSettled === undefined || r.stopHomeSettled === true && r.stopRequestedBy && !r.outboundClaim &&
     (stoppedBeforeAdmission(r) || r.verifiedAnswer));
@@ -448,7 +454,20 @@ function validateRecords(records: OrcaLedgerRecord[]): void {
   }
 }
 
-async function readSnapshot(file: string): Promise<OrcaLedgerRecord[]> {
+type Snapshot = { version: 1 | 2; records: OrcaLedgerRecord[] };
+
+// Old dispatchers interpret a settled /stop row as an ordinary received slash
+// command. Keep the format fence even after all stop work has settled.
+function needsFormatFence(records: OrcaLedgerRecord[]) {
+  return records.some(r => r.stopCommand || r.sendNotAdmitted);
+}
+
+async function writeSnapshot(file: string, version: Snapshot['version'], records: OrcaLedgerRecord[]) {
+  const snapshot = { version, records, checksum: hash(JSON.stringify(records)) };
+  await writeFileAtomic(file, JSON.stringify(snapshot) + '\n', { mode: 0o600 });
+}
+
+async function readEnvelope(file: string): Promise<Snapshot> {
   let bytes: string;
   try {
     const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -465,17 +484,21 @@ async function readSnapshot(file: string): Promise<OrcaLedgerRecord[]> {
       throw err;
     });
     requireThat(!names.some(name => name.startsWith('.' + basename(file) + '.tmp-')), 'invalid_snapshot');
-    return [];
+    return { version: 1, records: [] };
   }
   try {
     const snapshot = JSON.parse(bytes);
-    requireThat(snapshot?.version === 1 && Array.isArray(snapshot.records) &&
+    requireThat((snapshot?.version === 1 || snapshot?.version === 2) && Array.isArray(snapshot.records) &&
       hash(JSON.stringify(snapshot.records)) === snapshot.checksum, 'invalid_snapshot');
     validateRecords(snapshot.records);
-    return snapshot.records;
+    return snapshot;
   } catch {
     throw new LedgerError('orca_ledger_invalid_snapshot');
   }
+}
+
+async function readSnapshot(file: string) {
+  return (await readEnvelope(file)).records;
 }
 
 // Queue local contenders before taking the inter-process lock. Otherwise a normal burst
@@ -599,7 +622,7 @@ export function createOrcaMessageLedger(options: {
     return safe(async () => {
       await privateDirectory();
       return withSnapshotLock(filePath, async () => {
-        const records = await readSnapshot(filePath);
+        const { version, records } = await readEnvelope(filePath);
         const index = records.findIndex(record => record.key === key);
         const prior = records[index];
         const now = clock();
@@ -609,8 +632,7 @@ export function createOrcaMessageLedger(options: {
         if (index < 0) records.push(record);
         else records[index] = record;
         validateRecords(records);
-        const snapshot = { version: 1, records, checksum: hash(JSON.stringify(records)) };
-        await writeFileAtomic(filePath, JSON.stringify(snapshot) + '\n', { mode: 0o600 });
+        await writeSnapshot(filePath, version === 2 || needsFormatFence(records) ? 2 : 1, records);
         return record;
       });
     });
@@ -618,6 +640,18 @@ export function createOrcaMessageLedger(options: {
 
   const update = (key: string, fn: Transition) => transact(key, (r, at) => fn(needed(r), at)).then(needed);
   const get = (key: string) => safe(async () => (await readSnapshot(filePath)).find(r => r.key === key));
+
+  async function readForRecovery() {
+    const snapshot = await readEnvelope(filePath);
+    if (snapshot.version === 2 || !needsFormatFence(snapshot.records)) return snapshot.records;
+    // A previous stop build could leave V1 rows, including settled commands.
+    // Migrate the envelope atomically before dispatching anything from it.
+    return withSnapshotLock(filePath, async () => {
+      const current = await readEnvelope(filePath);
+      if (current.version === 1 && needsFormatFence(current.records)) await writeSnapshot(filePath, 2, current.records);
+      return current.records;
+    });
+  }
 
   // The per-key owner file spans the entire external call. The short snapshot lock makes
   // acquiring, reclaiming and releasing that file atomic across contenders. A paused PID
@@ -655,7 +689,7 @@ export function createOrcaMessageLedger(options: {
         requireThat(equal(r.accepted, accepted), 'conflict');
         return r;
       }
-      requireThat(r.sendGate !== 'prepared' && (reconcile ? r.uncertainty?.lastConfirmedStatus === 'send_prepared'
+      requireThat(!r.sendNotAdmitted && r.sendGate !== 'prepared' && (reconcile ? r.uncertainty?.lastConfirmedStatus === 'send_prepared'
         : r.status === 'send_prepared'), 'invalid_state');
       return change(r, at, { status: 'send_accepted', accepted, uncertainty: undefined, lastOutcome: undefined });
     });
@@ -719,8 +753,16 @@ export function createOrcaMessageLedger(options: {
     }),
     claimSend: (key, nonce) => update(key, (r, at) => {
       if (r.stopRequestedBy) return r;
-      requireThat(r.status === 'send_prepared' && r.sendGate === 'prepared' && r.prepared?.nonce === nonce, 'conflict');
+      requireThat(r.status === 'send_prepared' && r.sendGate === 'prepared' && !r.sendNotAdmitted &&
+        r.prepared?.nonce === nonce, 'conflict');
       return change(r, at, { sendGate: 'started' });
+    }),
+    recordSendNotAdmitted: (key, nonce) => update(key, (r, at) => {
+      requireThat(r.prepared?.nonce === nonce && r.sendGate && !r.accepted, 'conflict');
+      if (r.sendNotAdmitted || stoppedBeforeAdmission(r)) return r;
+      requireThat(r.status === 'send_prepared' || r.uncertainty?.lastConfirmedStatus === 'send_prepared', 'invalid_state');
+      return change(r, at, { status: 'send_prepared', sendNotAdmitted: true,
+        uncertainty: undefined, lastOutcome: undefined });
     }),
     recordSendAccepted: (key, a) => acceptance(key, a, false),
     resolveSendAccepted: (key, a) => acceptance(key, a, true),
@@ -784,7 +826,7 @@ export function createOrcaMessageLedger(options: {
           requireThat(delay === undefined || integer(delay), 'invalid_input');
           if (r.stopRequestedBy) return terminal(r, at, 'send', 'stopped');
           return change(r, at, { status: 'received', prepared: undefined, sendPreparedAt: undefined,
-            sendGate: undefined,
+            sendGate: undefined, sendNotAdmitted: undefined,
             nextRetryAt: delay === undefined ? undefined : Math.min(Number.MAX_SAFE_INTEGER, at + Math.min(delay, maxRetryDelay)),
             lastOutcome: { kind: outcome.kind, phase: 'send', at, reasonCode: reason(outcome.reasonCode) } });
         } else rejection = 'invalid_state';
@@ -848,7 +890,7 @@ export function createOrcaMessageLedger(options: {
         // result is in flight. Only the still-unclaimed work can be cancelled.
         const stopped = { ...target, stopRequestedBy: key,
           ...(target.typing ? { typing: { ...target.typing, cleanup: true } } : {}) };
-        const unclaimed = target.sendGate === 'prepared' &&
+        const unclaimed = (target.sendGate === 'prepared' || target.sendNotAdmitted) &&
           (target.status === 'send_prepared' || target.uncertainty?.lastConfirmedStatus === 'send_prepared');
         records[index] = target.status === 'received' || unclaimed
           ? terminal(stopped, Math.max(at, target.updatedAt), 'send', 'stopped') : stopped;
@@ -885,7 +927,7 @@ export function createOrcaMessageLedger(options: {
     }),
     settleStoppedHome: key => update(key, r => r.stopHomeSettled || r.outboundClaim || r.sentReply
       ? r : { ...r, stopHomeSettled: true }),
-    listRecoverable: () => safe(async () => (await readSnapshot(filePath))
+    listRecoverable: () => safe(async () => (await readForRecovery())
       .filter(r => !r.stopCommand && !r.stopHomeSettled && r.status !== 'outbound_sent' &&
         (r.status !== 'failed_terminal' || r.prepared && stoppedBeforeAdmission(r)))
       .sort((a, b) => a.createdAt - b.createdAt || (a.key < b.key ? -1 : Number(a.key > b.key)))),
