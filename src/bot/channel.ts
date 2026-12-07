@@ -297,6 +297,13 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       createHash('sha256').update(appId).digest('hex'),
     ) }),
     allowed: source => !!source.senderId && imAccess(controls, source, channel.botIdentity?.openId).ok,
+    allowedStop: source => {
+      const bot = channel.botIdentity?.openId;
+      const origin = source.original ?? source.stopOrigin;
+      return origin?.appId === appId && origin.senderOpenId !== bot &&
+        (source.chatType === 'p2p' || !!bot && origin.mentionedOpenId === bot) &&
+        imAccess(controls, source, bot).ok;
+    },
     strictPolicy: () => controls.profileConfig.orca?.mentionGroups !== undefined,
   }) : undefined;
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
@@ -772,7 +779,9 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const senderIdType = deps.orca ? dmSenderIdType(msg) : undefined;
   const strict = !!deps.orca && controls.profileConfig.orca?.mentionGroups !== undefined;
   const botOpenId = channel.botIdentity?.openId;
-  const original = strict ? originalImSource(msg, botOpenId) : undefined;
+  const provenance = deps.orca ? originalImSource(msg, botOpenId) : undefined;
+  const trusted = provenance?.appId === deps.appId ? provenance : undefined;
+  const original = strict ? trusted : undefined;
   const accessDecision = imAccess(controls, {
     appId: deps.appId, chatType: msg.chatType, chatId: msg.chatId, senderId: msg.senderId, senderIdType, original,
   }, botOpenId);
@@ -865,7 +874,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       log.info('orca', 'skip-non-text');
       return;
     }
-    await deps.orca.receive(emsg, scope, chatMode, senderIdType, original);
+    await deps.orca.receive(emsg, scope, chatMode, senderIdType, original, strict ? undefined : trusted);
     return;
   }
 

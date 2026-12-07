@@ -219,6 +219,7 @@ it.each(['reconcile', 'not_sent'] as const)('retries %s work after backoff witho
         return;
       }
       await cp.beforeSend(prepared);
+      await cp.claimSend?.(prepared.nonce);
       const accepted = { ...h.accepted, ...prepared };
       await cp.onAccepted(accepted);
       await cp.onVerified({ text: 'answer', requestId: accepted.requestId, orcaSessionId: accepted.orcaSessionId });

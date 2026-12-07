@@ -1,10 +1,14 @@
 import type { LarkChannelOptions } from '@larksuite/channel';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFile, mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startChannel, type BridgeChannel } from '../../../src/bot/channel';
+import * as ledgerModule from '../../../src/bot/orca-ledger';
 import { createOrcaMessageLedger, orcaLedgerKey } from '../../../src/bot/orca-ledger';
 import type { Controls } from '../../../src/commands';
 import { resolveAppPaths } from '../../../src/config/app-paths';
@@ -24,6 +28,9 @@ vi.mock('@larksuite/channel', async original => ({
 
 const checkout = process.cwd();
 const cliWrapper = fileURLToPath(new URL('../../fixtures/cp4-working-reaction-cli.cjs', import.meta.url));
+const crashFixture = fileURLToPath(new URL('../../fixtures/orca-stop-crash.ts', import.meta.url));
+const require = createRequire(import.meta.url);
+const viteNode = createRequire(require.resolve('vitest/package.json')).resolve('vite-node/vite-node.mjs');
 const session = 'orca_session_id:gate6b_synthetic';
 const poll = { timeout: 4500, interval: 20 };
 let tmp: Awaited<ReturnType<typeof createTmpProfile>>;
@@ -73,7 +80,9 @@ afterEach(async context => {
     service.addGate.release();
     service.deleteGate.release();
     service.replyGate?.release();
-    await Promise.all([release('hold-send'), release('hold-wait'), hold('resume')]);
+    for (const gate of service.replyGates.values()) gate.release();
+    await Promise.all([release('hold-send'), release('hold-wait'), release('hold-wait-tokA'), release('hold-wait-tokB'),
+      release('blocked-wait'), hold('resume')]);
     await stop();
     const events = service.events();
     console.info('GATE6B ' + JSON.stringify({ test: context.task.name, events,
@@ -123,6 +132,293 @@ async function open(timeoutMs = 12000, allowedUsers = [allowed], mentionGroups =
 
 function expectAdds(...ids: string[]) { expectedAdds.push(...ids); }
 function count(op: string, id?: string) { return service.events(op, id).length; }
+
+function stopMessage(id: string, parent?: string, options?: Parameters<typeof message>[1], root?: string) {
+  const raw = message(id, { ...options, text: '/stop' });
+  if (parent) raw.message.parent_id = parent;
+  if (root) raw.message.root_id = root;
+  return raw;
+}
+
+const sentRequests = () => calls().filter(call => call.verb === 'send');
+const waitCalls = (requestId: string) => service.events('cli-wait').filter(event => event.requestId === requestId);
+const replyText = (id: string) => service.events('reply', id).map(({ request }) =>
+  JSON.parse(request!.data.content).zh_cn.content[0][0].text as string);
+
+describe('request-scoped /stop through SDK 0.6.1 events', () => {
+  it('suppresses accepted A through a blocked wait and restart, and ignores a delayed duplicate while B owns Home', async () => {
+    let h = await open();
+    await hold('hold-wait-tokA');
+    await hold('hold-wait-tokB');
+    expectAdds('om_a', 'om_b');
+    const command = stopMessage('om_stop_a', 'om_a', {}, 'om_a');
+    await h.inject(message('om_a'));
+    await vi.waitFor(() => expect(count('applied', 'om_a')).toBe(1), poll);
+    await hold('blocked-wait');
+    await release('hold-wait-tokA');
+    await vi.waitFor(async () => expect((await row('om_a'))?.uncertainty?.phase).toBe('answer'), poll);
+    const request = (await row('om_a'))!.accepted!;
+    await h.inject(message('om_b', { text: 'tokB' }));
+    await vi.waitFor(() => expect(count('applied', 'om_b')).toBe(1), poll);
+    await h.inject(command);
+    await vi.waitFor(() => expect(replyText('om_stop_a')).toEqual([expect.stringContaining('Orca 运行取消未获确认')]), poll);
+    const stored = (await row('om_stop_a'))!;
+    expect(stored.stopCommand?.targetKey).toBe(orcaLedgerKey(appId, 'om_a'));
+    expect(service.events('reply', 'om_stop_a')[0]?.request?.data.uuid).toBe(stored.dispatchToken);
+    await vi.waitFor(async () => expect((await row('om_a'))?.typing?.phase).toBe('settled'), poll);
+    const bReaction = service.visible('om_b');
+    expect(bReaction).toHaveLength(1);
+    expect((await row('om_b'))?.status).toBe('received');
+    expect(sentRequests()).toHaveLength(1);
+    await stop();
+
+    const callsBefore = waitCalls(request.requestId).length;
+    await release('blocked-wait');
+    h = await open();
+    await vi.waitFor(async () => expect((await row('om_b'))?.status).toBe('send_accepted'), poll);
+    const a = (await row('om_a'))!;
+    expect(a.stoppedTerminal).toMatchObject({ requestId: request.requestId, runtimeId: request.runtimeId, status: 'done' });
+    expect(a.terminalFailure?.reasonCode).toBe('stopped');
+    expect(waitCalls(request.requestId).length).toBeGreaterThan(callsBefore);
+    expect(service.visible('om_b')).toEqual(bReaction);
+    await h.inject(command);
+    expect((await row('om_b'))?.stopRequestedBy).toBeUndefined();
+    await release('hold-wait-tokB');
+    await vi.waitFor(() => expect(replyText('om_b')).toEqual(['ACK-B']), poll);
+    expect(service.events('reply').map(entry => entry.id)).toEqual(['om_stop_a', 'om_b']);
+    expect(sentRequests()).toHaveLength(2);
+    expect(calls().filter(c => c.invalid)).toEqual([]);
+  });
+
+  it('requires a direct group mention and same trusted user, app, room, topic and explicit non-root parent', async () => {
+    const h = await open(12000, [allowed], [listed, unlisted]);
+    await hold('hold-wait');
+    const topic = { group: listed, topic: true, mention: 'direct' as const };
+    expectAdds('om_question');
+    const original = message('om_question', topic);
+    await h.inject(original);
+    await vi.waitFor(async () => expect((await row('om_question'))?.accepted).toBeDefined(), poll);
+    await h.inject(stopMessage('om_root', original.message.root_id, topic));
+    await h.inject(stopMessage('om_admin', 'om_question', { ...topic, sender: admin }));
+    await h.inject(stopMessage('om_owner', 'om_question', { ...topic, sender: owner }));
+    await h.inject(stopMessage('om_room', 'om_question', { ...topic, group: unlisted }));
+    await h.inject(stopMessage('om_wrong_root', 'om_question', topic, 'om_other_root'));
+    const wrongTopic = stopMessage('om_wrong_thread', 'om_question', topic);
+    wrongTopic.message.thread_id = 'omt_other';
+    await h.inject(wrongTopic);
+    await h.inject(stopMessage('om_no_mention', 'om_question', { ...topic, mention: undefined }));
+    await h.inject(stopMessage('om_broadcast', 'om_question', { ...topic, mention: 'all' }));
+    const fallback = stopMessage('om_fallback', 'om_question', topic);
+    fallback.sender.sender_id = { user_id: allowed, union_id: allowed };
+    await h.inject(fallback);
+    await h.inject(stopMessage('om_other_app', 'om_question', topic), 'cli_other');
+    for (const id of ['om_root', 'om_admin', 'om_owner', 'om_room', 'om_wrong_root', 'om_wrong_thread']) {
+      await vi.waitFor(() => expect(replyText(id)).toEqual([expect.stringContaining('引用你发给我的原提问')]), poll);
+      expect(service.events('reply', id)[0]?.request?.data.reply_in_thread).toBe(true);
+    }
+    for (const id of ['om_no_mention', 'om_broadcast', 'om_fallback', 'om_other_app']) {
+      expect(await row(id)).toBeUndefined();
+      expect(replyText(id)).toEqual([]);
+    }
+    expect((await row('om_question'))?.stopRequestedBy).toBeUndefined();
+
+    await h.inject(stopMessage('om_explicit', 'om_question', topic));
+    await vi.waitFor(() => expect(replyText('om_explicit')).toEqual([expect.stringContaining('Orca 运行取消未获确认')]), poll);
+    expect(service.events('reply', 'om_explicit')[0]?.request?.data.reply_in_thread).toBe(true);
+    await release('hold-wait');
+    await vi.waitFor(async () => expect((await row('om_question'))?.status).toBe('failed_terminal'), poll);
+    expect(sentRequests()).toHaveLength(1);
+    expect(replyText('om_question')).toEqual([]);
+  });
+
+  it('cancels B before bridge admission while leaving the accepted A and its reaction alone', async () => {
+    const h = await open();
+    await hold('hold-wait');
+    expectAdds('om_a', 'om_b');
+    await h.inject(message('om_a', { group: listed, mention: 'direct' }));
+    await vi.waitFor(async () => expect((await row('om_a'))?.status).toBe('send_accepted'), poll);
+    await h.inject(message('om_b', { text: 'tokB', group: listed, mention: 'direct' }));
+    await vi.waitFor(() => expect(count('applied', 'om_b')).toBe(1), poll);
+    await h.inject(stopMessage('om_stop_b', 'om_b', { group: listed, mention: 'direct' }, 'om_b'));
+    await vi.waitFor(() => expect(replyText('om_stop_b')).toEqual([expect.stringContaining('已取消这条提问')]), poll);
+    expect((await row('om_b'))?.terminalFailure).toMatchObject({ phase: 'send', reasonCode: 'stopped' });
+    expect((await row('om_a'))?.stopRequestedBy).toBeUndefined();
+    expect(count('delete', 'om_a')).toBe(0);
+    await release('hold-wait');
+    await vi.waitFor(() => expect(replyText('om_a')).toEqual(['ACK-A']), poll);
+    expect(sentRequests()).toHaveLength(1);
+    expect(replyText('om_b')).toEqual([]);
+  });
+
+  it('waits for A in a shared turn without sending a runtime command or treating a command with arguments as a stop', async () => {
+    const h = await open();
+    await hold('hold-wait');
+    expectAdds('om_a');
+    await h.inject(message('om_a'));
+    await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+    const commandLike = stopMessage('om_args', 'om_a');
+    commandLike.message.content = JSON.stringify({ text: '/stop now' });
+    await h.inject(commandLike);
+    expect((await row('om_args'))?.stopCommand).toBeUndefined();
+    expect((await row('om_a'))?.stopRequestedBy).toBeUndefined();
+    await h.inject(stopMessage('om_stop_shared', 'om_a'));
+    await vi.waitFor(() => expect(replyText('om_stop_shared')).toEqual([expect.stringContaining('Orca 运行取消未获确认')]), poll);
+    expect((await row('om_a'))?.stoppedTerminal).toBeUndefined();
+    await hold('shared-wait');
+    await release('hold-wait');
+    await vi.waitFor(async () => expect((await row('om_a'))?.stoppedTerminal).toMatchObject({ status: 'done', turn: 'shared' }), poll);
+    await vi.waitFor(() => expect(replyText('om_args')).toEqual(['此 Orca 会话支持普通文字提问。']), poll);
+    expect(service.events().filter(e => e.op.startsWith('cli-')).map(e => e.op)).toEqual(['cli-read', 'cli-send', 'cli-wait']);
+    expect(replyText('om_a')).toEqual([]);
+  });
+
+  it('holds Home on lost admission evidence across restart without a second send or a false cancellation ack', async () => {
+    let h = await open();
+    scenario('send_unknown');
+    await hold('hold-send');
+    expectAdds('om_a', 'om_b');
+    await h.inject(message('om_a'));
+    await vi.waitFor(() => expect(count('cli-send')).toBe(1), poll);
+    await vi.waitFor(() => expect(count('applied', 'om_a')).toBe(1), poll);
+    await h.inject(message('om_b', { text: 'tokB' }));
+    await vi.waitFor(() => expect(count('applied', 'om_b')).toBe(1), poll);
+    const command = stopMessage('om_stop_unknown', 'om_a');
+    await h.inject(command);
+    await vi.waitFor(() => expect(replyText('om_stop_unknown')).toEqual([expect.stringContaining('是否送达 Orca 尚未确认')]), poll);
+    await release('hold-send');
+    await vi.waitFor(async () => expect((await row('om_a'))?.uncertainty?.reasonCode).toBe('admission_unknown'), poll);
+    await stop();
+    h = await open();
+    await h.inject(command);
+    await h.inject(message('om_a'));
+    expect((await row('om_b'))?.status).toBe('received');
+    expect((await row('om_a'))?.prepared).toBeDefined();
+    expect((await row('om_a'))?.accepted).toBeUndefined();
+    expect(sentRequests()).toHaveLength(1);
+    expect(service.events('reply').map(entry => entry.id)).toEqual(['om_stop_unknown']);
+  });
+
+  it.each([true, false])('reports only committed delivery evidence after a competing outbound claim (lost HTTP receipt=%s)', async lost => {
+    let h = await open();
+    expectAdds('om_a');
+    const gate = barrier();
+    service.replyGates.set('om_a', gate);
+    if (lost) service.lostReplyReceipts.add('om_a');
+    await h.inject(message('om_a'));
+    await vi.waitFor(() => expect(count('reply', 'om_a')).toBe(1), poll);
+    const priorClaim = (await row('om_a'))?.outboundClaim;
+    const command = stopMessage('om_during_http', 'om_a');
+    await h.inject(command);
+    await vi.waitFor(() => expect(replyText('om_during_http')).toEqual([expect.stringContaining('送达尚未确认')]), poll);
+    expect((await row('om_a'))?.outboundClaim).toEqual(priorClaim);
+    gate.release();
+    await vi.waitFor(async () => expect((await row('om_a'))?.status).toBe(lost ? 'uncertain' : 'outbound_sent'), poll);
+    await stop();
+    h = await open();
+    await h.inject(command);
+    await h.inject(stopMessage('om_after_http', 'om_a'));
+    await vi.waitFor(() => expect(replyText('om_after_http')).toEqual([
+      expect.stringContaining(lost ? '送达尚未确认' : '回复已发送'),
+    ]), poll);
+    expect(sentRequests()).toHaveLength(1);
+    expect(service.events('reply').map(entry => entry.id)).toEqual(['om_a', 'om_during_http', 'om_after_http']);
+    expect(count('reply-effect-without-receipt', 'om_a')).toBe(lost ? 1 : 0);
+  });
+
+  it('blocks a competing claim before HTTP and never repeats a stop ack with a lost receipt', async () => {
+    const gate = barrier();
+    const factory = ledgerModule.createOrcaMessageLedger;
+    const mock = vi.spyOn(ledgerModule, 'createOrcaMessageLedger').mockImplementationOnce(options => {
+      const store = factory(options);
+      const claim = store.withOutboundClaim;
+      store.withOutboundClaim = async (...args) => { await gate.promise; return claim(...args); };
+      return store;
+    });
+    try {
+      let h = await open();
+      expectAdds('om_a');
+      await h.inject(message('om_a'));
+      await vi.waitFor(async () => expect((await row('om_a'))?.status).toBe('outbound_prepared'), poll);
+      const command = stopMessage('om_lost_ack', 'om_a');
+      service.lostReplyReceipts.add('om_lost_ack');
+      await h.inject(command);
+      await vi.waitFor(async () => expect((await row('om_lost_ack'))?.stopCommand?.ack?.state).toBe('unknown'), poll);
+      gate.release();
+      await stop();
+      h = await open();
+      await h.inject(command);
+      await vi.waitFor(async () => expect((await row('om_a'))?.stopHomeSettled).toBe(true), poll);
+      expect(service.events('reply').map(e => e.id)).toEqual(['om_lost_ack']);
+      expect(count('reply-effect-without-receipt', 'om_lost_ack')).toBe(1);
+      expect(sentRequests()).toHaveLength(1);
+    } finally {
+      gate.release();
+      mock.mockRestore();
+    }
+  });
+
+  it.each(['intent', 'terminal', 'receipt', 'prepared'] as const)(
+    'recovers exact Home work after SIGKILL at the %s checkpoint', async mode => {
+      const chatId = 'oc_dm_' + allowed;
+      const original = { appId, chatId, chatType: 'p2p' as const, senderOpenId: allowed, senderType: 'user' as const };
+      const orcaSessionId = session.slice('orca_session_id:'.length);
+      for (const [messageId, inboundText] of [['om_a', 'tokA'], ['om_b', 'tokB']] as const) {
+        await ledger.recordInbound({ source: { appId, chatId, chatType: 'p2p', senderId: allowed, original,
+          messageId, replyToMessageId: messageId },
+          scopeId: chatId, inboundText, orcaSessionId });
+      }
+      if (mode === 'terminal' || mode === 'intent' || mode === 'receipt') await hold('hold-wait-tokA');
+      const command = stopMessage('om_stop_crashed', 'om_a');
+      const child = promisify(execFile)(process.execPath, [viteNode, crashFixture, dirname(dirname(ledger.filePath)), mode, appId, session],
+        { cwd: checkout, env: process.env, timeout: 9000, killSignal: 'SIGKILL' });
+      const exited = child.then(() => undefined, (err: unknown) => err);
+      if (mode === 'terminal') {
+        await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+        // A stop can be committed by a replacement Feishu connection while
+        // the outgoing process retains the original runtime lease.
+        const { inject } = await open();
+        await inject(command);
+        await vi.waitFor(async () => expect((await row('om_stop_crashed'))?.stopCommand?.ack?.state).toBe('sent'), poll);
+        await stop();
+        await release('hold-wait-tokA');
+      }
+      expect(await exited).toMatchObject({ signal: 'SIGKILL', killed: false });
+      const before = (await row('om_a'))!;
+      if (mode === 'intent') {
+        expect((await row('om_stop_crashed'))?.stopCommand?.ack).toBeUndefined();
+        expect(before.accepted).toBeDefined();
+      } else if (mode === 'terminal') {
+        expect(before.stoppedTerminal?.requestId).toBe(before.accepted?.requestId);
+        expect(before.status).toBe('send_accepted');
+      } else {
+        expect(before.status).toBe('send_prepared');
+        expect(before.sendGate).toBe(mode === 'prepared' ? 'prepared' : 'started');
+        expect(before.accepted).toBeUndefined();
+      }
+      await hold('hold-wait-tokB');
+      const requests = mode === 'prepared' ? 1 : 2;
+      const waitsBefore = service.events('cli-wait').length;
+      const h = await open();
+      // In receipt mode the stopped run must recover the receipt from its
+      // own lease. In prepared mode no CLI send was started for A.
+      await h.inject(command);
+      await release('hold-wait-tokA');
+      await vi.waitFor(async () => expect((await row('om_b'))?.status).toBe('send_accepted'), poll);
+      if (mode === 'terminal') {
+        const after = service.events('cli-wait').slice(waitsBefore);
+        const requestB = (await row('om_b'))?.accepted?.requestId;
+        expect(after.every(e => e.requestId === requestB)).toBe(true);
+      }
+      const sendA = sentRequests().find(call => call.prompt?.includes('tokA'));
+      expect(Boolean(sendA)).toBe(mode !== 'prepared');
+      await h.inject(command);
+      await release('hold-wait-tokB');
+      await vi.waitFor(() => expect(replyText('om_b')).toEqual(['ACK-B']), poll);
+      expect(service.events('reply').map(e => e.id).sort()).toEqual(['om_b', 'om_stop_crashed']);
+      expect(sentRequests()).toHaveLength(requests);
+      expect((await row('om_a'))?.terminalFailure?.reasonCode).toBe('stopped');
+    }, 12000);
+});
 function until(op: string, id?: string, timeout = poll.timeout) {
   return vi.waitFor(() => expect(count(op, id), op + ' ' + (id ?? '')).toBeGreaterThan(0), { ...poll, timeout });
 }

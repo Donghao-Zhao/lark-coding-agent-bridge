@@ -10,11 +10,13 @@ const file = name => path.join(dir, name);
 const record = entry => fs.appendFileSync(file('audit.jsonl'), JSON.stringify(entry) + '\n');
 
 function barrier() {
-  const held = file('hold-' + verb);
-  if (!fs.existsSync(held)) return Promise.resolve();
+  const receipt = requestId && JSON.parse(fs.readFileSync(file('receipts.json'), 'utf8'))[requestId];
+  const token = receipt?.prompt.match(/\btok[A-Z]\b/)?.[0];
+  const held = () => fs.existsSync(file('hold-' + verb)) || token && fs.existsSync(file('hold-' + verb + '-' + token));
+  if (!held()) return Promise.resolve();
   return new Promise(resolve => {
     function check() {
-      if (!fs.existsSync(held)) {
+      if (!held()) {
         watcher.close();
         resolve();
       }
@@ -27,6 +29,21 @@ function barrier() {
 async function main() {
   record({ op: 'cli-' + verb, prompt, requestId });
   await barrier();
+  if (verb === 'wait' && fs.existsSync(file('blocked-wait'))) {
+    const { session } = JSON.parse(fs.readFileSync(file('scenario.json'), 'utf8'));
+    console.log(JSON.stringify({ ok: true, _meta: { runtimeId: 'cp4-local-runtime' },
+      result: { requestId, orcaSessionId: session.slice('orca_session_id:'.length),
+        status: 'timed_out', stage: 'turn_running', blockedOn: 'approval' } }));
+    process.exitCode = 2;
+    return;
+  }
+  if (verb === 'wait' && fs.existsSync(file('shared-wait'))) {
+    const { session } = JSON.parse(fs.readFileSync(file('scenario.json'), 'utf8'));
+    console.log(JSON.stringify({ ok: true, _meta: { runtimeId: 'cp4-local-runtime' },
+      result: { requestId, orcaSessionId: session.slice('orca_session_id:'.length), status: 'done',
+        turn: 'shared', outcome: 'success' } }));
+    return;
+  }
   if (verb === 'wait' && fs.existsSync(file('refuse-wait'))) {
     const { session } = JSON.parse(fs.readFileSync(file('scenario.json'), 'utf8'));
     console.log(JSON.stringify({ ok: true, _meta: { runtimeId: 'cp4-local-runtime' },

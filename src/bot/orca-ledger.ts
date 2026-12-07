@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
+import { matchesOrcaTerminal, type OrcaTerminal } from '../agent/orca/checkpoint';
 import { validateOrcaText } from '../agent/orca/send';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
@@ -18,6 +19,7 @@ export interface OrcaLedgerSource {
   chatId: string;
   replyToMessageId: string;
   threadId?: string;
+  topicRootId?: string;
   chatType: 'p2p' | 'group' | 'topic';
   senderId?: string;
   /** Present only for a DM whose original raw open_id matched senderId at intake. */
@@ -31,6 +33,8 @@ export interface OrcaLedgerSource {
     senderType: 'user';
     mentionedOpenId?: string;
   };
+  /** Raw source proof retained on non-strict profiles for /stop targeting. */
+  stopOrigin?: OrcaLedgerSource['original'];
 }
 
 export interface OrcaPrepared {
@@ -57,6 +61,9 @@ type Answer = { text: string; requestId: string; orcaSessionId: string };
 type ConfirmedStatus = Exclude<OrcaLedgerStatus, 'uncertain'>;
 type OutcomeKind = 'proven_not_sent' | 'temporary_busy' | 'terminal' | 'uncertain';
 type Failure = { phase: OrcaLedgerPhase; reasonCode: string; at: number };
+export type StopNotice = 'choose_source' | 'not_admitted' | 'admission_unknown' |
+  'answer_suppressed' | 'reply_unknown' | 'already_sent';
+type StopAck = { notice: StopNotice; state: 'claimed' | 'sent' | 'unknown' | 'denied'; replyId?: string };
 
 type TypingPhase = 'pending' | 'add_unknown' | 'present' | 'remove_unknown' | 'settled';
 export interface OrcaTypingState {
@@ -85,6 +92,7 @@ export interface OrcaLedgerRecord {
   createdAt: number;
   updatedAt: number;
   sendPreparedAt?: number;
+  sendGate?: 'prepared' | 'started';
   prepared?: OrcaPrepared;
   accepted?: OrcaAccepted;
   verifiedAnswer?: Answer & { verifiedAt: number };
@@ -96,6 +104,10 @@ export interface OrcaLedgerRecord {
   sentReply?: { feishuMessageId: string; sentAt: number };
   uncertainty?: Failure & { lastConfirmedStatus: ConfirmedStatus };
   typing?: OrcaTypingState;
+  stopRequestedBy?: string;
+  stopHomeSettled?: true;
+  stoppedTerminal?: OrcaTerminal;
+  stopCommand?: { targetKey?: string; ack?: StopAck };
 }
 
 export type OrcaOutboundAttempt =
@@ -132,7 +144,8 @@ export interface OrcaMessageLedger {
   readonly filePath: string;
   now(): number;
   recordInbound(input: Inbound): Promise<{ record: OrcaLedgerRecord; duplicate: boolean }>;
-  prepareSend(key: string, prepared: OrcaPrepared): Promise<OrcaLedgerRecord>;
+  prepareSend(key: string, prepared: OrcaPrepared, guarded?: boolean): Promise<OrcaLedgerRecord>;
+  claimSend(key: string, nonce: string): Promise<OrcaLedgerRecord>;
   recordSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
   recordVerifiedAnswer(key: string, answer: Answer): Promise<OrcaLedgerRecord>;
   prepareOutbound(key: string): Promise<OrcaLedgerRecord>;
@@ -151,7 +164,15 @@ export interface OrcaMessageLedger {
     phase: TypingPhase; evidence: NonNullable<OrcaTypingState['evidence']>; reactionId?: string; backoff?: boolean;
   }): Promise<OrcaLedgerRecord>;
   stopTyping(key: string, shouldStop: (source: OrcaLedgerSource) => boolean): Promise<OrcaLedgerRecord>;
+  recordStop(input: Inbound, targetId: string | undefined, allowed: StopAccess): Promise<OrcaLedgerRecord | undefined>;
+  listStopAcks(appId: string): Promise<OrcaLedgerRecord[]>;
+  claimStopAck(key: string, allowed: StopAccess): Promise<{ record: OrcaLedgerRecord; notice?: StopNotice }>;
+  finishStopAck(key: string, replyId?: string): Promise<OrcaLedgerRecord>;
+  recordStoppedTerminal(key: string, proof: OrcaTerminal): Promise<OrcaLedgerRecord>;
+  settleStoppedHome(key: string): Promise<OrcaLedgerRecord>;
 }
+
+type StopAccess = (source: OrcaLedgerSource) => boolean;
 
 class LedgerError extends Error {}
 type Code = 'invalid_input' | 'conflict' | 'invalid_state' | 'unknown_key' | 'invalid_snapshot' | 'storage' | 'busy';
@@ -180,8 +201,10 @@ const outcomeKinds = new Set<OutcomeKind>(['proven_not_sent', 'temporary_busy', 
 const maxRetryDelay = 24 * 60 * 60 * 1000;
 const safeReasons = new Set([
   ...outcomeKinds, 'target_busy', 'not_sent', 'resume_wait', 'reconcile', 'admission_unknown',
-  'wait_timeout', 'reply_unknown', 'attempt_threw', 'invalid_outcome', 'missing_reply_id', 'unclassified', 'authorization_denied',
+  'wait_timeout', 'reply_unknown', 'attempt_threw', 'invalid_outcome', 'missing_reply_id', 'unclassified', 'authorization_denied', 'stopped',
 ]);
+const stopNotices = new Set<StopNotice>(['choose_source', 'not_admitted', 'admission_unknown',
+  'answer_suppressed', 'reply_unknown', 'already_sent']);
 
 // Callers supply short reason codes. Keep a closed disk vocabulary even if a secret happens
 // to look like a code. The disposition remains distinguishable for unrecognized caller codes.
@@ -196,14 +219,40 @@ export function orcaLedgerKey(appId: string, sourceMessageId: string): string {
 }
 
 function validSource(s: OrcaLedgerSource): boolean {
-  const original = s?.original;
+  if (s?.original && s.stopOrigin) return false;
+  const original = s?.original ?? s?.stopOrigin;
+  if (s?.original === null || s?.stopOrigin === null) return false;
   if (original !== undefined && (!original || original.appId !== s.appId || original.chatId !== s.chatId ||
     original.chatType !== (s.chatType === 'topic' ? 'group' : s.chatType) || s.replyToMessageId !== s.messageId ||
     original.senderType !== 'user' || !id(original.senderOpenId) || original.senderOpenId !== s.senderId ||
     !optionalId(original.mentionedOpenId))) return false;
   return !!s && id(s.appId) && id(s.messageId) && id(s.chatId) && id(s.replyToMessageId) &&
     (s.senderIdType === undefined || (s.senderIdType === 'open_id' && s.chatType === 'p2p' && id(s.senderId))) &&
-    optionalId(s.threadId) && optionalId(s.senderId) && ['topic', 'group', 'p2p'].includes(s.chatType);
+    optionalId(s.threadId) && optionalId(s.topicRootId) && (!s.topicRootId || id(s.threadId)) &&
+    optionalId(s.senderId) && ['topic', 'group', 'p2p'].includes(s.chatType);
+}
+
+function sameStopSource(command: OrcaLedgerRecord, target: OrcaLedgerRecord): boolean {
+  const a = command.source, b = target.source;
+  const origin = a.original ?? a.stopOrigin, targetOrigin = b.original ?? b.stopOrigin;
+  return a.appId === b.appId && a.chatId === b.chatId && a.chatType === b.chatType && a.threadId === b.threadId &&
+    (!a.threadId || !!a.topicRootId && a.topicRootId === b.topicRootId) &&
+    command.scopeId === target.scopeId && command.orcaSessionId === target.orcaSessionId &&
+    !!origin && !!targetOrigin && origin.senderOpenId === targetOrigin.senderOpenId &&
+    (a.chatType === 'p2p' || !!origin.mentionedOpenId && origin.mentionedOpenId === targetOrigin.mentionedOpenId);
+}
+
+function stopNotice(target?: OrcaLedgerRecord): StopNotice {
+  if (!target) return 'choose_source';
+  if (target.sentReply) return 'already_sent';
+  if (target.outboundClaim) return 'reply_unknown';
+  if (target.accepted) return 'answer_suppressed';
+  if (target.uncertainty || target.prepared && target.terminalFailure?.reasonCode !== 'stopped') return 'admission_unknown';
+  return 'not_admitted';
+}
+
+export function stoppedBeforeAdmission(r: OrcaLedgerRecord): boolean {
+  return !!r.stopRequestedBy && r.terminalFailure?.phase === 'send' && r.terminalFailure.reasonCode === 'stopped';
 }
 
 function validPrepared(p: OrcaPrepared): boolean {
@@ -263,7 +312,7 @@ function ended(status: OrcaLedgerStatus): boolean {
 
 function validTyping(t: OrcaTypingState, r: OrcaLedgerRecord): boolean {
   if (!t || !integer(t.attempts) || !integer(t.updatedAt) || t.updatedAt < r.createdAt ||
-      typeof t.cleanup !== 'boolean' || (ended(r.status) && !t.cleanup) ||
+      typeof t.cleanup !== 'boolean' || ((ended(r.status) || r.stopRequestedBy) && !t.cleanup) ||
       (t.retryAt !== undefined && (!integer(t.retryAt) || t.retryAt < t.updatedAt)) || !optionalId(t.reactionId)) return false;
   switch (t.phase) {
     case 'pending': return !t.reactionId && (t.evidence === undefined || t.evidence === 'create_rejected' || t.evidence === 'create_not_sent');
@@ -285,6 +334,18 @@ function validateRecord(r: OrcaLedgerRecord): void {
     r.sourceMessageId === r.source.messageId && r.key === orcaLedgerKey(r.appId, r.sourceMessageId));
   check(id(r.scopeId) && optionalId(r.orcaSessionId) && id(r.dispatchToken) && typeof r.inboundText === 'string');
   check(r.typing === undefined || validTyping(r.typing, r));
+  check(r.sendGate === undefined || r.prepared && (r.sendGate === 'started' || r.sendGate === 'prepared' && !r.accepted));
+  check(r.stoppedTerminal === undefined || r.stopRequestedBy && r.accepted && matchesOrcaTerminal(r.accepted, r.stoppedTerminal));
+  check(r.stopHomeSettled === undefined || r.stopHomeSettled === true && r.stopRequestedBy && !r.outboundClaim &&
+    (stoppedBeforeAdmission(r) || r.verifiedAnswer));
+  if (r.stopCommand) {
+    const { targetKey, ack } = r.stopCommand;
+    check(r.status === 'received' && !r.typing && !r.stopRequestedBy && r.inboundText === '/stop' &&
+      (r.source.original || r.source.stopOrigin) &&
+      (targetKey === undefined || typeof targetKey === 'string'));
+    check(ack === undefined || stopNotices.has(ack.notice) && ['claimed', 'sent', 'unknown', 'denied'].includes(ack.state) &&
+      (ack.state === 'sent' ? id(ack.replyId) : ack.replyId === undefined));
+  }
   check(integer(r.createdAt) && integer(r.updatedAt) && r.updatedAt >= r.createdAt &&
     integer(r.revision) && r.revision > 0);
   let time = r.createdAt;
@@ -365,11 +426,20 @@ function validateRecord(r: OrcaLedgerRecord): void {
 
 function validateRecords(records: OrcaLedgerRecord[]): void {
   const keys = new Set<string>(), tokens = new Set<string>(), requests = new Set<string>();
+  const byKey = new Map(records.map(record => [record.key, record]));
   for (const record of records) {
     validateRecord(record);
     requireThat(!keys.has(record.key) && !tokens.has(record.dispatchToken), 'invalid_snapshot');
     keys.add(record.key);
     tokens.add(record.dispatchToken);
+    if (record.stopRequestedBy !== undefined) {
+      const command = byKey.get(record.stopRequestedBy);
+      requireThat(command?.stopCommand?.targetKey === record.key, 'invalid_snapshot');
+    }
+    if (record.stopCommand?.targetKey !== undefined) {
+      const target = byKey.get(record.stopCommand.targetKey);
+      requireThat(target?.stopRequestedBy && !target.stopCommand && sameStopSource(record, target), 'invalid_snapshot');
+    }
     if (record.accepted) {
       const request = record.accepted.orcaSessionId + '\0' + record.accepted.requestId;
       requireThat(!requests.has(request), 'conflict');
@@ -464,6 +534,12 @@ function uncertain(r: OrcaLedgerRecord, at: number, phase: OrcaLedgerPhase, reas
     lastOutcome: { ...failure, kind: 'uncertain' } });
 }
 
+function terminal(r: OrcaLedgerRecord, at: number, phase: OrcaLedgerPhase, reasonCode: string): OrcaLedgerRecord {
+  const failure = { phase, reasonCode, at };
+  return change(r, at, { status: 'failed_terminal', terminalFailure: failure, nextRetryAt: undefined,
+    uncertainty: undefined, lastOutcome: { ...failure, kind: 'terminal' } });
+}
+
 function delivered(r: OrcaLedgerRecord, at: number, feishuMessageId: string): OrcaLedgerRecord {
   requireThat(id(feishuMessageId), 'invalid_input');
   if (r.sentReply) {
@@ -518,7 +594,8 @@ export function createOrcaMessageLedger(options: {
     await chmod(directory, 0o700);
   }
 
-  function transact(key: string, apply: Transition<OrcaLedgerRecord | undefined>) {
+  function transact(key: string, apply: (record: OrcaLedgerRecord | undefined, at: number,
+    records: OrcaLedgerRecord[]) => OrcaLedgerRecord | undefined | Promise<OrcaLedgerRecord | undefined>) {
     return safe(async () => {
       await privateDirectory();
       return withSnapshotLock(filePath, async () => {
@@ -527,8 +604,8 @@ export function createOrcaMessageLedger(options: {
         const prior = records[index];
         const now = clock();
         requireThat(integer(now), 'invalid_input');
-        const record = await apply(prior, Math.max(now, prior?.updatedAt ?? 0));
-        if (record === prior) return record;
+        const record = await apply(prior, Math.max(now, prior?.updatedAt ?? 0), records);
+        if (!record || record === prior) return record;
         if (index < 0) records.push(record);
         else records[index] = record;
         validateRecords(records);
@@ -539,7 +616,7 @@ export function createOrcaMessageLedger(options: {
     });
   }
 
-  const update = (key: string, fn: Transition) => transact(key, (r, at) => fn(needed(r), at));
+  const update = (key: string, fn: Transition) => transact(key, (r, at) => fn(needed(r), at)).then(needed);
   const get = (key: string) => safe(async () => (await readSnapshot(filePath)).find(r => r.key === key));
 
   // The per-key owner file spans the entire external call. The short snapshot lock makes
@@ -578,8 +655,8 @@ export function createOrcaMessageLedger(options: {
         requireThat(equal(r.accepted, accepted), 'conflict');
         return r;
       }
-      requireThat(reconcile ? r.uncertainty?.lastConfirmedStatus === 'send_prepared'
-        : r.status === 'send_prepared', 'invalid_state');
+      requireThat(r.sendGate !== 'prepared' && (reconcile ? r.uncertainty?.lastConfirmedStatus === 'send_prepared'
+        : r.status === 'send_prepared'), 'invalid_state');
       return change(r, at, { status: 'send_accepted', accepted, uncertainty: undefined, lastOutcome: undefined });
     });
   }
@@ -603,43 +680,54 @@ export function createOrcaMessageLedger(options: {
     async recordInbound(input) {
       requireThat(input && validSource(input.source) && id(input.scopeId) && optionalId(input.orcaSessionId) &&
         typeof input.inboundText === 'string', 'invalid_input');
-      const { appId, messageId, chatId, replyToMessageId, threadId, chatType, senderId, senderIdType } = input.source;
+      const { appId, messageId, chatId, replyToMessageId, threadId, topicRootId, chatType, senderId, senderIdType } = input.source;
       const original = input.source.original && { ...input.source.original };
+      const stopOrigin = input.source.stopOrigin && { ...input.source.stopOrigin };
       const source = { appId, messageId, chatId, replyToMessageId, chatType,
-        ...(threadId === undefined ? {} : { threadId }), ...(senderId === undefined ? {} : { senderId }) };
+        ...(threadId === undefined ? {} : { threadId }), ...(topicRootId === undefined ? {} : { topicRootId }),
+        ...(senderId === undefined ? {} : { senderId }) };
       const key = orcaLedgerKey(appId, messageId);
       let duplicate = false;
       const record = await transact(key, (r, at) => {
         if (r) {
           // Redelivery retains the first source's provenance, including its absence on CP4 rows.
-          const { senderIdType: _storedType, original: _storedOriginal, ...originalSource } = r.source;
-          requireThat(equal(originalSource, source) && r.scopeId === input.scopeId && r.inboundText === input.inboundText &&
+          const { senderIdType: _storedType, original: _storedOriginal, stopOrigin: _storedStopOrigin,
+            topicRootId: _storedRoot, ...originalSource } = r.source;
+          const { topicRootId: _root, ...comparableSource } = source;
+          requireThat(equal(originalSource, comparableSource) && r.scopeId === input.scopeId && r.inboundText === input.inboundText &&
             (!input.orcaSessionId || !r.orcaSessionId || r.orcaSessionId === input.orcaSessionId), 'conflict');
           duplicate = true;
           return !r.orcaSessionId && input.orcaSessionId ? change(r, at, { orcaSessionId: input.orcaSessionId }) : r;
         }
         return { version: 1, key, appId, sourceMessageId: messageId,
-          source: { ...source, ...(senderIdType ? { senderIdType } : {}), ...(original ? { original } : {}) }, scopeId: input.scopeId,
+          source: { ...source, ...(senderIdType ? { senderIdType } : {}), ...(original ? { original } : {}),
+            ...(stopOrigin ? { stopOrigin } : {}) }, scopeId: input.scopeId,
           inboundText: input.inboundText, orcaSessionId: input.orcaSessionId, dispatchToken: mintToken(),
           status: 'received', revision: 1, createdAt: at, updatedAt: at,
           ...(input.typing ? { typing: { phase: 'pending' as const, cleanup: false, attempts: 0, updatedAt: at } } : {}) };
       });
-      return { record, duplicate };
+      return { record: needed(record), duplicate };
     },
-    prepareSend: (key, prepared) => update(key, (r, at) => {
-      requireThat(r.status === 'received', 'invalid_state');
+    prepareSend: (key, prepared, guarded) => update(key, (r, at) => {
+      if (r.stopRequestedBy) return r;
+      requireThat(r.status === 'received' && !r.stopCommand, 'invalid_state');
       requireThat(validPrepared(prepared) && equal(prepared, preparedPart(prepared)) &&
         prepared.dispatchToken === r.dispatchToken && (!r.orcaSessionId || matchesTarget(r.orcaSessionId, prepared)), 'conflict');
       return change(r, at, { status: 'send_prepared', prepared: JSON.parse(JSON.stringify(prepared)),
-        sendPreparedAt: at, lastOutcome: undefined, nextRetryAt: undefined,
+        sendPreparedAt: at, sendGate: guarded ? 'prepared' : undefined, lastOutcome: undefined, nextRetryAt: undefined,
         orcaSessionId: r.orcaSessionId ?? prepared.session });
+    }),
+    claimSend: (key, nonce) => update(key, (r, at) => {
+      if (r.stopRequestedBy) return r;
+      requireThat(r.status === 'send_prepared' && r.sendGate === 'prepared' && r.prepared?.nonce === nonce, 'conflict');
+      return change(r, at, { sendGate: 'started' });
     }),
     recordSendAccepted: (key, a) => acceptance(key, a, false),
     resolveSendAccepted: (key, a) => acceptance(key, a, true),
     recordVerifiedAnswer: (key, a) => answer(key, a, false),
     resolveVerifiedAnswer: (key, a) => answer(key, a, true),
     prepareOutbound: key => update(key, (r, at) => {
-      if (['outbound_prepared', 'outbound_claimed', 'outbound_sent'].includes(r.status)) return r;
+      if (r.stopRequestedBy || ['outbound_prepared', 'outbound_claimed', 'outbound_sent'].includes(r.status)) return r;
       requireThat(r.status === 'answer_verified', 'invalid_state');
       return change(r, at, { status: 'outbound_prepared', outboundPreparedAt: at });
     }),
@@ -648,7 +736,7 @@ export function createOrcaMessageLedger(options: {
         requireThat(id(ownerId) && typeof attempt === 'function', 'invalid_input');
         let token: string | undefined;
         const record = await update(key, (r, at) => {
-          if (r.status !== 'outbound_prepared') return r;
+          if (r.status !== 'outbound_prepared' || r.stopRequestedBy) return r;
           if (allowed && !allowed(r.source)) {
             return finishAttempt(r, at, { kind: 'terminal', reasonCode: 'authorization_denied' });
           }
@@ -687,16 +775,16 @@ export function createOrcaMessageLedger(options: {
           const confirmed = r.uncertainty?.lastConfirmedStatus ?? r.status;
           if (confirmed !== 'uncertain' && (outcome.phase === 'send' || outcome.phase === 'answer') &&
               phaseFor(confirmed) === outcome.phase) {
-            const failure = { phase: outcome.phase, reasonCode: reason(outcome.reasonCode), at };
-            return change(r, at, { status: 'failed_terminal', terminalFailure: failure, nextRetryAt: undefined,
-              uncertainty: undefined, lastOutcome: { ...failure, kind: 'terminal' } });
+            return terminal(r, at, outcome.phase, reason(outcome.reasonCode));
           }
           rejection = 'invalid_state';
         } else if (r.status === 'send_prepared' && outcome.phase === 'send' &&
                    (outcome.kind === 'proven_not_sent' || outcome.kind === 'temporary_busy')) {
           const delay = outcome.retryAfterMs;
           requireThat(delay === undefined || integer(delay), 'invalid_input');
+          if (r.stopRequestedBy) return terminal(r, at, 'send', 'stopped');
           return change(r, at, { status: 'received', prepared: undefined, sendPreparedAt: undefined,
+            sendGate: undefined,
             nextRetryAt: delay === undefined ? undefined : Math.min(Number.MAX_SAFE_INTEGER, at + Math.min(delay, maxRetryDelay)),
             lastOutcome: { kind: outcome.kind, phase: 'send', at, reasonCode: reason(outcome.reasonCode) } });
         } else rejection = 'invalid_state';
@@ -734,8 +822,72 @@ export function createOrcaMessageLedger(options: {
         return t.retryAt === undefined || t.retryAt <= now || t.phase === 'pending' && t.cleanup;
       });
     }),
+    recordStop: (input, targetId, allowed) => {
+      const { source, scopeId, orcaSessionId } = input;
+      requireThat(validSource(source) && (source.original || source.stopOrigin) && id(scopeId) && id(orcaSessionId) &&
+        input.inboundText === '/stop', 'invalid_input');
+      const key = orcaLedgerKey(source.appId, source.messageId);
+      return transact(key, (prior, at, records) => {
+        if (prior) {
+          return prior.stopCommand && prior.orcaSessionId === orcaSessionId && equal(prior.source, source)
+            ? prior : undefined;
+        }
+        if (!allowed(source)) return;
+        const command: OrcaLedgerRecord = { version: 1, key, appId: source.appId, sourceMessageId: source.messageId,
+          source, scopeId, orcaSessionId, inboundText: '/stop', dispatchToken: mintToken(),
+          status: 'received', revision: 1, createdAt: at, updatedAt: at, stopCommand: {} };
+        if (!targetId || targetId === source.messageId) return command;
+        const targetKey = orcaLedgerKey(source.appId, targetId);
+        const index = records.findIndex(r => r.key === targetKey);
+        const target = records[index];
+        if (!target || target.stopCommand || /^\s*\/[\w-]+(?:\s|$)/u.test(target.inboundText) ||
+            !sameStopSource(command, target) || !allowed(target.source)) return command;
+        command.stopCommand = { targetKey };
+        if (target.stopRequestedBy) return command;
+        // Keep the body revision intact while a send receipt or outbound HTTP
+        // result is in flight. Only the still-unclaimed work can be cancelled.
+        const stopped = { ...target, stopRequestedBy: key,
+          ...(target.typing ? { typing: { ...target.typing, cleanup: true } } : {}) };
+        const unclaimed = target.sendGate === 'prepared' &&
+          (target.status === 'send_prepared' || target.uncertainty?.lastConfirmedStatus === 'send_prepared');
+        records[index] = target.status === 'received' || unclaimed
+          ? terminal(stopped, Math.max(at, target.updatedAt), 'send', 'stopped') : stopped;
+        return command;
+      });
+    },
+    listStopAcks: appId => safe(async () => (await readSnapshot(filePath))
+      .filter(r => r.appId === appId && r.stopCommand && !r.stopCommand.ack)),
+    async claimStopAck(key, allowed) {
+      let notice: StopNotice | undefined;
+      const record = needed(await transact(key, (prior, at, records) => {
+        const r = needed(prior), command = r.stopCommand;
+        requireThat(command, 'invalid_state');
+        if (command.ack) return r;
+        const target = command.targetKey ? needed(records.find(t => t.key === command.targetKey)) : undefined;
+        const canReply = allowed(r.source) && (!target || allowed(target.source));
+        if (canReply) notice = stopNotice(target);
+        return change(r, at, { stopCommand: { ...command,
+          ack: { notice: notice ?? 'choose_source', state: canReply ? 'claimed' : 'denied' } } });
+      }));
+      return { record, notice };
+    },
+    finishStopAck: (key, replyId) => update(key, (r, at) => {
+      const command = r.stopCommand, ack = command?.ack;
+      requireThat(ack?.state === 'claimed', 'invalid_state');
+      return change(r, at, { stopCommand: { ...command,
+        ack: { ...ack, ...(replyId ? { state: 'sent', replyId } : { state: 'unknown' }) } } });
+    }),
+    recordStoppedTerminal: (key, proof) => update(key, (r) => {
+      requireThat(r.accepted && matchesOrcaTerminal(r.accepted, proof), 'conflict');
+      if (r.stoppedTerminal) requireThat(equal(r.stoppedTerminal, proof), 'conflict');
+      if (!r.stopRequestedBy || r.stoppedTerminal) return r;
+      return { ...r, stoppedTerminal: proof };
+    }),
+    settleStoppedHome: key => update(key, r => r.stopHomeSettled || r.outboundClaim || r.sentReply
+      ? r : { ...r, stopHomeSettled: true }),
     listRecoverable: () => safe(async () => (await readSnapshot(filePath))
-      .filter(r => r.status !== 'outbound_sent' && r.status !== 'failed_terminal')
+      .filter(r => !r.stopCommand && !r.stopHomeSettled && r.status !== 'outbound_sent' &&
+        (r.status !== 'failed_terminal' || r.prepared && stoppedBeforeAdmission(r)))
       .sort((a, b) => a.createdAt - b.createdAt || (a.key < b.key ? -1 : Number(a.key > b.key)))),
   };
 }

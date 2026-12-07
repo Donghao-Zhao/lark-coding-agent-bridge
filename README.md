@@ -33,7 +33,7 @@ Check the command on your PATH with `command -v lark-channel-bridge` (PowerShell
 | Local agent | Install and sign in to [Claude Code](https://docs.anthropic.com/en/docs/claude-code/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli). | Run Orca locally with a dedicated structured Home chat and its CLI on the bridge’s PATH. |
 | Conversation | Each chat, topic or document comment thread keeps its own session. | All admitted messages for the profile go to one fixed Home and share its history, model, workspace and permissions. |
 | Input and replies | DMs, group mentions, attachments and document comments. Supports streaming cards, optional progress messages and interactive commands. | Plain IM text. The bridge verifies the Home’s answer and replies to the original message. In DM-only mode it ignores all groups. |
-| Controls | Batch rapid messages, queue input during a run, switch projects with `/cd` or `/ws` and manage runs from chat. | Manage the Home in Orca. Slash commands, cards, attachments and document comments do not operate the Home. |
+| Controls | Batch rapid messages, queue input during a run, switch projects with `/cd` or `/ws` and manage runs from chat. | Manage the Home in Orca. Use `/stop` to stop bridge delivery for one Feishu question. |
 
 ## Connect an Orca Home
 
@@ -71,6 +71,14 @@ lark-channel-bridge restart --profile orca
 ```
 
 Use the chat ID for this Feishu application. Membership grants access only in the listed group. Other groups, ordinary group messages and mentions of everyone do not trigger Orca. Use `profile mention-groups orca --clear` and restart to revoke group access. An explicit empty `profiles.orca.orca.mentionGroups` list keeps the strict DM policy. Existing profiles without the field retain their previous policy. All admitted conversations use the profile's configured Home. Let requests accepted by an older release finish before switching: a pending receipt without original authorization evidence can keep the Home occupied until reconciled. When downgrading, preserve the new ledger and restore an access configuration the older release supports.
+
+### Stop delivery for a question
+
+In Feishu, use Reply on your original question and enter `/stop`. In a group, directly @mention the bot in that reply. The question and command must come from the same human account, app, chat and, when present, topic. A reply pointing only at the topic root is ambiguous. The bridge asks for the original question when it cannot verify the target.
+
+The bridge cancels local sends that have yet to start and suppresses unclaimed replies. If a reply is in flight, the acknowledgment reports the available receipt evidence. When Orca has accepted the question, the bridge keeps observing that exact request until it has a terminal receipt. Orca 1.4.291 has no supported request-level cancellation command, so the Orca turn may continue running. If the original send receipt is lost, the Home can remain held while admission is unknown.
+
+The bridge can reopen earlier ledger snapshots. An older question is eligible only if its snapshot already carries the required author and scope evidence. Keep the updated ledger and runtime together while stopped requests are unresolved.
 
 ## First run with Claude Code or Codex CLI
 

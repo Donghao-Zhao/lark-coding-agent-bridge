@@ -33,6 +33,9 @@ interface Operator { operator_id: string; operator_type: 'app' | 'user' }
 interface Reaction {
   reaction_id: string; reaction_type: { emoji_type: string }; operator: Operator;
 }
+interface MessageLookup {
+  message_id: string; chat_id: string; parent_id?: string; thread_id?: string;
+}
 export interface Audit {
   op: string; id?: string; rid?: string; api?: string; emoji?: string; operator?: Operator;
   persisted?: boolean; request?: Reply; page?: string; next?: string; resultIds?: string[];
@@ -57,6 +60,8 @@ export class FeishuService {
   readonly addGate = barrier();
   readonly deleteGate = barrier();
   replyGate?: ReturnType<typeof barrier>;
+  readonly replyGates = new Map<string, ReturnType<typeof barrier>>();
+  readonly lostReplyReceipts = new Set<string>();
 
   constructor(dir: string, readonly persisted: (id: string) => Promise<boolean>) {
     this.file = join(dir, 'audit.jsonl');
@@ -146,12 +151,18 @@ export class FeishuService {
     const id = req.path.message_id;
     this.log({ op: 'reply', id, request: req });
     await this.replyGate?.promise;
+    await this.replyGates.get(id)?.promise;
+    if (this.lostReplyReceipts.has(id)) {
+      this.log({ op: 'reply-effect-without-receipt', id });
+      throw Error('synthetic reply committed but HTTP receipt was lost');
+    }
     this.log({ op: 'reply-receipt', id });
     return { code: 0, data: { message_id: 'om_out_' + id } };
   }
 }
 
 export function offlineChannel(opts: LarkChannelOptions, service: FeishuService) {
+  const messages = new Map<string, MessageLookup>();
   const deny = (url?: string): never => {
     service.log({ op: 'unexpected-http', reason: url });
     throw Error('unexpected synthetic transport URL');
@@ -227,12 +238,21 @@ export function offlineChannel(opts: LarkChannelOptions, service: FeishuService)
     removeReactionByEmoji: LarkChannel.prototype.removeReactionByEmoji,
     send: fallback('fallback-send'), stream: fallback('fallback-stream'),
     rawClient: { im: { v1: { messageReaction,
-      message: { reply: (req: Reply) => service.reply(req), create: fallback('fallback-create') },
+      chat: { get: async () => ({ code: 0, data: { chat_mode: 'group' } }) },
+      message: {
+        get: async ({ path }: { path: { message_id: string } }) => {
+          const item = messages.get(path.message_id);
+          return item ? { code: 0, data: { items: [item] } } : { code: 230001 };
+        },
+        reply: (req: Reply) => service.reply(req), create: fallback('fallback-create'),
+      },
     } } },
   };
-  async function inject(raw: RawMessageEvent) {
+  async function inject(raw: RawMessageEvent, eventAppId = appId) {
     const id = raw.message.message_id, index = deliveries.get(id)?.length ?? 0;
-    const header = { event_type: 'im.message.receive_v1', event_id: 'ev_' + randomUUID(), app_id: appId };
+    const { message_id, chat_id, parent_id, thread_id } = raw.message;
+    messages.set(id, { message_id, chat_id, parent_id, thread_id });
+    const header = { event_type: 'im.message.receive_v1', event_id: 'ev_' + randomUUID(), app_id: eventAppId };
     await dispatcher.invoke({ schema: '2.0', header, event: raw }, { needCheck: false });
     await vi.waitFor(() => expect(deliveries.get(id)?.[index], 'SDK delivery of ' + id).toBeDefined());
     await deliveries.get(id)![index];

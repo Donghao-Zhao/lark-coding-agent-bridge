@@ -4,7 +4,8 @@ import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { OrcaSendNotAdmitted, isRequestId, sendOrcaText, validChatReceipt, validateOrcaText } from './send';
 import { acquireOrcaHome } from './home-lock';
-import { OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint } from './checkpoint';
+import { OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
+  type OrcaTerminal } from './checkpoint';
 import { frame, isRecord, readLimit, validPrepared, validEntry } from './prepared';
 
 const localTarget = ['--environment=local', '--json'];
@@ -51,9 +52,9 @@ function remaining(deadline: number) {
   return ms;
 }
 
-async function waitForOwnTurn(
+async function waitForTerminal(
   id: string, requestId: string, runtimeId: string, deadline: number, signal?: AbortSignal,
-) {
+): Promise<OrcaTerminal> {
   for (;;) {
     const budget = remaining(deadline);
     const seconds = Math.min(12, Math.ceil(budget / 1000));
@@ -65,10 +66,12 @@ async function waitForOwnTurn(
     if (r.blockedOn !== undefined) throw new Error('Orca wait requires human input.');
     if (wait.code === 0 && r.status === 'done' && (r.turn === 'own' || r.turn === 'shared') &&
         (r.outcome === 'success' || r.outcome === 'failure' || r.outcome === 'cancellation')) {
-      return r.turn === 'own' && r.outcome === 'success';
+      return { requestId, orcaSessionId: id, runtimeId, status: 'done', turn: r.turn, outcome: r.outcome };
     }
     if (wait.code === 1 && r.status === 'refused' &&
-        (r.reason === 'rejected_before_turn' || r.reason === 'send_refused')) return false;
+        (r.reason === 'rejected_before_turn' || r.reason === 'send_refused')) {
+      return { requestId, orcaSessionId: id, runtimeId, status: 'refused', reason: r.reason };
+    }
     if (wait.code === 2 && r.status === 'timed_out' &&
         (r.stage === 'queued' || r.stage === 'submitted' || r.stage === 'turn_running') &&
         r.turn === undefined && r.outcome === undefined) continue;
@@ -130,10 +133,17 @@ export async function askOrcaText(
   if (checkpoint?.mode === 'resume') validateResume(resumed!, checkpoint.dispatchToken, session, id, text);
   const nonce = resumed?.nonce ?? randomUUID();
   if (signal?.aborted) throw new OrcaAskError('Local Orca run stopped.', resumed ? 'resume_wait' : 'not_sent', 'interrupted');
-  const lock = await acquireOrcaHome(id, nonce, resumed);
+  const lock = await acquireOrcaHome(id, nonce, resumed, checkpoint?.mode === 'new' && !!checkpoint.claimSend);
   let release = !resumed;
   let disposition: OrcaDisposition = resumed ? 'resume_wait' : 'not_sent';
   let accepted = resumed;
+  let proof: OrcaTerminal | undefined;
+  async function finishStopped(a: OrcaAccepted, t: OrcaTerminal) {
+    if (await checkpoint?.onTerminal?.(t, () => lock.recordStoppedTerminal(a, t))) {
+      release = true;
+      throw new OrcaAskError('Observed the stopped bridge request reach a terminal state.', 'stopped_terminal');
+    }
+  }
   try {
     if (!accepted) {
       const before = await readChat(session, id, readLimit - 2, remaining(deadline), signal);
@@ -148,6 +158,13 @@ export async function askOrcaText(
         catch { throw new Error('Could not persist the pre-send checkpoint.'); }
       }
       signal?.throwIfAborted();
+      if (checkpoint?.mode === 'new' && checkpoint.claimSend) {
+        // The marker fences a crashed observer. The ledger gate orders the
+        // actual send against the independently processed Feishu command.
+        await lock.armAdmission();
+        await checkpoint.claimSend(nonce);
+        signal?.throwIfAborted();
+      }
       const sendBudget = remaining(deadline);
       release = false;
       disposition = 'reconcile';
@@ -163,7 +180,9 @@ export async function askOrcaText(
     }
     disposition = 'resume_wait';
     signal?.throwIfAborted();
-    const answered = await waitForOwnTurn(id, accepted.requestId, accepted.runtimeId, deadline, signal);
+    proof = await waitForTerminal(id, accepted.requestId, accepted.runtimeId, deadline, signal);
+    await finishStopped(accepted, proof);
+    const answered = proof.status === 'done' && proof.turn === 'own' && proof.outcome === 'success';
     // A checkpointed successful turn remains fenced through verified-answer persistence.
     release = !answered || !checkpoint;
     if (!answered) {
@@ -198,7 +217,16 @@ export async function askOrcaText(
     return { answer, requestId: accepted.requestId, orcaSessionId: id };
   } catch (err) {
     if (err instanceof OrcaAskError) throw err;
-    if (err instanceof OrcaSendNotAdmitted) { release = true; disposition = 'not_sent'; }
+    // A stop may have landed after the wait receipt and during answer read.
+    if (accepted && proof && disposition === 'resume_wait') await finishStopped(accepted, proof);
+    if (err instanceof OrcaSendNotAdmitted || disposition === 'not_sent') {
+      // Commit a stopped request's positive non-admission before releasing
+      // its lease. If this write fails, keep the original attempt fenced.
+      release = false;
+      if (checkpoint?.mode === 'new') await checkpoint.onNotAdmitted?.();
+      release = true;
+      disposition = 'not_sent';
+    }
     const stopped = signal?.aborted;
     const timedOut = !stopped && performance.now() >= deadline;
     if (disposition === 'resume_wait') {

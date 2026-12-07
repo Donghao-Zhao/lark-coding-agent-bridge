@@ -5,7 +5,7 @@ import { dirname, join, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { writeFileAtomic } from '../../platform/atomic-write';
 import { canonicalizeJcs } from '../../session/jcs';
-import { OrcaAskError, type OrcaAccepted, type OrcaPrepared, type OrcaVerified } from './checkpoint';
+import { matchesOrcaTerminal, OrcaAskError, type OrcaAccepted, type OrcaPrepared, type OrcaTerminal, type OrcaVerified } from './checkpoint';
 import { validPrepared } from './prepared';
 import { isRequestId, validChatReceipt, validateOrcaSession } from './send';
 
@@ -65,7 +65,7 @@ async function inspectOwners(dir: string, nonce: string) {
       matchingNonce = entry.isFile() && await readFile(join(dir, name), 'utf8') === nonce;
       continue;
     }
-    if (name === 'verified' && entry.isFile()) continue;
+    if (['verified', 'acceptance', 'stopped-terminal', 'pre-admission', 'admission-started'].includes(name) && entry.isFile()) continue;
     // Unknown/transient entries (including an unpublished claim) make this sample inconclusive.
     const match = /^(owner|idle)-(0|[1-9]\d*)$/.exec(name);
     const index = Number(match?.[2]);
@@ -105,8 +105,42 @@ export async function inspectPreparedOrcaHome(prepared: OrcaPrepared): Promise<O
   }
 }
 
-async function requireReceipt(paths: HomePaths, accepted: OrcaAccepted) {
+function acceptanceProof(a: OrcaAccepted) {
+  const { requestId, orcaSessionId, delivery, chat, ...prepared } = a;
+  const receipt = { preparedDigest: digest(prepared), requestId, orcaSessionId, delivery };
+  if (!chat) return receipt;
+  const { sessionId, operationId, fingerprint, commandFingerprint, epoch, fence } = chat;
+  return { ...receipt, chat: { sessionId, operationId, fingerprint, epoch, fence,
+    ...(commandFingerprint === undefined ? {} : { commandFingerprint }) } };
+}
+
+async function requireReceipt(paths: HomePaths, accepted: OrcaAccepted, dir?: string) {
+  if (dir) {
+    const proof = await optionalFile(join(dir, 'acceptance'));
+    if (proof !== undefined) {
+      if (!isDeepStrictEqual(JSON.parse(proof), acceptanceProof(accepted))) throw unresolved();
+      return;
+    }
+  }
   if (await optionalFile(paths.accepted) !== digest(accepted)) throw unresolved();
+}
+
+/** Recover an acceptance receipt originally recorded by this exact lease. */
+export async function recoverOrcaHomeAcceptance(p: OrcaPrepared): Promise<OrcaAccepted | undefined> {
+  if (!validPrepared(p)) return;
+  try {
+    const id = validateOrcaSession(p.session), paths = pathsFor(id);
+    const lease = await inspectLeaseIdentity(paths);
+    if (await optionalFile(join(lease.dir, 'nonce')) !== p.nonce) return;
+    const encoded = await optionalFile(join(lease.dir, 'acceptance'));
+    if (!encoded) return;
+    const { preparedDigest, requestId, orcaSessionId, delivery, chat } = JSON.parse(encoded);
+    if (preparedDigest !== digest(p) || !isRequestId(requestId) || orcaSessionId !== id ||
+        (delivery !== 'admitted_queued' && delivery !== 'admitted_submitted') ||
+        (chat !== undefined && !validChatReceipt(chat, p.prompt)) ||
+        !isDeepStrictEqual(lease, await inspectLeaseIdentity(paths))) return;
+    return { ...p, requestId, orcaSessionId, delivery, ...(chat ? { chat } : {}) };
+  } catch { /* The matching receipt could not be established. */ }
 }
 
 function isLive(pid: number) {
@@ -120,7 +154,7 @@ function isLive(pid: number) {
 // Append to an immutable owner chain inside ONE lease incarnation. A stopped
 // observer explicitly relinquishes its generation. Otherwise only ESRCH proves
 // death; a heartbeat timeout or a PID reused by another process never suffices.
-async function claimStale(paths: HomePaths, dir: string, accepted?: OrcaAccepted) {
+async function claimStale(paths: HomePaths, dir: string, authorize: () => Promise<void>) {
   let generation = 0;
   for (;;) {
     const next = join(dir, 'owner-' + (generation + 1));
@@ -134,8 +168,7 @@ async function claimStale(paths: HomePaths, dir: string, accepted?: OrcaAccepted
     if (idle !== 'released' && isLive(pid)) {
       throw new OrcaAskError('Orca Home busy with a live owner.', 'target_busy');
     }
-    if (!accepted || await readFile(join(dir, 'nonce'), 'utf8') !== accepted.nonce) throw unresolved();
-    await requireReceipt(paths, accepted);
+    await authorize();
 
     // Atomically publish a complete pid. Racing readers cannot see an empty
     // owner file, and delayed contenders cannot append to a replacement lease.
@@ -163,10 +196,18 @@ async function release(paths: HomePaths, dir: string) {
   await rm(dir, { recursive: true, force: true }).catch(() => {});
 }
 
-export async function acquireOrcaHome(id: string, nonce: string, accepted?: OrcaAccepted) {
+const requireNonce = async (dir: string, nonce: string) => {
+  if (await readFile(join(dir, 'nonce'), 'utf8') !== nonce) throw unresolved();
+};
+
+export async function acquireOrcaHome(id: string, nonce: string, accepted?: OrcaAccepted, guarded = false) {
   const paths = pathsFor(id);
   await mkdir(paths.parent, { recursive: true, mode: 0o700 });
-  if (accepted) await requireReceipt(paths, accepted);
+  if (accepted) {
+    const prior = await currentLease(paths).catch(err => { if (code(err) !== 'ENOENT') throw err; });
+    const ownLease = prior && await optionalFile(join(prior, 'nonce')) === accepted.nonce ? prior : undefined;
+    await requireReceipt(paths, accepted, ownLease);
+  }
   const fresh = paths.prefix + randomUUID();
   await mkdir(fresh, { mode: 0o700 });
   let dir = fresh;
@@ -174,6 +215,7 @@ export async function acquireOrcaHome(id: string, nonce: string, accepted?: Orca
   try {
     await writeFile(join(fresh, 'nonce'), nonce, { mode: 0o600 });
     await writeFile(join(fresh, 'owner-0'), String(process.pid), { mode: 0o600 });
+    if (guarded) await writeFile(join(fresh, 'pre-admission'), 'guarded', { mode: 0o600 });
     // CP3 mkdir-based processes also respect this shared OS-user-wide name.
     await symlink(fresh, paths.lock, 'junction');
   } catch (err) {
@@ -181,7 +223,22 @@ export async function acquireOrcaHome(id: string, nonce: string, accepted?: Orca
     if (code(err) !== 'EEXIST') throw unresolved();
     try {
       dir = await currentLease(paths);
-      generation = await claimStale(paths, dir, accepted);
+      const prior = dir;
+      if (!accepted && guarded) {
+        // A process can die before it writes any prepared row. Only leases
+        // from the guarded protocol with no admission marker are reclaimable.
+        await claimStale(paths, prior, async () => {
+          if (await optionalFile(join(prior, 'pre-admission')) !== 'guarded' ||
+              await optionalFile(join(prior, 'admission-started')) !== undefined) throw unresolved();
+        });
+        await release(paths, prior);
+        throw new OrcaAskError('Retired an unstarted Orca Home lease.', 'not_sent');
+      }
+      generation = await claimStale(paths, prior, async () => {
+        if (!accepted) throw unresolved();
+        await requireNonce(prior, accepted.nonce);
+        await requireReceipt(paths, accepted, prior);
+      });
     } catch (error) {
       if (error instanceof OrcaAskError) throw error;
       // A legitimate owner can finish between our failed symlink and inspection.
@@ -198,12 +255,23 @@ export async function acquireOrcaHome(id: string, nonce: string, accepted?: Orca
   return {
     release: () => release(paths, dir),
     preserve: () => writeFile(join(dir, 'idle-' + generation), 'released', { flag: 'wx', mode: 0o600 }),
-    // One digest per Home independently binds the authentic receipt to every
-    // immutable ledger field. Never write prompt/history/answer content here.
-    recordAcceptance: (a: OrcaAccepted) => writeFileAtomic(paths.accepted, digest(a)),
+    armAdmission: () => writeFileAtomic(join(dir, 'admission-started'), 'armed'),
+    // Retain proof even if this process dies before its inbound ledger CAS.
+    // The lease carries only receipt metadata and a digest of the prepared row.
+    async recordAcceptance(a: OrcaAccepted) {
+      await writeFileAtomic(join(dir, 'acceptance'), JSON.stringify(acceptanceProof(a)));
+      await writeFileAtomic(paths.accepted, digest(a));
+    },
     async recordVerification(a: OrcaAccepted, answer: OrcaVerified) {
       const file = join(dir, 'verified');
       const hash = verifiedDigest(a, answer);
+      const previous = await optionalFile(file);
+      if (previous === undefined) await writeFileAtomic(file, hash);
+      else if (previous !== hash) throw unresolved();
+    },
+    async recordStoppedTerminal(a: OrcaAccepted, proof: OrcaTerminal) {
+      const file = join(dir, 'stopped-terminal');
+      const hash = digest([a, proof]);
       const previous = await optionalFile(file);
       if (previous === undefined) await writeFileAtomic(file, hash);
       else if (previous !== hash) throw unresolved();
@@ -230,8 +298,48 @@ export async function releaseVerifiedOrcaHome(a: OrcaAccepted, answer: OrcaVerif
     try { dir = await currentLease(paths); }
     catch (err) { if (code(err) === 'ENOENT') return 'absent'; throw err; }
     if (await optionalFile(join(dir, 'verified')) !== verifiedDigest(a, answer)) return 'unmatched';
-    await requireReceipt(paths, a);
-    await claimStale(paths, dir, a);
+    await claimStale(paths, dir, async () => {
+      await requireNonce(dir, a.nonce);
+      await requireReceipt(paths, a, dir);
+    });
+    await release(paths, dir);
+    return 'cleared';
+  } catch (err) {
+    return err instanceof OrcaAskError && err.disposition === 'target_busy' ? 'busy' : 'unmatched';
+  }
+}
+
+/** Called with durable proof of non-admission for a stopped guarded attempt. */
+export async function releaseUnstartedOrcaHome(p: OrcaPrepared): Promise<OrcaVerifiedRelease> {
+  if (!validPrepared(p)) return 'unmatched';
+  return releaseStoppedLease(p, async (dir) => {
+    if (await optionalFile(join(dir, 'pre-admission')) !== 'guarded') throw unresolved();
+  });
+}
+
+/** The stopped ledger row and the matching lease independently hold terminal proof. */
+export async function releaseStoppedOrcaHome(a: OrcaAccepted, proof: OrcaTerminal): Promise<OrcaVerifiedRelease> {
+  if (!validPrepared(a) || !matchesOrcaTerminal(a, proof)) return 'unmatched';
+  return releaseStoppedLease(a, async (dir, paths) => {
+    if (await optionalFile(join(dir, 'stopped-terminal')) !== digest([a, proof])) throw unresolved();
+    await requireReceipt(paths, a, dir);
+  });
+}
+
+async function releaseStoppedLease(p: OrcaPrepared, proof: (dir: string, paths: HomePaths) => Promise<void>): Promise<OrcaVerifiedRelease> {
+  try {
+    const paths = pathsFor(validateOrcaSession(p.session));
+    const dir = await currentLease(paths).catch(err => { if (code(err) !== 'ENOENT') throw err; });
+    if (!dir) return 'absent';
+    // An old stop must never wait on or change a later request's owner.
+    const nonce = await optionalFile(join(dir, 'nonce'));
+    if (isRequestId(nonce) && nonce !== p.nonce) return 'absent';
+    if (nonce !== p.nonce) throw unresolved();
+    await proof(dir, paths);
+    await claimStale(paths, dir, async () => {
+      await requireNonce(dir, p.nonce);
+      await proof(dir, paths);
+    });
     await release(paths, dir);
     return 'cleared';
   } catch (err) {

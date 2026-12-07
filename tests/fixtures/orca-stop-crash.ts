@@ -1,0 +1,45 @@
+import type { LarkChannel } from '@larksuite/channel';
+import { dirname } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { OrcaAdapter } from '../../src/agent/orca/adapter';
+import { OrcaImDispatcher } from '../../src/bot/orca-im-dispatcher';
+import { createOrcaMessageLedger, orcaLedgerKey } from '../../src/bot/orca-ledger';
+
+const [root, mode, appId, session] = process.argv.slice(2);
+if (!root || !mode || !appId || !session) throw Error('missing crash fixture arguments');
+if (!process.env.CP4_FAKE_ORCA_DIR) throw Error('missing synthetic Orca directory');
+process.chdir(dirname(process.env.CP4_FAKE_ORCA_DIR));
+const ledger = createOrcaMessageLedger({ rootDir: root });
+const key = orcaLedgerKey(appId, 'om_a');
+function die(): never {
+  process.kill(process.pid, 'SIGKILL');
+  throw Error('expected process death');
+}
+const agent = new OrcaAdapter({ session, timeoutMs: 12000 });
+const channel = { rawClient: { im: { v1: { message: {
+  async reply() { throw Error('unexpected child delivery'); },
+} } } } } as unknown as LarkChannel;
+if (mode === 'receipt') ledger.recordSendAccepted = async () => die();
+if (mode === 'terminal') {
+  const commit = ledger.recordStoppedTerminal;
+  ledger.recordStoppedTerminal = async (...args) => {
+    if ((await commit(...args)).stoppedTerminal) die();
+    throw Error('terminal evidence of stopped A was not persisted');
+  };
+}
+if (mode === 'prepared') {
+  const prepare = ledger.prepareSend;
+  ledger.prepareSend = async (...args) => { await prepare(...args); die(); };
+}
+const dispatcher = new OrcaImDispatcher({ channel, agent, appId, session, ledger, allowed: () => true });
+await dispatcher.start();
+for (;;) {
+  const a = await ledger.get(key);
+  if (a?.accepted && mode === 'intent') {
+    const messageId = 'om_stop_crashed';
+    await ledger.recordStop({ source: { ...a.source, messageId, replyToMessageId: messageId },
+      orcaSessionId: a.orcaSessionId, scopeId: a.scopeId, inboundText: '/stop' }, a.sourceMessageId, () => true);
+    die();
+  }
+  await delay(20);
+}
