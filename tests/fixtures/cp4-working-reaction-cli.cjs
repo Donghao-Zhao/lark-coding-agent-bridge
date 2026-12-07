@@ -1,0 +1,40 @@
+// Node runs this file as "agent" in a temporary cwd. After the barrier, the
+// repository's CP4 fake owns validation, acceptance, history, wait and read.
+const fs = require('node:fs');
+const path = require('node:path');
+const dir = process.env.CP4_FAKE_ORCA_DIR;
+const verb = process.argv[2];
+const prompt = process.argv.slice(3).find(arg => arg.startsWith('--text='));
+const requestId = verb === 'wait' ? process.argv[3] : undefined;
+const file = name => path.join(dir, name);
+const record = entry => fs.appendFileSync(file('audit.jsonl'), JSON.stringify(entry) + '\n');
+
+function barrier() {
+  const held = file('hold-' + verb);
+  if (!fs.existsSync(held)) return Promise.resolve();
+  return new Promise(resolve => {
+    function check() {
+      if (!fs.existsSync(held)) {
+        watcher.close();
+        resolve();
+      }
+    }
+    const watcher = fs.watch(dir, check);
+    check(); // Release between the first check and watch registration.
+  });
+}
+
+async function main() {
+  record({ op: 'cli-' + verb, prompt, requestId });
+  await barrier();
+  if (verb === 'wait' && fs.existsSync(file('refuse-wait'))) {
+    const { session } = JSON.parse(fs.readFileSync(file('scenario.json'), 'utf8'));
+    console.log(JSON.stringify({ ok: true, _meta: { runtimeId: 'cp4-local-runtime' },
+      result: { requestId, orcaSessionId: session.slice('orca_session_id:'.length),
+        status: 'refused', reason: 'rejected_before_turn' } }));
+    process.exitCode = 1;
+    return;
+  }
+  require('./cp4-agent.cjs');
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });

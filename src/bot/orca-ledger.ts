@@ -58,6 +58,18 @@ type ConfirmedStatus = Exclude<OrcaLedgerStatus, 'uncertain'>;
 type OutcomeKind = 'proven_not_sent' | 'temporary_busy' | 'terminal' | 'uncertain';
 type Failure = { phase: OrcaLedgerPhase; reasonCode: string; at: number };
 
+type TypingPhase = 'pending' | 'add_unknown' | 'present' | 'remove_unknown' | 'settled';
+export interface OrcaTypingState {
+  phase: TypingPhase;
+  cleanup: boolean;
+  reactionId?: string;
+  attempts: number;
+  updatedAt: number;
+  retryAt?: number;
+  evidence?: 'create_started' | 'create_receipt' | 'create_rejected' | 'create_not_sent' | 'discovery_unresolved' |
+    'listed_own' | 'delete_started' | 'delete_receipt' | 'listed_absent' | 'never_created';
+}
+
 export interface OrcaLedgerRecord {
   version: 1;
   key: string;
@@ -83,6 +95,7 @@ export interface OrcaLedgerRecord {
   nextRetryAt?: number;
   sentReply?: { feishuMessageId: string; sentAt: number };
   uncertainty?: Failure & { lastConfirmedStatus: ConfirmedStatus };
+  typing?: OrcaTypingState;
 }
 
 export type OrcaOutboundAttempt =
@@ -111,12 +124,13 @@ export type OrcaRunOutcomeResult =
   | { applied: false; reason: RunRejection; record: OrcaLedgerRecord };
 
 type Inbound = {
-  source: OrcaLedgerSource; scopeId: string; inboundText: string; orcaSessionId?: string;
+  source: OrcaLedgerSource; scopeId: string; inboundText: string; orcaSessionId?: string; typing?: true;
 };
 type Attempt = (lease: { token: string; record: Readonly<OrcaLedgerRecord> }) => Promise<OrcaOutboundAttempt>;
 
 export interface OrcaMessageLedger {
   readonly filePath: string;
+  now(): number;
   recordInbound(input: Inbound): Promise<{ record: OrcaLedgerRecord; duplicate: boolean }>;
   prepareSend(key: string, prepared: OrcaPrepared): Promise<OrcaLedgerRecord>;
   recordSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
@@ -131,6 +145,12 @@ export interface OrcaMessageLedger {
   resolveOutboundSent(key: string, feishuMessageId: string): Promise<OrcaLedgerRecord>;
   get(key: string): Promise<OrcaLedgerRecord | undefined>;
   listRecoverable(): Promise<OrcaLedgerRecord[]>;
+  listTypingWork(appId: string, allowed?: (source: OrcaLedgerSource) => boolean): Promise<OrcaLedgerRecord[]>;
+  withTypingOwner(key: string, work: () => Promise<void>): Promise<void>;
+  updateTyping(key: string, expected: TypingPhase, fields: {
+    phase: TypingPhase; evidence: NonNullable<OrcaTypingState['evidence']>; reactionId?: string; backoff?: boolean;
+  }): Promise<OrcaLedgerRecord>;
+  stopTyping(key: string, shouldStop: (source: OrcaLedgerSource) => boolean): Promise<OrcaLedgerRecord>;
 }
 
 class LedgerError extends Error {}
@@ -237,6 +257,26 @@ function validFailure(f: Failure, start: number, end: number): boolean {
     integer(f.at) && f.at >= start && f.at <= end;
 }
 
+function ended(status: OrcaLedgerStatus): boolean {
+  return status === 'uncertain' || status === 'failed_terminal' || status === 'outbound_sent';
+}
+
+function validTyping(t: OrcaTypingState, r: OrcaLedgerRecord): boolean {
+  if (!t || !integer(t.attempts) || !integer(t.updatedAt) || t.updatedAt < r.createdAt ||
+      typeof t.cleanup !== 'boolean' || (ended(r.status) && !t.cleanup) ||
+      (t.retryAt !== undefined && (!integer(t.retryAt) || t.retryAt < t.updatedAt)) || !optionalId(t.reactionId)) return false;
+  switch (t.phase) {
+    case 'pending': return !t.reactionId && (t.evidence === undefined || t.evidence === 'create_rejected' || t.evidence === 'create_not_sent');
+    case 'add_unknown': return !t.reactionId && (t.evidence === 'create_started' || t.evidence === 'discovery_unresolved');
+    case 'present': return id(t.reactionId) && (t.evidence === 'create_receipt' || t.evidence === 'listed_own');
+    case 'remove_unknown': return t.cleanup && id(t.reactionId) &&
+      (t.evidence === 'delete_started' || t.evidence === 'discovery_unresolved');
+    case 'settled': return t.cleanup && (t.evidence === 'never_created' ? !t.reactionId :
+      id(t.reactionId) && (t.evidence === 'delete_receipt' || t.evidence === 'listed_absent'));
+    default: return false;
+  }
+}
+
 // Derive the confirmed state from the evidence itself. A checksum alone cannot establish that
 // a claimed delivery actually has a prepared send, a matching receipt, an answer and a reply ID.
 function validateRecord(r: OrcaLedgerRecord): void {
@@ -244,6 +284,7 @@ function validateRecord(r: OrcaLedgerRecord): void {
   check(r && r.version === 1 && validSource(r.source) && r.appId === r.source.appId &&
     r.sourceMessageId === r.source.messageId && r.key === orcaLedgerKey(r.appId, r.sourceMessageId));
   check(id(r.scopeId) && optionalId(r.orcaSessionId) && id(r.dispatchToken) && typeof r.inboundText === 'string');
+  check(r.typing === undefined || validTyping(r.typing, r));
   check(integer(r.createdAt) && integer(r.updatedAt) && r.updatedAt >= r.createdAt &&
     integer(r.revision) && r.revision > 0);
   let time = r.createdAt;
@@ -407,7 +448,9 @@ function needed(record: OrcaLedgerRecord | undefined): OrcaLedgerRecord {
 
 type Transition<R = OrcaLedgerRecord> = (record: R, at: number) => OrcaLedgerRecord | Promise<OrcaLedgerRecord>;
 function change(r: OrcaLedgerRecord, at: number, fields: Partial<OrcaLedgerRecord>): OrcaLedgerRecord {
-  return { ...r, revision: r.revision + 1, updatedAt: at, ...fields };
+  const next = { ...r, revision: r.revision + 1, updatedAt: at, ...fields };
+  if (next.typing && !next.typing.cleanup && ended(next.status)) next.typing = { ...next.typing, cleanup: true };
+  return next;
 }
 
 function uncertain(r: OrcaLedgerRecord, at: number, phase: OrcaLedgerPhase, reasonCode: string): OrcaLedgerRecord {
@@ -502,10 +545,9 @@ export function createOrcaMessageLedger(options: {
   // The per-key owner file spans the entire external call. The short snapshot lock makes
   // acquiring, reclaiming and releasing that file atomic across contenders. A paused PID
   // remains live regardless of file age. Even proven process exit cannot clear the claim.
-  async function withKeyLock<T>(key: string, busy: () => Promise<T>, work: () => Promise<T>): Promise<T> {
+  async function withKeyLock<T>(path: string, busy: () => Promise<T>, work: () => Promise<T>): Promise<T> {
     return safe(async () => {
       await privateDirectory();
-      const path = ownerFile(key);
       const owner: LockOwner = { pid: process.pid, token: randomUUID() };
       const acquired = await withSnapshotLock(filePath, async () => {
         const prior = await readOwner(path);
@@ -557,7 +599,7 @@ export function createOrcaMessageLedger(options: {
   }
 
   return {
-    filePath, get,
+    filePath, get, now: clock,
     async recordInbound(input) {
       requireThat(input && validSource(input.source) && id(input.scopeId) && optionalId(input.orcaSessionId) &&
         typeof input.inboundText === 'string', 'invalid_input');
@@ -579,7 +621,8 @@ export function createOrcaMessageLedger(options: {
         return { version: 1, key, appId, sourceMessageId: messageId,
           source: { ...source, ...(senderIdType ? { senderIdType } : {}), ...(original ? { original } : {}) }, scopeId: input.scopeId,
           inboundText: input.inboundText, orcaSessionId: input.orcaSessionId, dispatchToken: mintToken(),
-          status: 'received', revision: 1, createdAt: at, updatedAt: at };
+          status: 'received', revision: 1, createdAt: at, updatedAt: at,
+          ...(input.typing ? { typing: { phase: 'pending' as const, cleanup: false, attempts: 0, updatedAt: at } } : {}) };
       });
       return { record, duplicate };
     },
@@ -600,7 +643,7 @@ export function createOrcaMessageLedger(options: {
       requireThat(r.status === 'answer_verified', 'invalid_state');
       return change(r, at, { status: 'outbound_prepared', outboundPreparedAt: at });
     }),
-    withOutboundClaim: (key, ownerId, attempt, allowed) => withKeyLock<OrcaOutboundClaimResult>(key,
+    withOutboundClaim: (key, ownerId, attempt, allowed) => withKeyLock<OrcaOutboundClaimResult>(ownerFile(key),
       async () => ({ kind: 'busy', record: needed(await get(key)) }), async () => {
         requireThat(id(ownerId) && typeof attempt === 'function', 'invalid_input');
         let token: string | undefined;
@@ -661,8 +704,36 @@ export function createOrcaMessageLedger(options: {
       });
       return rejection ? { applied: false, reason: rejection, record } : { applied: true, record };
     },
-    resolveOutboundSent: (key, messageId) => withKeyLock(key, busyError,
+    resolveOutboundSent: (key, messageId) => withKeyLock(ownerFile(key), busyError,
       () => update(key, (r, at) => delivered(r, at, messageId))),
+    // This owner spans only reaction I/O. Never let a reaction write advance the
+    // body's revision or invalidate an in-flight acceptance/outcome CAS.
+    withTypingOwner: (key, work) => withKeyLock(join(directory, 'typing-' + hash(key) + '.lock'), async () => {}, work),
+    updateTyping: (key, expected, fields) => update(key, (r, at) => {
+      const t = r.typing;
+      requireThat(t && t.phase === expected, 'conflict');
+      // A terminal transition can win between the worker's read and this claim.
+      if (expected === 'pending' && fields.phase === 'add_unknown' && t.cleanup) return r;
+      const attempts = fields.backoff ? Math.min(t.attempts + 1, 30) : t.attempts;
+      const updatedAt = Math.max(at, t.updatedAt);
+      return { ...r, typing: { ...t, phase: fields.phase, evidence: fields.evidence, attempts, updatedAt,
+        retryAt: fields.backoff ? updatedAt + Math.min(1000 * 2 ** (attempts - 1), 60_000) : undefined,
+        reactionId: fields.reactionId ?? t.reactionId } };
+    }),
+    stopTyping: (key, shouldStop) => update(key, r => !r.typing || r.typing.cleanup || !shouldStop(r.source)
+      ? r : { ...r, typing: { ...r.typing, cleanup: true } }),
+    listTypingWork: (appId, allowed) => safe(async () => {
+      const now = clock();
+      return (await readSnapshot(filePath)).filter(r => {
+        const t = r.typing;
+        if (r.appId !== appId || !t || t.phase === 'settled') return false;
+        // Evaluate the live policy on this read-only scan, even while the body
+        // dispatcher is waiting on another Home. Only a revoked present row
+        // needs a reaction owner; process() rechecks once it acquires that owner.
+        if (t.phase === 'present' && !t.cleanup) return allowed?.(r.source) === false;
+        return t.retryAt === undefined || t.retryAt <= now || t.phase === 'pending' && t.cleanup;
+      });
+    }),
     listRecoverable: () => safe(async () => (await readSnapshot(filePath))
       .filter(r => r.status !== 'outbound_sent' && r.status !== 'failed_terminal')
       .sort((a, b) => a.createdAt - b.createdAt || (a.key < b.key ? -1 : Number(a.key > b.key)))),

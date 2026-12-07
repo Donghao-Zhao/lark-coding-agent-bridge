@@ -8,6 +8,9 @@ import type { ChatMode } from './chat-mode-cache';
 import type { OrcaLedgerRecord, OrcaLedgerSource, OrcaMessageLedger } from './orca-ledger';
 import { orcaLedgerKey } from './orca-ledger';
 import { replyToOrcaSource } from './orca-reply';
+import { OrcaTyping } from './orca-typing';
+
+const slashCommand = /^\s*\/[\w-]+(?:\s|$)/u;
 
 interface DispatcherOptions {
   agent: AgentAdapter;
@@ -27,6 +30,7 @@ export class OrcaImDispatcher {
   private readonly stopSignal = new AbortController();
   private readonly ownerId = randomUUID();
   private readonly target: string;
+  private readonly typing: OrcaTyping;
   private ready = false;
   private activation?: Promise<void>;
   private running?: Promise<void>;
@@ -34,6 +38,7 @@ export class OrcaImDispatcher {
 
   constructor(private readonly opts: DispatcherOptions) {
     this.target = opts.session.slice('orca_session_id:'.length);
+    this.typing = new OrcaTyping(opts.ledger, opts.channel, opts.appId, opts.allowed);
   }
 
   async receive(msg: NormalizedMessage, scopeId: string, chatType: ChatMode,
@@ -45,13 +50,16 @@ export class OrcaImDispatcher {
       ...(senderIdType ? { senderIdType } : {}),
       ...(original ? { original } : {}),
     };
-    const input = { source, scopeId, inboundText: msg.content, orcaSessionId: this.target };
+    const direct = original?.mentionedOpenId !== undefined || msg.mentionedBot && !msg.mentionAll;
+    const typing = !slashCommand.test(msg.content) && (msg.chatType === 'p2p' || direct);
+    const input = { source, scopeId, inboundText: msg.content, orcaSessionId: this.target, ...(typing ? { typing: true as const } : {}) };
     // SDK 0.6.0 releases its delivery lock even when the handler throws.
     // Retain this exact authorized input through bounded local storage retries.
     for (const pause of [0, 75, 250, 750]) {
       if (pause) await delay(pause);
       try {
-        const { record } = await this.opts.ledger.recordInbound(input);
+        const { record, duplicate } = await this.opts.ledger.recordInbound(input);
+        if (!duplicate && record.typing) this.typing.wake(record.key);
         this.enqueue(record);
         this.wake();
         return;
@@ -96,11 +104,13 @@ export class OrcaImDispatcher {
     for (const record of records.filter(r => !r.accepted)) this.enqueue(record);
     for (const key of arriving) this.keys.add(key);
     this.ready = true;
+    this.typing.start();
     this.wake();
   }
 
   async stop(): Promise<void> {
     this.stopSignal.abort();
+    this.typing.stop();
     clearTimeout(this.timer);
     await Promise.all([this.activation, this.running]);
   }
@@ -135,11 +145,18 @@ export class OrcaImDispatcher {
         const original = record?.source.original;
         const finishAccepted = record?.accepted?.session === this.opts.session && original &&
           (original.chatType === 'p2p' || original.mentionedOpenId !== undefined);
-        if (record && (this.opts.allowed(record.source) || finishAccepted) && await this.process(record) === 'defer') {
+        const allowed = record && this.opts.allowed(record.source);
+        if (record?.typing && !allowed && !finishAccepted) {
+          // Preserve the body's existing disposition. A storage failure here
+          // leaves the key queued for the next drain, including after restart.
+          await this.opts.ledger.stopTyping(key, source => !this.stopSignal.signal.aborted && !this.opts.allowed(source));
+        }
+        if (record && (allowed || finishAccepted) && await this.process(record) === 'defer') {
           deferred = true;
           if (!record.verifiedAnswer) homeBlocked = true;
           continue;
         }
+        if (record?.typing) this.typing.wake(key);
       } catch {
         // Always reread durable state on retry. A failed commit after an
         // external call must never repeat that call using an in-memory guess.
@@ -173,7 +190,7 @@ export class OrcaImDispatcher {
       case 'received':
       case 'send_accepted': {
         if (record.status === 'received' && Math.max(record.nextRetryAt ?? 0, this.retries.get(record.key)?.at ?? 0) > Date.now()) return 'defer';
-        if (record.status === 'received' && /^\s*\/[\w-]+(?:\s|$)/u.test(record.inboundText)) {
+        if (record.status === 'received' && slashCommand.test(record.inboundText)) {
           // A command cannot control this Home. One winner may return a
           // static notice; redelivery must never execute it or repeat it.
           const denied = await ledger.recordRunOutcome(record.key, record.revision,
