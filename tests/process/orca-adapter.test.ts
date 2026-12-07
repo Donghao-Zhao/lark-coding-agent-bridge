@@ -231,6 +231,19 @@ it.each(['missing close', 'empty after history', 'limited after history'])(
     expect(await calls()).toEqual(before);
   });
 
+it('keeps the proven own-success terminal when the local deadline expires on answer reads', async () => {
+  await scenario('read deadline');
+  expect((await run('new', 'read-deadline')).events).toEqual(error('terminal'));
+  const accepted = await file('accepted.json');
+  expect(await file('answer-terminal.json')).toMatchObject({ status: 'done', turn: 'own', outcome: 'success',
+    requestId: accepted.requestId, orcaSessionId: accepted.orcaSessionId, runtimeId: accepted.runtimeId });
+  expect(await readFile(join(dir, 'answer-home-proof.json'), 'utf8')).toBe('persisted');
+  const log = await calls();
+  expect(log.map(c => c.verb)).toEqual(['read', 'send', 'wait', 'read', 'read', 'read']);
+  expect(log.filter(c => c.verb === 'wait').map(c => c.args[0])).toEqual([accepted.requestId]);
+  expect(log.filter(c => c.verb === 'send')).toHaveLength(1);
+});
+
 it.each(['answer-terminal-before-home-crash', 'answer-terminal-after-home-crash'] as const)(
   'recovers the exact accepted Home after process death at %s', async phase => {
     await scenario('missing close');

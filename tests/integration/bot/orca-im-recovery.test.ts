@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, readlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { LarkChannel } from '@larksuite/channel';
 import { afterEach, expect, it, vi } from 'vitest';
 import { OrcaImDispatcher } from '../../../src/bot/orca-im-dispatcher';
-import { createOrcaMessageLedger } from '../../../src/bot/orca-ledger';
+import { createOrcaMessageLedger, orcaLedgerRootDir } from '../../../src/bot/orca-ledger';
 import { FakeAgentAdapter } from '../../helpers/fake-agent';
 import type { AgentEvent } from '../../../src/agent/types';
 import { createTmpProfile } from '../../helpers/tmp-profile';
@@ -12,6 +12,10 @@ import { syntheticOrcaPreparation } from '../../helpers/orca-preparation';
 import { inspectPreparedOrcaHome, recoverOrcaHomeAcceptance } from '../../../src/agent/orca/checkpoint';
 import { acquireOrcaHome } from '../../../src/agent/orca/home-lock';
 import type { OrcaLedgerSource } from '../../../src/bot/orca-ledger';
+import { runOrcaAnswerRecovery } from '../../../src/cli/commands/orca-answer-recovery';
+import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
+import { createRootConfig, saveRootConfig } from '../../../src/config/profile-store';
+import { resolveAppPaths } from '../../../src/config/app-paths';
 
 const dispatchers: OrcaImDispatcher[] = [];
 let tmp: Awaited<ReturnType<typeof createTmpProfile>>;
@@ -21,14 +25,15 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
-async function preparedMessage(sourceOverride?: OrcaLedgerSource) {
+async function preparedMessage(sourceOverride?: OrcaLedgerSource, serviceRoot = false) {
   tmp = await createTmpProfile('orca-im-recovery-');
   vi.stubEnv('HOME', tmp.root);
   vi.stubEnv('USERPROFILE', tmp.root);
   const appId = 'cli_test';
   const target = 'synthetictarget';
   const session = `orca_session_id:${target}`;
-  const ledger = createOrcaMessageLedger({ rootDir: tmp.profile });
+  const ledgerRoot = serviceRoot ? orcaLedgerRootDir(tmp.root, appId) : tmp.profile;
+  const ledger = createOrcaMessageLedger({ rootDir: ledgerRoot });
   const source = sourceOverride ?? { appId, messageId: 'om_in', replyToMessageId: 'om_in', chatId: 'oc_test',
     chatType: 'group' as const, senderId: 'ou_reader' };
   const { record } = await ledger.recordInbound({ source, scopeId: source.chatId, inboundText: 'question', orcaSessionId: target });
@@ -39,12 +44,12 @@ async function preparedMessage(sourceOverride?: OrcaLedgerSource) {
   const reply = vi.fn(async (_request: unknown) => ({ code: 0, data: { message_id: 'om_reply' } }));
   const channel = { rawClient: { im: { v1: { message: { reply } } } } } as unknown as LarkChannel;
   function reopen(configuredSession = session) {
-    const reopened = createOrcaMessageLedger({ rootDir: tmp.profile });
+    const reopened = createOrcaMessageLedger({ rootDir: ledgerRoot });
     const dispatcher = new OrcaImDispatcher({ channel, agent, session: configuredSession, appId, ledger: reopened, allowed: () => true });
     dispatchers.push(dispatcher);
     return { dispatcher, reopened };
   }
-  return { ledger, pending, accepted, reopen, agent, reply, source };
+  return { ledger, pending, accepted, reopen, agent, reply, source, ledgerRoot };
 }
 
 async function installAcceptedHome(h: Awaited<ReturnType<typeof preparedMessage>>) {
@@ -72,6 +77,19 @@ async function addAcceptedRow(ledger: ReturnType<typeof createOrcaMessageLedger>
     delivery: 'admitted_submitted' as const };
   await ledger.recordSendAccepted(record.key, accepted);
   return { record: await ledger.get(record.key), accepted, source };
+}
+
+async function configureLiveServiceRegistry(session: string, appId = 'cli_test') {
+  const profile = 'synthetic-orca-service';
+  const paths = resolveAppPaths({ rootDir: tmp.root, profile });
+  const profileConfig = createDefaultProfileConfig({ agentKind: 'orca', orca: { session },
+    accounts: { app: { id: appId, tenant: 'feishu', secret: 'synthetic-only' } } });
+  await saveRootConfig(createRootConfig(profile, profileConfig), paths.configFile);
+  await mkdir(paths.registryDir, { recursive: true });
+  await writeFile(paths.userRegistryFile, JSON.stringify({ entries: [{ id: 'a1b2', pid: process.pid,
+    appId, tenant: 'feishu', profileName: profile, agentKind: 'orca', configPath: paths.configFile,
+    startedAt: new Date().toISOString(), version: 'synthetic' }] }));
+  return profile;
 }
 
 function resumeAgent(h: Awaited<ReturnType<typeof preparedMessage>>, timeoutAfterCommit = false, completeHome = false) {
@@ -165,6 +183,31 @@ it('reads but refuses a legacy shared stoppedTerminal without unlocking or advan
   expect(h.reply).not.toHaveBeenCalled();
   await expect(acquireOrcaHome(h.accepted.orcaSessionId, randomUUID()))
     .rejects.toMatchObject({ disposition: 'reconcile' });
+});
+
+it('loads a legacy exact own-failure stoppedTerminal and completes bodyless Home cleanup', async () => {
+  const h = await preparedMessage(targetedSource('om_legacy_own_failure'));
+  await h.ledger.recordSendAccepted(h.pending.key, h.accepted);
+  await installAcceptedHome(h);
+  const proof = { status: 'done' as const, turn: 'own' as const, outcome: 'failure' as const,
+    requestId: h.accepted.requestId, orcaSessionId: h.accepted.orcaSessionId, runtimeId: h.accepted.runtimeId };
+  const envelope = JSON.parse(await readFile(h.ledger.filePath, 'utf8'));
+  const records = envelope.records.map((record: Record<string, unknown>) => record.key === h.pending.key
+    ? { ...record, stoppedTerminal: proof } : record);
+  const checksum = createHash('sha256').update(JSON.stringify(records)).digest('hex');
+  await writeFile(h.ledger.filePath, JSON.stringify({ version: envelope.version, records, checksum }));
+  const { dispatcher, reopened } = h.reopen();
+  expect(await reopened.get(h.pending.key)).toMatchObject({ status: 'send_accepted', stoppedTerminal: proof });
+  await dispatcher.start();
+  await vi.waitFor(async () => expect((await reopened.get(h.pending.key))?.bodylessHomeSettled).toBe(true),
+    { timeout: 3000, interval: 20 });
+  await dispatcher.stop();
+  expect(await reopened.get(h.pending.key)).toMatchObject({ status: 'failed_terminal', stoppedTerminal: proof,
+    bodylessTerminal: proof, bodylessHomeSettled: true, terminalFailure: { reasonCode: 'terminal' } });
+  expect(h.agent.runOptions).toHaveLength(0);
+  expect(h.reply).not.toHaveBeenCalled();
+  await expect(readlink(join(tmp.root, '.lark-channel', 'registry', 'locks', 'orca-ask',
+    h.accepted.orcaSessionId + '.lock'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 it('resumes only the explicitly targeted legacy answer row and leaves every other row untouched', async () => {
@@ -283,6 +326,73 @@ it('refuses targeted recovery while another live owner still holds Home', async 
   expect(await liveDispatcher.reopened.get(live.pending.key)).toEqual(liveUncertain);
   expect(live.agent.runOptions).toHaveLength(0);
   expect(live.reply).not.toHaveBeenCalled();
+});
+
+it('serves the CLI recovery request through the already-running bridge dispatcher exactly once', async () => {
+  const sourceA = targetedSource('om_service_A');
+  const h = await preparedMessage(sourceA, true);
+  await h.ledger.recordSendAccepted(h.pending.key, h.accepted);
+  const acceptedARow = (await h.ledger.get(h.pending.key))!;
+  const uncertainA = await h.ledger.markUncertain(h.pending.key, 'answer', 'reconcile', acceptedARow.revision);
+  await installAcceptedHome(h);
+
+  const { record: b, accepted: acceptedB } = await addAcceptedRow(h.ledger, 'om_service_B', 'service B');
+  const uncertainB = await h.ledger.markUncertain(b!.key, 'answer', 'reconcile', b!.revision);
+  const profile = await configureLiveServiceRegistry(h.accepted.session);
+  const originalRun = h.agent.run.bind(h.agent);
+  vi.spyOn(h.agent, 'run').mockImplementation(opts => {
+    const base = originalRun(opts);
+    const cp = opts.orcaCheckpoint;
+    if (cp?.mode !== 'resume') throw new Error('operator recovery must resume an accepted request');
+    if (cp.accepted.requestId === h.accepted.requestId) {
+      return Object.assign(base, { events: (async function* (): AsyncGenerator<AgentEvent> {
+        const verified = { text: 'service answer A', requestId: h.accepted.requestId,
+          orcaSessionId: h.accepted.orcaSessionId };
+        const home = await acquireOrcaHome(h.accepted.orcaSessionId, h.accepted.nonce, h.accepted);
+        await home.recordVerification(h.accepted, verified);
+        await cp.onVerified(verified);
+        await home.release();
+        yield { type: 'final_text', content: verified.text };
+        yield { type: 'done', terminationReason: 'normal' };
+      })() });
+    }
+    if (cp.accepted.requestId === acceptedB.requestId) {
+      return Object.assign(base, { events: (async function* (): AsyncGenerator<AgentEvent> {
+        yield { type: 'error', message: 'synthetic deferred original wait', terminationReason: 'timeout',
+          orcaDisposition: 'resume_wait' };
+      })() });
+    }
+    throw new Error('operator recovery selected an unrelated request');
+  });
+
+  const { dispatcher, reopened } = h.reopen();
+  await dispatcher.start();
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    expect(await runOrcaAnswerRecovery({ rootDir: tmp.root, profile, appId: 'cli_test',
+      sourceMessageId: sourceA.messageId, timeoutMs: 5000 })).toBe('recovered');
+    expect(await runOrcaAnswerRecovery({ rootDir: tmp.root, profile, appId: 'cli_test',
+      sourceMessageId: sourceA.messageId, timeoutMs: 5000 })).toBe('refused');
+    expect(await runOrcaAnswerRecovery({ rootDir: tmp.root, profile, appId: 'cli_test',
+      sourceMessageId: 'missing_service_source', timeoutMs: 5000 })).toBe('refused');
+    const homeB = await acquireOrcaHome(acceptedB.orcaSessionId, acceptedB.nonce);
+    await homeB.recordAcceptance(acceptedB);
+    await homeB.preserve();
+    expect(await runOrcaAnswerRecovery({ rootDir: tmp.root, profile, appId: 'cli_test',
+      sourceMessageId: 'om_service_B', timeoutMs: 5000 })).toBe('deferred');
+  } finally { output.mockRestore(); }
+
+  expect(await reopened.get(h.pending.key)).toMatchObject({ status: 'outbound_sent',
+    verifiedAnswer: { text: 'service answer A', requestId: h.accepted.requestId } });
+  expect(await reopened.get(b!.key)).toEqual(uncertainB);
+  expect(h.agent.runOptions.map(opts => opts.orcaCheckpoint?.mode)).toEqual(['resume', 'resume']);
+  expect(h.agent.runOptions.map(opts => opts.orcaCheckpoint?.mode === 'resume'
+    ? opts.orcaCheckpoint.accepted.requestId : undefined)).toEqual([h.accepted.requestId, acceptedB.requestId]);
+  expect(h.reply).toHaveBeenCalledTimes(1);
+  expect(h.reply.mock.calls[0]?.[0]).toMatchObject({ path: { message_id: sourceA.messageId },
+    data: { content: expect.stringContaining('service answer A') } });
+  await expect(acquireOrcaHome(acceptedB.orcaSessionId, randomUUID()))
+    .rejects.toMatchObject({ disposition: 'reconcile' });
 });
 
 it('recovers terminal cleanup after ledger persistence and runs a healthy adjacent B', async () => {

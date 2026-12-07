@@ -5,7 +5,7 @@ import { basename, dirname, join, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { writeFileAtomic } from '../../platform/atomic-write';
 import { canonicalizeJcs } from '../../session/jcs';
-import { isExclusiveTerminalProof, OrcaAskError, type OrcaAccepted, type OrcaPrepared, type OrcaTerminal, type OrcaVerified } from './checkpoint';
+import { isBodylessTerminalProof, isExclusiveTerminalProof, OrcaAskError, type OrcaAccepted, type OrcaPrepared, type OrcaTerminal, type OrcaVerified } from './checkpoint';
 import { validPrepared } from './prepared';
 import { isRequestId, validChatReceipt, validateOrcaSession } from './send';
 
@@ -204,9 +204,11 @@ function terminalBinding(dir: string, accepted: OrcaAccepted, proof: OrcaTermina
   return digest([basename(dir), accepted, proof, generation, pid]);
 }
 
-async function readTerminalProof(dir: string, accepted: OrcaAccepted, encoded: string): Promise<OrcaTerminal> {
+async function readTerminalProof(dir: string, accepted: OrcaAccepted, encoded: string,
+  authority: 'stop' | 'bodyless' = 'stop'): Promise<OrcaTerminal> {
   const { version, proof, generation, pid, binding } = JSON.parse(encoded);
-  if (version !== 1 || !isExclusiveTerminalProof(accepted, proof) || !Number.isSafeInteger(generation) || generation < 0 ||
+  const proofMatches = authority === 'stop' ? isExclusiveTerminalProof(accepted, proof) : isBodylessTerminalProof(accepted, proof);
+  if (version !== 1 || !proofMatches || !Number.isSafeInteger(generation) || generation < 0 ||
       !Number.isInteger(pid) || pid <= 0 || pid > 0x7fff_ffff ||
       binding !== terminalBinding(dir, accepted, proof, generation, pid)) throw unresolved();
   const owner = join(dir, 'owner-' + generation);
@@ -225,6 +227,22 @@ export async function recoverStoppedOrcaTerminal(accepted: OrcaAccepted): Promis
     const encoded = await optionalFile(join(lease.dir, 'stopped-terminal'));
     if (!encoded || /^[a-f0-9]{64}$/u.test(encoded)) return; // Legacy digests need the ledger proof.
     const proof = await readTerminalProof(lease.dir, accepted, encoded);
+    if (isDeepStrictEqual(lease, await inspectLeaseIdentity(paths))) return proof;
+  } catch { /* Missing or contradictory proof leaves the request fenced. */ }
+}
+
+/** Recover an exact own failure/refusal proof without granting answer-body authority. */
+export async function recoverBodylessOrcaTerminal(accepted: OrcaAccepted): Promise<OrcaTerminal | undefined> {
+  try {
+    if (!validPrepared(accepted) || accepted.session !== 'orca_session_id:' + accepted.orcaSessionId) return;
+    const paths = pathsFor(validateOrcaSession(accepted.session));
+    const lease = await inspectLeaseIdentity(paths);
+    await requireNonce(lease.dir, accepted.nonce);
+    await requireReceipt(paths, accepted, lease.dir);
+    const encoded = await optionalFile(join(lease.dir, 'home-terminal')) ??
+      await optionalFile(join(lease.dir, 'stopped-terminal'));
+    if (!encoded || /^[a-f0-9]{64}$/u.test(encoded)) return;
+    const proof = await readTerminalProof(lease.dir, accepted, encoded, 'bodyless');
     if (isDeepStrictEqual(lease, await inspectLeaseIdentity(paths))) return proof;
   } catch { /* Missing or contradictory proof leaves the request fenced. */ }
 }
@@ -314,6 +332,17 @@ export async function acquireOrcaHome(id: string, nonce: string, accepted?: Orca
       await writeFileAtomic(file, JSON.stringify({ version: 1, proof, generation, pid: process.pid,
         binding: terminalBinding(dir, a, proof, generation, process.pid) }));
     },
+    async recordBodylessTerminal(a: OrcaAccepted, proof: OrcaTerminal) {
+      if (a.orcaSessionId !== id || a.nonce !== nonce || !isBodylessTerminalProof(a, proof)) throw unresolved();
+      const file = join(dir, 'home-terminal');
+      const previous = await optionalFile(file);
+      if (previous !== undefined && previous !== digest([a, proof])) {
+        if (!isDeepStrictEqual(await readTerminalProof(dir, a, previous, 'bodyless'), proof)) throw unresolved();
+        return;
+      }
+      await writeFileAtomic(file, JSON.stringify({ version: 1, proof, generation, pid: process.pid,
+        binding: terminalBinding(dir, a, proof, generation, process.pid) }));
+    },
   };
 }
 
@@ -363,6 +392,16 @@ export async function releaseStoppedOrcaHome(a: OrcaAccepted, proof: OrcaTermina
     const encoded = await optionalFile(join(dir, 'stopped-terminal'));
     if (encoded === undefined || encoded !== digest([a, proof]) &&
         !isDeepStrictEqual(await readTerminalProof(dir, a, encoded), proof)) throw unresolved();
+  });
+}
+
+export async function releaseBodylessOrcaHome(a: OrcaAccepted, proof: OrcaTerminal): Promise<OrcaVerifiedRelease> {
+  if (!validPrepared(a) || !isBodylessTerminalProof(a, proof)) return 'unmatched';
+  return releaseStoppedLease(a, async (dir, paths) => {
+    await requireReceipt(paths, a, dir);
+    const encoded = await optionalFile(join(dir, 'home-terminal')) ?? await optionalFile(join(dir, 'stopped-terminal'));
+    if (encoded === undefined || encoded !== digest([a, proof]) &&
+        !isDeepStrictEqual(await readTerminalProof(dir, a, encoded, 'bodyless'), proof)) throw unresolved();
   });
 }
 

@@ -5,7 +5,6 @@ import type {
   RawMessageEvent,
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
-import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
@@ -65,7 +64,7 @@ import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
 import { PendingQueue } from './pending-queue';
 import { OrcaImDispatcher } from './orca-im-dispatcher';
-import { createOrcaMessageLedger, type OrcaLedgerSource } from './orca-ledger';
+import { createOrcaMessageLedger, orcaLedgerRootDir, type OrcaLedgerSource } from './orca-ledger';
 import { createOrcaSdkCache } from './orca-sdk-cache';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
@@ -293,10 +292,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   const appId = cfg.accounts.app.id;
   const orca = isOrca ? new OrcaImDispatcher({
     agent, channel, appId, session: controls.profileConfig.orca!.session,
-    ledger: createOrcaMessageLedger({ rootDir: join(
-      deps.appPaths?.rootDir ?? dirname(controls.configPath), 'orca-inbox',
-      createHash('sha256').update(appId).digest('hex'),
-    ) }),
+    ledger: createOrcaMessageLedger({ rootDir: orcaLedgerRootDir(deps.appPaths?.rootDir ?? dirname(controls.configPath), appId) }),
     allowed: source => !!source.senderId && imAccess(controls, source, channel.botIdentity?.openId).ok,
     allowedStop: source => {
       const bot = channel.botIdentity?.openId;

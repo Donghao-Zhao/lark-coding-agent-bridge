@@ -4,6 +4,7 @@ import { writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { OrcaAdapter } from '../../src/agent/orca/adapter';
+import { acquireOrcaHome } from '../../src/agent/orca/home-lock';
 import { OrcaImDispatcher } from '../../src/bot/orca-im-dispatcher';
 import { createOrcaMessageLedger, orcaLedgerKey } from '../../src/bot/orca-ledger';
 
@@ -18,12 +19,37 @@ function die(): never {
   process.kill(process.pid, 'SIGKILL');
   throw Error('expected process death');
 }
+if (mode === 'answer-home-proof-only') {
+  const record = await ledger.get(key);
+  if (!record?.accepted || !record.answerTerminal) throw Error('expected a durable answer terminal first');
+  const home = await acquireOrcaHome(record.accepted.orcaSessionId, record.accepted.nonce, record.accepted);
+  await home.recordStoppedTerminal(record.accepted, record.answerTerminal);
+  die();
+}
 const agent = new OrcaAdapter({ session, timeoutMs: 12000 });
 const channel = { rawClient: { im: { v1: { message: {
   async reply() { throw Error('unexpected child delivery'); },
 } } } } } as unknown as LarkChannel;
 if (mode === 'receipt') ledger.recordSendAccepted = async () => die();
 if (mode === 'terminal-proof') ledger.recordStoppedTerminal = async () => die();
+if (mode === 'bodyless-persist') {
+  const commit = ledger.recordBodylessTerminal;
+  ledger.recordBodylessTerminal = async (...args) => {
+    const record = await commit(...args);
+    if (record.record.bodylessTerminal) die();
+    return record;
+  };
+}
+if (mode === 'bodyless-release') ledger.settleBodylessHome = async () => die();
+if (mode === 'answer-terminal-before-home') {
+  const commit = ledger.recordAnswerUnverifiable;
+  ledger.recordAnswerUnverifiable = async (...args) => {
+    const result = await commit(...args);
+    if (result.record.answerTerminal) die();
+    return result;
+  };
+}
+if (mode === 'answer-terminal-after-home') ledger.settleAnswerHome = async () => die();
 if (mode === 'terminal-release') {
   const io = process.env.CP4_FAKE_ORCA_DIR;
   let paused = false;

@@ -64,7 +64,9 @@ async function main() {
   }
   if (verb !== 'read' || args[0] !== session) throw Error('wrong read target');
   let entries = historyNow();
+  const postWait = calls.some(x => x.verb === 'wait');
   const after = calls.at(-2)?.verb === 'wait';
+  if (postWait && scenario === 'read deadline') await new Promise(resolve => setTimeout(resolve, 500));
   if (after) {
     const { text } = own();
     const nonce = text.match(/\[bridge-reply ([a-f0-9-]+)\]/)?.[1] ?? 'missing';
@@ -92,6 +94,7 @@ async function main() {
       case 'tool after assistant': tail = [user, assistant, { kind: 'tool', name: 'shell', state: 'completed' }]; break;
       case 'too many tools': tail.splice(1, 0, ...Array.from({ length: 25 }, () => ({ kind: 'tool', name: 'shell', state: 'completed' }))); break;
       case 'too many distinct tools': tail.splice(1, 0, ...Array.from({ length: 9 }, (_, i) => ({ kind: 'tool', name: 'tool' + i, state: 'completed' }))); break;
+      case 'read deadline': assistant.shortened = true; break;
       case 'late B': tail.push(other, message('assistant', '[bridge-reply other]\nB\n[/bridge-reply other]')); break;
       case 'interposed': tail.splice(1, 0, other); break;
       case 'before own user': tail.unshift(other); break;

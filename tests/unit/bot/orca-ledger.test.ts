@@ -463,6 +463,26 @@ describe('local Orca message ledger', () => {
     expect(await openLedger().listRecoverable()).toEqual([oldRow]);
   });
 
+  it.each([
+    { status: 'done' as const, turn: 'own' as const, outcome: 'failure' as const },
+    { status: 'done' as const, turn: 'own' as const, outcome: 'cancellation' as const },
+    { status: 'refused' as const, reason: 'rejected_before_turn' as const },
+  ])('persists a bodyless exact request terminal for $status without creating an answer', async terminal => {
+    const accepted = await accept();
+    const before = (await openLedger().get(key))!;
+    const proof = { ...terminal, requestId: accepted.requestId, orcaSessionId: accepted.orcaSessionId,
+      runtimeId: accepted.runtimeId };
+    expect(await openLedger().recordBodylessTerminal(key, before.revision - 1, proof))
+      .toMatchObject({ applied: false, reason: 'revision_mismatch' });
+    const result = await openLedger().recordBodylessTerminal(key, before.revision, proof);
+    expect(result).toMatchObject({ applied: true, record: { status: 'failed_terminal', accepted,
+      bodylessTerminal: proof, terminalFailure: { phase: 'answer', reasonCode: 'terminal' } } });
+    expect(result.record.verifiedAnswer).toBeUndefined();
+    expect(await openLedger().listRecoverable()).toEqual([result.record]);
+    expect(await openLedger().settleBodylessHome(key, proof)).toMatchObject({ bodylessHomeSettled: true });
+    expect(await openLedger().listRecoverable()).toEqual([]);
+  });
+
   it('requires an outbound intent and a real reply ID, and fences every later attempt', async () => {
     await accept();
     await expect(openLedger().prepareOutbound(key)).rejects.toThrow();

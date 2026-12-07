@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { OrcaSendNotAdmitted, isRequestId, sendOrcaText, validChatReceipt, validateOrcaText } from './send';
 import { acquireOrcaHome, recoverStoppedOrcaTerminal } from './home-lock';
-import { hasOwnSuccessfulTurn, OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
+import { hasOwnSuccessfulTurn, isBodylessTerminalProof, OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
   type OrcaTerminal } from './checkpoint';
 import { frame, isRecord, readLimit, toolSummary, validPrepared, validEntry, validCompletedTool } from './prepared';
 
@@ -157,6 +157,21 @@ export async function askOrcaText(
       release = true;
       throw new OrcaAskError('Orca request ended without a bridge answer.', 'terminal');
     }
+    if (!hasOwnSuccessfulTurn(t)) {
+      if (isBodylessTerminalProof(a, t)) {
+        try {
+          persisted = await checkpoint?.onBodylessTerminal?.(t, () => lock.recordBodylessTerminal(a, t));
+        } catch {
+          throw new OrcaAskError('Could not persist bodyless Orca terminal evidence.', 'resume_wait');
+        }
+        if (persisted) {
+          release = true;
+          throw new OrcaAskError('Orca request ended without a bridge answer.', 'terminal');
+        }
+      }
+      release = false;
+      throw new OrcaAskError('Orca terminal result is not exclusive authority for this request.', 'reconcile');
+    }
   }
   async function finishAnswerUnverifiable(a: OrcaAccepted, t: OrcaTerminal) {
     let persisted: boolean | undefined;
@@ -238,7 +253,7 @@ export async function askOrcaText(
       }
     }
     if (answer === undefined) {
-      if (!signal?.aborted && performance.now() < deadline && accepted && proof && hasOwnSuccessfulTurn(proof)) {
+      if (!signal?.aborted && accepted && proof && hasOwnSuccessfulTurn(proof)) {
         await finishAnswerUnverifiable(accepted, proof);
       }
       throw verificationError instanceof Error ? verificationError : new Error('Orca answer verification failed.');

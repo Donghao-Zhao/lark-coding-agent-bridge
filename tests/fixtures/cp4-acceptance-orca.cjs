@@ -41,7 +41,7 @@ async function main() {
     const limit = Number(flag('limit'));
     record({ session, entries: entries.length });
     return ok({ kind: 'chat', source: 'chat', orcaSessionId, state: 'done',
-      limited: entries.length > limit, entries: entries.slice(-limit) });
+      limited: entries.length > limit || entries.some(entry => entry.shortened === true), entries: entries.slice(-limit) });
   }
   if (verb === 'send' && flag('id') === session && flag('text')) {
     const requestId = randomUUID();
@@ -76,7 +76,9 @@ async function main() {
       const nonce = prompt.match(/\[bridge-reply ([a-f0-9-]+)\]/)?.[1];
       const answer = prompt.includes('tokB') ? 'ACK-B' : 'ACK-A';
       const text = nonce ? `[bridge-reply ${nonce}]\n${answer}\n[/bridge-reply ${nonce}]` : answer;
-      entries.push({ kind: 'message', role: 'user', text: prompt }, { kind: 'message', role: 'assistant', text });
+      const assistant = { kind: 'message', role: 'assistant', text };
+      if (scenario === 'answer_unverifiable' && /tokA/u.test(prompt)) assistant.shortened = true;
+      entries.push({ kind: 'message', role: 'user', text: prompt }, assistant);
       write('history.json', entries);
     }
     return ok({ requestId, orcaSessionId, status: 'done', turn: 'own', outcome: 'success' });

@@ -1,6 +1,6 @@
 import type { LarkChannelOptions } from '@larksuite/channel';
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readFile, readlink, rename, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -11,9 +11,13 @@ import { recoverStoppedOrcaTerminal, releaseStoppedOrcaHome } from '../../../src
 import { startChannel, type BridgeChannel } from '../../../src/bot/channel';
 import * as ledgerModule from '../../../src/bot/orca-ledger';
 import { createOrcaMessageLedger, orcaLedgerKey, type OrcaAccepted } from '../../../src/bot/orca-ledger';
+import { orcaLedgerRootDir } from '../../../src/bot/orca-ledger';
 import type { Controls } from '../../../src/commands';
 import { resolveAppPaths } from '../../../src/config/app-paths';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
+import { createRootConfig, saveRootConfig } from '../../../src/config/profile-store';
+import { runOrcaAnswerRecovery } from '../../../src/cli/commands/orca-answer-recovery';
+import { register } from '../../../src/runtime/registry';
 import { createRuntimeAgent } from '../../../src/runtime/agent-runtime';
 import { canonicalizeJcs } from '../../../src/session/jcs';
 import { SessionStore } from '../../../src/session/store';
@@ -22,6 +26,8 @@ import { admin, allowed, appId, barrier, FeishuService, listed, message, offline
   readLines, unlisted } from '../../fixtures/cp4-working-reaction-channel';
 import { writeCp4OrcaAgent } from '../../helpers/cp4-orca-cli';
 import { createTmpProfile } from '../../helpers/tmp-profile';
+import { syntheticOrcaPreparation } from '../../helpers/orca-preparation';
+import { acquireOrcaHome } from '../../../src/agent/orca/home-lock';
 
 const { createLarkChannel } = vi.hoisted(() => ({ createLarkChannel: vi.fn() }));
 vi.mock('@larksuite/channel', async original => ({
@@ -45,7 +51,7 @@ function marker(name: string) { return join(tmp.profile, name); }
 function hold(name: string) { return writeFile(marker(name), ''); }
 function release(name: string) { return rm(marker(name), { force: true }); }
 function calls() {
-  return readLines<{ verb: string; timedOut?: boolean; invalid?: boolean; prompt?: string; session?: string }>(marker('calls.jsonl'));
+  return readLines<{ verb: string; timedOut?: boolean; invalid?: boolean; prompt?: string; session?: string; requestId?: string }>(marker('calls.jsonl'));
 }
 function row(id: string) { return ledger.get(orcaLedgerKey(appId, id)); }
 function scenario(name: string) { vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', name); }
@@ -171,6 +177,223 @@ function crashWorker(mode: string) {
 }
 
 describe('request-scoped /stop through SDK 0.6.1 events', () => {
+  it.each([
+    { name: 'own failure', code: 0, terminal: { status: 'done', turn: 'own', outcome: 'failure' } },
+    { name: 'own cancellation', code: 0, terminal: { status: 'done', turn: 'own', outcome: 'cancellation' } },
+    { name: 'pre-turn refusal', code: 1, terminal: { status: 'refused', reason: 'rejected_before_turn' } },
+  ])('persists $name bodylessly and releases only A after terminal-proof SIGKILL', async ({ code, terminal }) => {
+    await seedQuestionPair();
+    await hold('hold-wait-tokA');
+    const exited = crashWorker('bodyless-persist');
+    try {
+      await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+      const a = (await row('om_a'))!.accepted!;
+      await overrideWait(a, code, terminal);
+      await release('hold-wait-tokA');
+      expect(await exited).toMatchObject({ signal: 'SIGKILL', killed: false });
+      expect((await row('om_a'))?.bodylessTerminal).toMatchObject({ ...terminal,
+        requestId: a.requestId, orcaSessionId: a.orcaSessionId, runtimeId: a.runtimeId });
+      expect((await row('om_a'))?.status).toBe('failed_terminal');
+      await expect(readlink(leaseLink())).resolves.toBeTruthy();
+      expect(replyText('om_a')).toEqual([]);
+
+      await open();
+      await sent('om_b', 'B');
+      expect((await row('om_a'))?.bodylessHomeSettled).toBe(true);
+      expect(waitCalls(a.requestId)).toHaveLength(1);
+      expect(sentRequests()).toHaveLength(2);
+      checkBodies('om_b');
+    } finally {
+      await release('hold-wait-tokA');
+      await exited;
+    }
+  }, 16000);
+
+  it('settles a bodyless A after SIGKILL following its exact Home release and advances B', async () => {
+    await seedQuestionPair();
+    await hold('hold-wait-tokA');
+    const exited = crashWorker('bodyless-release');
+    try {
+      await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+      const a = (await row('om_a'))!.accepted!;
+      await overrideWait(a, 0, { status: 'done', turn: 'own', outcome: 'failure' });
+      await release('hold-wait-tokA');
+      expect(await exited).toMatchObject({ signal: 'SIGKILL', killed: false });
+      expect((await row('om_a'))?.bodylessTerminal).toMatchObject({ requestId: a.requestId,
+        orcaSessionId: a.orcaSessionId, runtimeId: a.runtimeId, status: 'done', turn: 'own', outcome: 'failure' });
+      await expect(readlink(leaseLink())).rejects.toMatchObject({ code: 'ENOENT' });
+
+      await open();
+      await sent('om_b', 'B');
+      expect((await row('om_a'))?.bodylessHomeSettled).toBe(true);
+      expect(waitCalls(a.requestId)).toHaveLength(1);
+      expect(sentRequests()).toHaveLength(2);
+      checkBodies('om_b');
+    } finally {
+      await release('hold-wait-tokA');
+      await exited;
+    }
+  }, 16000);
+
+  it('recovers one accepted row through the real running profile service control command', async () => {
+    const h = await open(1500);
+    const paths = resolveAppPaths({ profile: 'gate6b' });
+    await saveRootConfig(createRootConfig('gate6b', h.cfg), paths.configFile);
+    await register({ appId, tenant: 'feishu', profileName: 'gate6b', agentKind: 'orca',
+      configPath: paths.configFile, version: 'synthetic', registryFile: paths.userRegistryFile });
+
+    const id = 'om_service_recovery';
+    const chatId = 'oc_dm_' + allowed;
+    const original = { appId, chatId, chatType: 'p2p' as const, senderOpenId: allowed, senderType: 'user' as const };
+    const { record } = await ledger.recordInbound({ source: { appId, messageId: id, replyToMessageId: id,
+      chatId, chatType: 'p2p', senderId: allowed, senderIdType: 'open_id', original },
+    scopeId: chatId, inboundText: 'tokA', orcaSessionId: session.slice('orca_session_id:'.length) });
+    const prepared = syntheticOrcaPreparation(record.dispatchToken, session, record.inboundText);
+    prepared.runtimeId = 'cp4-local-runtime';
+    await ledger.prepareSend(record.key, prepared);
+    const accepted = { ...prepared, requestId: randomUUID(), orcaSessionId: session.slice('orca_session_id:'.length),
+      delivery: 'admitted_submitted' as const };
+    await ledger.recordSendAccepted(record.key, accepted);
+    const acceptedRow = (await ledger.get(record.key))!;
+    await ledger.markUncertain(record.key, 'answer', 'reconcile', acceptedRow.revision);
+    const home = await acquireOrcaHome(accepted.orcaSessionId, accepted.nonce);
+    await home.recordAcceptance(accepted);
+    await home.preserve();
+    await writeFile(marker('receipts.json'), JSON.stringify({ [accepted.requestId]: { requestId: accepted.requestId,
+      prompt: accepted.prompt } }));
+    const priorSend = { verb: 'send', session, requestId: accepted.requestId, prompt: accepted.prompt };
+    await writeFile(marker('calls.jsonl'), JSON.stringify(priorSend) + '\n');
+    expect(JSON.parse(await readFile(marker('receipts.json'), 'utf8'))[accepted.requestId]).toEqual({
+      requestId: accepted.requestId, prompt: accepted.prompt,
+    });
+
+    const output = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const outcome = await runOrcaAnswerRecovery({ profile: 'gate6b', appId, sourceMessageId: id, timeoutMs: 5000 });
+      expect(calls().filter(call => call.invalid)).toEqual([]);
+      expect(outcome)
+        .toBe('recovered');
+      expect(await runOrcaAnswerRecovery({ profile: 'gate6b', appId, sourceMessageId: id, timeoutMs: 5000 }))
+        .toBe('refused');
+    } finally { output.mockRestore(); }
+
+    expect((await row(id))?.status).toBe('outbound_sent');
+    expect((await row(id))?.verifiedAnswer).toMatchObject({ requestId: accepted.requestId });
+    expect(calls().filter(call => call.verb === 'send')).toEqual([priorSend]);
+    expect(calls().filter(call => call.verb === 'wait').map(call => call.requestId)).toEqual([accepted.requestId]);
+    expect(service.events('reply', id)).toHaveLength(1);
+    expect(service.events('reply', id)[0]?.request?.path.message_id).toBe(id);
+    expect(service.events('reply', id)[0]?.request?.data.uuid).toBe(record.dispatchToken);
+    expect(replyText(id)).toEqual(['ACK-A']);
+
+    const idB = 'om_service_recovery_B';
+    const sourceB = { appId, messageId: idB, replyToMessageId: idB, chatId, chatType: 'p2p' as const,
+      senderId: allowed, senderIdType: 'open_id' as const, original };
+    const { record: receivedB } = await ledger.recordInbound({ source: sourceB, scopeId: chatId,
+      inboundText: 'tokB', orcaSessionId: session.slice('orca_session_id:'.length) });
+    const preparedB = syntheticOrcaPreparation(receivedB.dispatchToken, session, receivedB.inboundText);
+    preparedB.runtimeId = 'cp4-local-runtime';
+    preparedB.baseline = { entries: JSON.parse(await readFile(marker('history.json'), 'utf8')), limited: false };
+    await ledger.prepareSend(receivedB.key, preparedB);
+    const acceptedB = { ...preparedB, requestId: randomUUID(), orcaSessionId: session.slice('orca_session_id:'.length),
+      delivery: 'admitted_submitted' as const };
+    await ledger.recordSendAccepted(receivedB.key, acceptedB);
+    const beforeUncertainB = (await ledger.get(receivedB.key))!;
+    await ledger.markUncertain(receivedB.key, 'answer', 'reconcile', beforeUncertainB.revision);
+    const homeB = await acquireOrcaHome(acceptedB.orcaSessionId, acceptedB.nonce);
+    await homeB.recordAcceptance(acceptedB);
+    await homeB.preserve();
+    const receiptMap = JSON.parse(await readFile(marker('receipts.json'), 'utf8'));
+    receiptMap[acceptedB.requestId] = { requestId: acceptedB.requestId, prompt: acceptedB.prompt };
+    await writeFile(marker('receipts.json'), JSON.stringify(receiptMap));
+
+    scenario('timeout_until_resume');
+    expect(await runOrcaAnswerRecovery({ profile: 'gate6b', appId, sourceMessageId: idB, timeoutMs: 5000 }))
+      .toBe('deferred');
+    expect((await row(idB))?.status).toBe('uncertain');
+    expect(replyText(idB)).toEqual([]);
+    scenario('normal');
+    expect(await runOrcaAnswerRecovery({ profile: 'gate6b', appId, sourceMessageId: idB, timeoutMs: 5000 }))
+      .toBe('recovered');
+    expect((await row(idB))?.status).toBe('outbound_sent');
+    expect(waitCalls(acceptedB.requestId).length).toBeGreaterThan(1);
+    expect(waitCalls(acceptedB.requestId).every(call => call.requestId === acceptedB.requestId)).toBe(true);
+    expect(calls().filter(call => call.verb === 'send')).toEqual([priorSend]);
+    expect(replyText(idB)).toEqual(['ACK-B']);
+  });
+
+  it.each(['answer-terminal-before-home', 'answer-terminal-after-home'] as const)(
+    'finishes answer-unverifiable A cleanup after SIGKILL at %s, then lets B reply once', async mode => {
+      scenario('answer_unverifiable');
+      await seedQuestionPair();
+      await hold('hold-wait-tokA');
+      const exited = crashWorker(mode);
+      try {
+        await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+        const a = (await row('om_a'))!.accepted!;
+        await release('hold-wait-tokA');
+        expect(await exited).toMatchObject({ signal: 'SIGKILL', killed: false });
+        const failed = (await row('om_a'))!;
+        expect(failed).toMatchObject({ status: 'failed_terminal', terminalFailure: {
+          phase: 'answer', reasonCode: 'answer_unverifiable' }, answerTerminal: {
+          requestId: a.requestId, orcaSessionId: a.orcaSessionId, runtimeId: a.runtimeId,
+          status: 'done', turn: 'own', outcome: 'success' } });
+        expect(failed.verifiedAnswer).toBeUndefined();
+        expect(replyText('om_a')).toEqual([]);
+        if (mode === 'answer-terminal-before-home') await expect(readlink(leaseLink())).resolves.toBeTruthy();
+        else await expect(readlink(leaseLink())).rejects.toMatchObject({ code: 'ENOENT' });
+
+        await open();
+        await sent('om_b', 'B');
+        expect((await row('om_a'))?.answerHomeSettled).toBe(true);
+        expect((await row('om_b'))?.status).toBe('outbound_sent');
+        expect(waitCalls(a.requestId)).toHaveLength(1);
+        expect(sentRequests().filter(call => call.prompt?.includes('tokA'))).toHaveLength(1);
+        expect(replyText('om_a')).toEqual([]);
+        expect(replyText('om_b')).toEqual(['ACK-B']);
+      } finally {
+        await release('hold-wait-tokA');
+        await exited;
+      }
+    }, 16000);
+
+  it('releases the exact A lease after SIGKILL with its terminal proof persisted but lock still held', async () => {
+    await seedQuestionPair();
+    const before = (await row('om_a'))!;
+    const prepared = syntheticOrcaPreparation(before.dispatchToken, session, before.inboundText);
+    prepared.runtimeId = 'cp4-local-runtime';
+    await ledger.prepareSend(before.key, prepared);
+    const accepted = { ...prepared, requestId: randomUUID(), orcaSessionId: session.slice('orca_session_id:'.length),
+      delivery: 'admitted_submitted' as const };
+    await ledger.recordSendAccepted(before.key, accepted);
+    const acceptedRow = (await row('om_a'))!;
+    const proof = { status: 'done' as const, turn: 'own' as const, outcome: 'success' as const,
+      requestId: accepted.requestId, orcaSessionId: accepted.orcaSessionId, runtimeId: accepted.runtimeId };
+    expect((await ledger.recordAnswerUnverifiable(before.key, acceptedRow.revision, proof)).applied).toBe(true);
+    const home = await acquireOrcaHome(accepted.orcaSessionId, accepted.nonce);
+    await home.recordAcceptance(accepted);
+    await home.preserve();
+
+    const exited = crashWorker('answer-home-proof-only');
+    try {
+      expect(await exited).toMatchObject({ signal: 'SIGKILL', killed: false });
+      const lease = await readlink(leaseLink());
+      const proofFile = JSON.parse(await readFile(join(lease, 'stopped-terminal'), 'utf8'));
+      expect(proofFile.proof).toEqual(proof);
+      expect(await row('om_a')).toMatchObject({ terminalFailure: { reasonCode: 'answer_unverifiable' }, answerTerminal: proof });
+      expect((await row('om_a'))?.answerHomeSettled).toBeUndefined();
+      expect(replyText('om_a')).toEqual([]);
+
+      await open();
+      await sent('om_b', 'B');
+      expect((await row('om_a'))?.answerHomeSettled).toBe(true);
+      expect(waitCalls(accepted.requestId)).toHaveLength(0);
+      expect(calls().filter(call => call.verb === 'send')).toHaveLength(1);
+      expect(replyText('om_a')).toEqual([]);
+      expect(replyText('om_b')).toEqual(['ACK-B']);
+    } finally { await exited; }
+  }, 16000);
+
   it('recovers a stopped request only after its exact own-success proof, without resending A', async () => {
     await seedQuestionPair();
     await hold('hold-wait-tokA');
@@ -808,7 +1031,11 @@ describe('Gate 6B source-message Typing', { timeout: 40000 }, () => {
       expectAdds(id);
       const foreign = service.seed(id);
       await h.inject(message(id));
-      await vi.waitFor(async () => expect((await row(id))?.status).toBe('uncertain'), poll);
+      await vi.waitFor(async () => expect((await row(id))?.status)
+        .toBe(name.startsWith('18') ? 'failed_terminal' : 'uncertain'), poll);
+      if (name.startsWith('18')) expect((await row(id))?.bodylessTerminal).toMatchObject({
+        status: 'refused', reason: 'rejected_before_turn',
+      });
       await cleaned(id, { reply: false });
       await h.inject(message(id));
       await stop();

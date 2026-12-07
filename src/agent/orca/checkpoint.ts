@@ -1,5 +1,6 @@
 export {
-  inspectPreparedOrcaHome, recoverOrcaHomeAcceptance, recoverStoppedOrcaTerminal, releaseStoppedOrcaHome, releaseUnstartedOrcaHome,
+  inspectPreparedOrcaHome, recoverBodylessOrcaTerminal, recoverOrcaHomeAcceptance, recoverStoppedOrcaTerminal,
+  releaseBodylessOrcaHome, releaseStoppedOrcaHome, releaseUnstartedOrcaHome,
   releaseVerifiedOrcaHome, type OrcaPreparedOwner, type OrcaVerifiedRelease,
 } from './home-lock';
 
@@ -50,6 +51,12 @@ export function isExclusiveTerminalProof(accepted: OrcaAccepted, value: unknown)
   return matchesOrcaTerminal(accepted, value) && hasOwnSuccessfulTurn(value);
 }
 
+export function isBodylessTerminalProof(accepted: OrcaAccepted, value: unknown): value is OrcaTerminal {
+  if (!matchesOrcaTerminal(accepted, value)) return false;
+  if (value.status === 'refused') return true;
+  return value.turn === 'own' && (value.outcome === 'failure' || value.outcome === 'cancellation');
+}
+
 export function matchesOrcaTerminal(a: OrcaAccepted, value: unknown): value is OrcaTerminal {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const t = value as Record<string, unknown>;
@@ -78,6 +85,9 @@ export type OrcaRunCheckpoint = (
   // durable terminal path. The ledger records the request proof before this
   // callback writes the same proof into the exact Home lease.
   onAnswerUnverifiable?(proof: OrcaTerminal, persistHomeProof: () => Promise<void>): Promise<boolean>;
+  // An exact own failure/cancellation/refusal is terminal for Home cleanup but
+  // never owns a Feishu answer body.
+  onBodylessTerminal?(proof: OrcaTerminal, persistHomeProof: () => Promise<void>): Promise<boolean>;
 };
 
 export type OrcaDisposition = 'target_busy' | 'not_sent' | 'resume_wait' | 'reconcile' | 'terminal';

@@ -32,7 +32,7 @@ if (mode === 'cleanup') {
   process.exit(0);
 }
 const config = createDefaultProfileConfig({ agentKind: 'orca',
-  orca: { session: target!, timeoutMs: phase === 'deadline' ? 800 : 15_000 },
+  orca: { session: target!, timeoutMs: phase === 'deadline' ? 800 : phase === 'read-deadline' ? 1800 : 15_000 },
   accounts: { app: { id: 'fixture-app', secret: 'synthetic', tenant: 'feishu' } } });
 const agent = createRuntimeAgent(config, { profileDir: process.env.LARK_CHANNEL_HOME! });
 if (agent.id !== 'orca') throw new Error('wrong adapter');

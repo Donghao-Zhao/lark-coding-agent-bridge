@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { hasOwnSuccessfulTurn, isExclusiveTerminalProof, matchesOrcaTerminal, type OrcaTerminal } from '../agent/orca/checkpoint';
+import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof, matchesOrcaTerminal, type OrcaTerminal } from '../agent/orca/checkpoint';
 import { validateOrcaText } from '../agent/orca/send';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
@@ -113,6 +113,9 @@ export interface OrcaLedgerRecord {
   /** Own successful wait proof paired with a definitive answer-unverifiable failure. */
   answerTerminal?: OrcaTerminal;
   answerHomeSettled?: true;
+  /** Exact own failure/refusal proof; it cannot authorize an answer body. */
+  bodylessTerminal?: OrcaTerminal;
+  bodylessHomeSettled?: true;
   stopCommand?: { targetKey?: string; ack?: StopAck };
 }
 
@@ -166,6 +169,8 @@ export interface OrcaMessageLedger {
   recordRunOutcome(key: string, expectedRevision: number, outcome: OrcaRunOutcome): Promise<OrcaRunOutcomeResult>;
   recordAnswerUnverifiable(key: string, expectedRevision: number, proof: OrcaTerminal): Promise<OrcaAnswerTerminalResult>;
   settleAnswerHome(key: string, proof: OrcaTerminal): Promise<OrcaLedgerRecord>;
+  recordBodylessTerminal(key: string, expectedRevision: number, proof: OrcaTerminal): Promise<OrcaAnswerTerminalResult>;
+  settleBodylessHome(key: string, proof: OrcaTerminal): Promise<OrcaLedgerRecord>;
   resolveSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
   resolveVerifiedAnswer(key: string, answer: Answer): Promise<OrcaLedgerRecord>;
   resolveOutboundSent(key: string, feishuMessageId: string): Promise<OrcaLedgerRecord>;
@@ -230,6 +235,11 @@ function reason(value: unknown): string {
 export function orcaLedgerKey(appId: string, sourceMessageId: string): string {
   requireThat(id(appId) && id(sourceMessageId), 'invalid_input');
   return appId + '\0' + sourceMessageId;
+}
+
+export function orcaLedgerRootDir(rootDir: string, appId: string): string {
+  requireThat(id(rootDir) && id(appId), 'invalid_input');
+  return join(rootDir, 'orca-inbox', hash(appId));
 }
 
 function validSource(s: OrcaLedgerSource): boolean {
@@ -431,8 +441,13 @@ function validateRecord(r: OrcaLedgerRecord): void {
     if (f.reasonCode === 'answer_unverifiable') {
       check(f.phase === 'answer' && r.accepted && r.answerTerminal &&
         matchesOrcaTerminal(r.accepted, r.answerTerminal) && hasOwnSuccessfulTurn(r.answerTerminal) &&
-        !r.verifiedAnswer && !r.stoppedTerminal && !r.outboundClaim && !r.sentReply);
-    } else check(r.answerTerminal === undefined && r.answerHomeSettled === undefined);
+        !r.verifiedAnswer && !r.stoppedTerminal && !r.bodylessTerminal && !r.outboundClaim && !r.sentReply);
+    } else if (r.bodylessTerminal !== undefined) {
+      check(f.phase === 'answer' && f.reasonCode === 'terminal' && r.accepted &&
+        isBodylessTerminalProof(r.accepted, r.bodylessTerminal) && !r.verifiedAnswer &&
+        (!r.stoppedTerminal || equal(r.stoppedTerminal, r.bodylessTerminal)) &&
+        !r.answerTerminal && !r.outboundClaim && !r.sentReply);
+    } else check(r.answerTerminal === undefined && r.answerHomeSettled === undefined && r.bodylessHomeSettled === undefined);
     // A policy denial can be committed before a claim exists.
     minRevision += f.phase === 'outbound' && f.reasonCode !== 'authorization_denied' ? 2 : 1;
   } else {
@@ -446,7 +461,10 @@ function validateRecord(r: OrcaLedgerRecord): void {
   }
   check(r.answerTerminal === undefined || r.terminalFailure?.reasonCode === 'answer_unverifiable');
   check(r.answerHomeSettled === undefined || r.answerHomeSettled === true && r.answerTerminal);
+  check(r.bodylessTerminal === undefined || r.terminalFailure?.reasonCode === 'terminal');
+  check(r.bodylessHomeSettled === undefined || r.bodylessHomeSettled === true && r.bodylessTerminal);
   if (r.answerHomeSettled) minRevision++;
+  if (r.bodylessHomeSettled) minRevision++;
   check(r.revision >= minRevision);
 }
 
@@ -882,6 +900,47 @@ export function createOrcaMessageLedger(options: {
         hasOwnSuccessfulTurn(proof), 'conflict');
       return r.answerHomeSettled ? r : change(r, at, { answerHomeSettled: true });
     }),
+    async recordBodylessTerminal(key, expectedRevision, proof) {
+      let rejection: AnswerTerminalRejection | undefined;
+      const record = await update(key, (r, at) => {
+        if (expectedRevision !== r.revision) { rejection = 'revision_mismatch'; return r; }
+        const confirmed = r.uncertainty?.lastConfirmedStatus ?? r.status;
+        if (r.accepted && r.stoppedTerminal && equal(r.stoppedTerminal, proof) &&
+            isBodylessTerminalProof(r.accepted, proof) && !r.verifiedAnswer && !r.answerTerminal &&
+            (r.status === 'send_accepted' || r.status === 'uncertain' && r.uncertainty?.phase === 'answer')) {
+          const failure: Failure = { phase: 'answer', reasonCode: 'terminal', at };
+          return change(r, at, { status: 'failed_terminal', terminalFailure: failure, nextRetryAt: undefined,
+            uncertainty: undefined, lastOutcome: { ...failure, kind: 'terminal' }, bodylessTerminal: proof,
+            bodylessHomeSettled: undefined });
+        }
+        if (r.status === 'failed_terminal' && r.terminalFailure?.phase === 'answer' &&
+            r.terminalFailure.reasonCode === 'terminal' && r.accepted &&
+            isBodylessTerminalProof(r.accepted, proof) && equal(r.stoppedTerminal, proof)) {
+          return r.bodylessTerminal ? equal(r.bodylessTerminal, proof) ? r : (rejection = 'invalid_state', r)
+            : change(r, at, { bodylessTerminal: proof, bodylessHomeSettled: undefined });
+        }
+        if (r.status === 'failed_terminal' && r.terminalFailure?.reasonCode === 'terminal' &&
+            equal(r.bodylessTerminal, proof)) return r;
+        if (!r.accepted || r.verifiedAnswer || r.stoppedTerminal || r.answerTerminal ||
+            confirmed !== 'send_accepted' || phaseFor(confirmed) !== 'answer' ||
+            !(r.status === 'send_accepted' || r.status === 'uncertain' && r.uncertainty?.phase === 'answer') ||
+            r.stoppedTerminal !== undefined ||
+            !isBodylessTerminalProof(r.accepted, proof)) {
+          rejection = 'invalid_state';
+          return r;
+        }
+        const failure: Failure = { phase: 'answer', reasonCode: 'terminal', at };
+        return change(r, at, { status: 'failed_terminal', terminalFailure: failure, nextRetryAt: undefined,
+          uncertainty: undefined, lastOutcome: { ...failure, kind: 'terminal' }, bodylessTerminal: proof,
+          bodylessHomeSettled: undefined });
+      });
+      return rejection ? { applied: false, reason: rejection, record } : { applied: true, record };
+    },
+    settleBodylessHome: (key, proof) => update(key, (r, at) => {
+      requireThat(r.status === 'failed_terminal' && r.bodylessTerminal && r.accepted &&
+        equal(r.bodylessTerminal, proof) && isBodylessTerminalProof(r.accepted, proof), 'conflict');
+      return r.bodylessHomeSettled ? r : change(r, at, { bodylessHomeSettled: true });
+    }),
     resolveOutboundSent: (key, messageId) => withKeyLock(ownerFile(key), busyError,
       () => update(key, (r, at) => delivered(r, at, messageId))),
     // This owner spans only reaction I/O. Never let a reaction write advance the
@@ -981,7 +1040,10 @@ export function createOrcaMessageLedger(options: {
     listRecoverable: () => safe(async () => (await readForRecovery())
       .filter(r => !r.stopCommand && !r.stopHomeSettled && r.status !== 'outbound_sent' &&
         (r.status !== 'failed_terminal' || r.prepared && stoppedBeforeAdmission(r) ||
-          r.terminalFailure?.reasonCode === 'answer_unverifiable' && !r.answerHomeSettled))
+          r.terminalFailure?.reasonCode === 'answer_unverifiable' && !r.answerHomeSettled ||
+          r.bodylessTerminal && !r.bodylessHomeSettled ||
+          r.terminalFailure?.reasonCode === 'terminal' && r.accepted && r.stoppedTerminal &&
+          isBodylessTerminalProof(r.accepted, r.stoppedTerminal) && !r.bodylessHomeSettled))
       .sort((a, b) => a.createdAt - b.createdAt || (a.key < b.key ? -1 : Number(a.key > b.key)))),
   };
 }
