@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { matchesOrcaTerminal, type OrcaTerminal } from '../agent/orca/checkpoint';
+import { hasOwnSuccessfulTurn, matchesOrcaTerminal, type OrcaTerminal } from '../agent/orca/checkpoint';
 import { validateOrcaText } from '../agent/orca/send';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
@@ -108,6 +108,7 @@ export interface OrcaLedgerRecord {
   typing?: OrcaTypingState;
   stopRequestedBy?: string;
   stopHomeSettled?: true;
+  /** Accepted terminal evidence used to retire Home without an answer. Retains the original field name. */
   stoppedTerminal?: OrcaTerminal;
   stopCommand?: { targetKey?: string; ack?: StopAck };
 }
@@ -341,7 +342,8 @@ function validateRecord(r: OrcaLedgerRecord): void {
   check(r.sendGate === undefined || r.prepared && (r.sendGate === 'started' || r.sendGate === 'prepared' && !r.accepted));
   check(r.sendNotAdmitted === undefined || r.sendNotAdmitted === true && r.prepared && r.sendGate &&
     !r.accepted && (r.status === 'send_prepared' || stoppedBeforeAdmission(r)));
-  check(r.stoppedTerminal === undefined || r.stopRequestedBy && r.accepted && matchesOrcaTerminal(r.accepted, r.stoppedTerminal));
+  check(r.stoppedTerminal === undefined || r.accepted && matchesOrcaTerminal(r.accepted, r.stoppedTerminal) &&
+    (r.stopRequestedBy || !hasOwnSuccessfulTurn(r.stoppedTerminal)));
   check(r.stopHomeSettled === undefined || r.stopHomeSettled === true && r.stopRequestedBy && !r.outboundClaim &&
     (stoppedBeforeAdmission(r) || r.verifiedAnswer));
   if (r.stopCommand) {
@@ -459,7 +461,7 @@ type Snapshot = { version: 1 | 2; records: OrcaLedgerRecord[] };
 // Old dispatchers interpret a settled /stop row as an ordinary received slash
 // command. Keep the format fence even after all stop work has settled.
 function needsFormatFence(records: OrcaLedgerRecord[]) {
-  return records.some(r => r.stopCommand || r.sendNotAdmitted);
+  return records.some(r => r.stopCommand || r.sendNotAdmitted || r.stoppedTerminal);
 }
 
 async function writeSnapshot(file: string, version: Snapshot['version'], records: OrcaLedgerRecord[]) {
@@ -702,8 +704,8 @@ export function createOrcaMessageLedger(options: {
         requireThat(r.verifiedAnswer.text === a.text, 'conflict');
         return r;
       }
-      requireThat(reconcile ? r.uncertainty?.lastConfirmedStatus === 'send_accepted'
-        : r.status === 'send_accepted', 'invalid_state');
+      requireThat(!r.stoppedTerminal && (reconcile ? r.uncertainty?.lastConfirmedStatus === 'send_accepted'
+        : r.status === 'send_accepted'), 'invalid_state');
       return change(r, at, { status: 'answer_verified', uncertainty: undefined, lastOutcome: undefined,
         verifiedAnswer: { text: a.text, requestId: a.requestId, orcaSessionId: a.orcaSessionId, verifiedAt: at } });
     });
@@ -799,7 +801,7 @@ export function createOrcaMessageLedger(options: {
       }),
     markUncertain: (key, phase, reasonCode, expectedRevision) => update(key, async (r, at) => {
       requireThat(integer(expectedRevision) && expectedRevision > 0, 'invalid_input');
-      if (r.revision !== expectedRevision) return r;
+      if (r.revision !== expectedRevision || r.stoppedTerminal) return r;
       if (phase === 'outbound') {
         // Claim acquisition and release use this same snapshot lock. Ownership cannot
         // change between this read and the uncertainty write.
@@ -817,7 +819,7 @@ export function createOrcaMessageLedger(options: {
           const confirmed = r.uncertainty?.lastConfirmedStatus ?? r.status;
           if (confirmed !== 'uncertain' && (outcome.phase === 'send' || outcome.phase === 'answer') &&
               phaseFor(confirmed) === outcome.phase) {
-            return terminal(r, at, outcome.phase, reason(outcome.reasonCode));
+            return terminal(r, at, outcome.phase, r.stoppedTerminal && r.stopRequestedBy ? 'stopped' : reason(outcome.reasonCode));
           }
           rejection = 'invalid_state';
         } else if (r.status === 'send_prepared' && outcome.phase === 'send' &&
@@ -919,11 +921,15 @@ export function createOrcaMessageLedger(options: {
       return change(r, at, { stopCommand: { ...command,
         ack: { ...ack, ...(replyId ? { state: 'sent', replyId } : { state: 'unknown' }) } } });
     }),
-    recordStoppedTerminal: (key, proof) => update(key, (r) => {
+    recordStoppedTerminal: (key, proof) => update(key, (r, at) => {
       requireThat(r.accepted && matchesOrcaTerminal(r.accepted, proof), 'conflict');
-      if (r.stoppedTerminal) requireThat(equal(r.stoppedTerminal, proof), 'conflict');
-      if (!r.stopRequestedBy || r.stoppedTerminal) return r;
-      return { ...r, stoppedTerminal: proof };
+      if (r.stoppedTerminal) {
+        requireThat(equal(r.stoppedTerminal, proof), 'conflict');
+        return r;
+      }
+      requireThat((r.status === 'send_accepted' || r.uncertainty?.phase === 'answer') &&
+        (r.stopRequestedBy || !hasOwnSuccessfulTurn(proof)), 'invalid_state');
+      return change(r, at, { stoppedTerminal: proof });
     }),
     settleStoppedHome: key => update(key, r => r.stopHomeSettled || r.outboundClaim || r.sentReply
       ? r : { ...r, stopHomeSettled: true }),

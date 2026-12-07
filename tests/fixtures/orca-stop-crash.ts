@@ -12,6 +12,7 @@ if (!root || !mode || !appId || !session) throw Error('missing crash fixture arg
 if (!process.env.CP4_FAKE_ORCA_DIR) throw Error('missing synthetic Orca directory');
 process.chdir(dirname(process.env.CP4_FAKE_ORCA_DIR));
 const ledger = createOrcaMessageLedger({ rootDir: root });
+const read = ledger.get;
 const key = orcaLedgerKey(appId, 'om_a');
 function die(): never {
   process.kill(process.pid, 'SIGKILL');
@@ -23,6 +24,25 @@ const channel = { rawClient: { im: { v1: { message: {
 } } } } } as unknown as LarkChannel;
 if (mode === 'receipt') ledger.recordSendAccepted = async () => die();
 if (mode === 'terminal-proof') ledger.recordStoppedTerminal = async () => die();
+if (mode === 'terminal-release') {
+  const io = process.env.CP4_FAKE_ORCA_DIR;
+  let paused = false;
+  ledger.get = async target => {
+    const snapshot = await read(target);
+    if (!paused && target === key && snapshot?.accepted && !snapshot.stopRequestedBy &&
+        existsSync(join(io, 'terminal-wire-returned'))) {
+      paused = true;
+      await writeFile(join(io, 'after-terminal-read'), 'paused');
+      while (!existsSync(join(io, 'terminal-return'))) await delay(20);
+    }
+    return snapshot;
+  };
+  const outcome = ledger.recordRunOutcome;
+  ledger.recordRunOutcome = async (...args) => {
+    if (args[0] === key && args[2].kind === 'terminal' && args[2].phase === 'answer') die();
+    return outcome(...args);
+  };
+}
 if (mode === 'refusal-proof') {
   const commit = ledger.recordSendNotAdmitted;
   ledger.recordSendNotAdmitted = async (...args) => { await commit(...args); die(); };
@@ -54,7 +74,7 @@ if (mode === 'prepared') {
 const dispatcher = new OrcaImDispatcher({ channel, agent, appId, session, ledger, allowed: () => true });
 await dispatcher.start();
 for (;;) {
-  const a = await ledger.get(key);
+  const a = await read(key);
   if (a?.accepted && mode === 'intent') {
     const messageId = 'om_stop_crashed';
     await ledger.recordStop({ source: { ...a.source, messageId, replyToMessageId: messageId },

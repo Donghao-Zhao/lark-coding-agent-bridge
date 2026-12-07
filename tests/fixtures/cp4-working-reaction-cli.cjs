@@ -39,6 +39,7 @@ async function main() {
   if (verb === 'wait' && fs.existsSync(file('override-wait.json'))) {
     const { code, wanted, wire } = JSON.parse(fs.readFileSync(file('override-wait.json'), 'utf8'));
     if (requestId === wanted) {
+      if (fs.existsSync(file('capture-terminal-wire'))) fs.writeFileSync(file('terminal-wire-returned'), '');
       console.log(JSON.stringify(wire));
       process.exitCode = code;
       return;

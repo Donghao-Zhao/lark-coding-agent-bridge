@@ -82,7 +82,7 @@ lark-channel-bridge restart --profile orca
 
 #### 使用 /stop 后的回退
 
-即使所有停止请求都已结算，也要一同保留新版桥接状态和原 Home 锁。新版格式用于保存停止指令和受保护发送的未受理凭据，旧版二进制会拒绝该格式。早期停止功能可能把停止记录写入旧格式，请先用新版打开账本完成格式升级。隔离回退时，停止新版服务、原样保留状态，再用独立的 `LARK_CHANNEL_HOME`、应用和 Orca Home 运行旧版。更换 `LARK_CHANNEL_HOME` 后，Home 锁仍位于系统用户的 `~/.lark-channel/registry/locks/orca-ask`。之后可用新版打开原状态目录并继续恢复原 Home。
+即使所有停止请求都已结算，也要一同保留新版桥接状态和原 Home 锁。新版格式保存停止指令、受保护发送的未受理凭据，以及已受理但没有验证答案的终态结果，旧版二进制会拒绝该格式。早期停止功能可能把停止记录写入旧格式，请先用新版打开账本完成格式升级。隔离回退时，停止新版服务、原样保留状态，再用独立的 `LARK_CHANNEL_HOME`、应用和 Orca Home 运行旧版。更换 `LARK_CHANNEL_HOME` 后，Home 锁仍位于系统用户的 `~/.lark-channel/registry/locks/orca-ask`。之后可用新版打开原状态目录并继续恢复原 Home。
 
 ## 首次启动 Claude Code 或 Codex CLI
 

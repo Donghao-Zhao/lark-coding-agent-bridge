@@ -74,7 +74,7 @@ Use the chat ID for this Feishu application. Membership grants access only in th
 
 ### Stop delivery for a question
 
-In a Feishu DM, use Reply on your original question and send plain text `/stop` without an @mention. In a group, use Reply on the original question and send `/stop` with a direct @mention of the bot. The question and command must come from the same human account, app, chat and topic. A reply to a topic's root question is indistinguishable from an ordinary topic post in the available metadata. Use an explicit reply to a question inside the topic. For ordinary groups, ask the group administrator to verify the app can read the chat and both messages if lookup fails.
+In a Feishu DM, use Reply on your original question and send plain text `/stop` without an @mention. In a group, use Reply on the original question and send `/stop` with a direct @mention of the bot. The question and command must come from the same human account, app and chat, and from the same topic when present. A reply to a topic's root question is indistinguishable from an ordinary topic post in the available metadata. Use an explicit reply to a question inside the topic. For ordinary groups, ask the group administrator to verify the app can read the chat and both messages if lookup fails.
 
 The bridge cancels local sends that have yet to start and suppresses unclaimed replies. If a reply is in flight, the acknowledgment reports the available receipt evidence. When Orca has accepted the question, the bridge keeps observing that exact request until it has a terminal receipt. Orca 1.4.291 has no supported request-level cancellation command, so the Orca turn may continue running. If the original send receipt is lost, the Home can remain held while admission is unknown.
 
@@ -82,7 +82,7 @@ The bridge can reopen earlier ledger snapshots. An older question is eligible on
 
 #### Rollback after using /stop
 
-Keep the upgraded bridge state and the exact Home fence together, even after every stop has settled. Older binaries reject the updated ledger format used for stop commands and guarded non-admission proofs. Earlier stop builds may have written stop rows in the old format. Open those rows with the updated bridge before considering rollback. For an isolated rollback, stop the upgraded service, leave its state intact, and run the older binary with a separate `LARK_CHANNEL_HOME` and its own app and Orca Home. Changing `LARK_CHANNEL_HOME` leaves the Home fence under the OS user's `~/.lark-channel/registry/locks/orca-ask`. The updated bridge can later reopen its original root and resume that fence.
+Keep the upgraded bridge state and the exact Home fence together, even after every stop has settled. Older binaries reject the updated ledger format used for stop commands, guarded non-admission proofs and accepted terminal results without a verified answer. Earlier stop builds may have written stop rows in the old format. Open those rows with the updated bridge before considering rollback. For an isolated rollback, stop the upgraded service, leave its state intact, and run the older binary with a separate `LARK_CHANNEL_HOME` and its own app and Orca Home. Changing `LARK_CHANNEL_HOME` leaves the Home fence under the OS user's `~/.lark-channel/registry/locks/orca-ask`. The updated bridge can later reopen its original root and resume that fence.
 
 ## First run with Claude Code or Codex CLI
 

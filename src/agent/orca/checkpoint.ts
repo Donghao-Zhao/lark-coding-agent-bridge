@@ -42,6 +42,10 @@ export type OrcaTerminal = {
 } & ({ status: 'done'; turn: 'own' | 'shared'; outcome: 'success' | 'failure' | 'cancellation' } |
   { status: 'refused'; reason: 'rejected_before_turn' | 'send_refused' });
 
+export function hasOwnSuccessfulTurn(proof: OrcaTerminal): boolean {
+  return proof.status === 'done' && proof.turn === 'own' && proof.outcome === 'success';
+}
+
 export function matchesOrcaTerminal(a: OrcaAccepted, value: unknown): value is OrcaTerminal {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const t = value as Record<string, unknown>;
@@ -64,10 +68,11 @@ export type OrcaRunCheckpoint = (
   | { mode: 'resume'; dispatchToken: string; accepted: OrcaAccepted }
 ) & {
   onVerified(answer: OrcaVerified): Promise<void>;
+  // True authorizes release without an answer after both terminal writes.
   onTerminal?(proof: OrcaTerminal, persistHomeProof: () => Promise<void>): Promise<boolean>;
 };
 
-export type OrcaDisposition = 'target_busy' | 'not_sent' | 'resume_wait' | 'reconcile' | 'terminal' | 'stopped_terminal';
+export type OrcaDisposition = 'target_busy' | 'not_sent' | 'resume_wait' | 'reconcile' | 'terminal';
 
 export class OrcaAskError extends Error {
   constructor(message: string, readonly disposition: OrcaDisposition,

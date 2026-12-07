@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { OrcaSendNotAdmitted, isRequestId, sendOrcaText, validChatReceipt, validateOrcaText } from './send';
-import { acquireOrcaHome } from './home-lock';
-import { OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
+import { acquireOrcaHome, recoverStoppedOrcaTerminal } from './home-lock';
+import { hasOwnSuccessfulTurn, OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
   type OrcaTerminal } from './checkpoint';
 import { frame, isRecord, readLimit, validPrepared, validEntry } from './prepared';
 
@@ -139,10 +139,18 @@ export async function askOrcaText(
   let disposition: OrcaDisposition = resumed ? 'resume_wait' : 'not_sent';
   let accepted = resumed;
   let proof: OrcaTerminal | undefined;
-  async function finishStopped(a: OrcaAccepted, t: OrcaTerminal) {
-    if (await checkpoint?.onTerminal?.(t, () => lock.recordStoppedTerminal(a, t))) {
+  async function finishCheckpointedTerminal(a: OrcaAccepted, t: OrcaTerminal) {
+    let persisted: boolean | undefined;
+    try {
+      persisted = await checkpoint?.onTerminal?.(t, () => lock.recordStoppedTerminal(a, t));
+    } catch {
+      // A partial checkpoint can be recovered from this lease. Keep it until
+      // the dispatcher has a complete durable disposition.
+      throw new OrcaAskError('Could not persist exact Orca terminal evidence.', 'resume_wait');
+    }
+    if (persisted) {
       release = true;
-      throw new OrcaAskError('Observed the stopped bridge request reach a terminal state.', 'stopped_terminal');
+      throw new OrcaAskError('Orca request ended without a bridge answer.', 'terminal');
     }
   }
   try {
@@ -181,15 +189,19 @@ export async function askOrcaText(
     }
     disposition = 'resume_wait';
     signal?.throwIfAborted();
-    proof = await waitForTerminal(id, accepted.requestId, accepted.runtimeId, deadline, signal);
-    await finishStopped(accepted, proof);
-    const answered = proof.status === 'done' && proof.turn === 'own' && proof.outcome === 'success';
-    // A checkpointed successful turn remains fenced through verified-answer persistence.
-    release = !answered || !checkpoint;
-    if (!answered) {
+    // A recovery visit can reach the lease using a snapshot from before
+    // another owner checkpointed terminal evidence. Check again under ownership.
+    if (resumed && checkpoint?.onTerminal) proof = await recoverStoppedOrcaTerminal(resumed);
+    proof ??= await waitForTerminal(id, accepted.requestId, accepted.runtimeId, deadline, signal);
+    await finishCheckpointedTerminal(accepted, proof);
+    if (!hasOwnSuccessfulTurn(proof)) {
+      if (checkpoint) throw new OrcaAskError('Exact Orca terminal evidence was not persisted.', 'resume_wait');
+      release = true; // Standalone ask has no durable inbound request to resume.
       disposition = 'terminal';
       throw new Error('Orca request ended without a successful own turn.');
     }
+    // A checkpointed successful turn remains fenced through verified-answer persistence.
+    release = !checkpoint;
     const after = await readChat(session, id, readLimit, remaining(deadline), signal, accepted.runtimeId);
     const answer = verifiedAnswer(accepted.baseline, after, accepted.prompt, '[bridge-reply ' + nonce + ']',
       '[/bridge-reply ' + nonce + ']');
@@ -219,7 +231,7 @@ export async function askOrcaText(
   } catch (err) {
     if (err instanceof OrcaAskError) throw err;
     // A stop may have landed after the wait receipt and during answer read.
-    if (accepted && proof && disposition === 'resume_wait') await finishStopped(accepted, proof);
+    if (accepted && proof && disposition === 'resume_wait') await finishCheckpointedTerminal(accepted, proof);
     if (err instanceof OrcaSendNotAdmitted || disposition === 'not_sent') {
       // Commit the attempt's positive non-admission before releasing its
       // lease. A concurrent stop may be durable before this process sees it.

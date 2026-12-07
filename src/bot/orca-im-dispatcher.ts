@@ -3,7 +3,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import type { AgentAdapter, AgentEvent } from '../agent/types';
 import {
-  inspectPreparedOrcaHome, recoverOrcaHomeAcceptance, recoverStoppedOrcaTerminal, releaseStoppedOrcaHome, releaseUnstartedOrcaHome,
+  hasOwnSuccessfulTurn, inspectPreparedOrcaHome, recoverOrcaHomeAcceptance, recoverStoppedOrcaTerminal,
+  releaseStoppedOrcaHome, releaseUnstartedOrcaHome,
   releaseVerifiedOrcaHome, type OrcaRunCheckpoint,
 } from '../agent/orca/checkpoint';
 import { log } from '../core/logger';
@@ -215,7 +216,7 @@ export class OrcaImDispatcher {
     if (record.appId !== this.opts.appId || record.orcaSessionId !== this.target || record.stopCommand || record.stopHomeSettled ||
         record.status === 'outbound_sent' ||
         record.status === 'failed_terminal' && !(record.prepared && stoppedBeforeAdmission(record)) ||
-        record.status === 'uncertain' && !record.stopRequestedBy) return;
+        record.status === 'uncertain' && !record.stopRequestedBy && record.uncertainty?.phase !== 'answer') return;
     if (record.status === 'send_prepared' && !this.keys.has(record.key)) log.warn('orca', 'send-awaiting-receipt');
     this.keys.set(record.key, Symbol());
   }
@@ -249,10 +250,9 @@ export class OrcaImDispatcher {
           // leaves the key queued for the next drain, including after restart.
           await this.opts.ledger.stopTyping(key, source => !this.stopSignal.signal.aborted && !this.opts.allowed(source));
         }
-        // Confirmed local non-admission can retire the exact lease after
-        // revocation. The next received visit still needs current access.
-        if (record && (allowed || finishAccepted || record.stopRequestedBy || record.sendNotAdmitted) &&
-            await this.process(record) === 'defer') {
+        // Local proof can retire the exact lease after revocation. A new
+        // send or observation still needs authority for this request.
+        if (record && await this.process(record, !!(allowed || finishAccepted || record.stopRequestedBy)) === 'defer') {
           deferred = true;
           if (!record.verifiedAnswer) homeBlocked = true;
           continue;
@@ -306,7 +306,7 @@ export class OrcaImDispatcher {
       : this.opts.ledger.recordSendAccepted(key, accepted);
   }
 
-  private async process(record: OrcaLedgerRecord): Promise<'defer' | void> {
+  private async process(record: OrcaLedgerRecord, mayObserve = true): Promise<'defer' | void> {
     const { ledger } = this.opts;
     if (record.stopHomeSettled) return;
     if (stoppedBeforeAdmission(record) && record.prepared) {
@@ -323,7 +323,7 @@ export class OrcaImDispatcher {
         { kind: 'proven_not_sent', phase: 'send', reasonCode: 'not_sent', retryAfterMs: 1000 });
       return 'defer';
     }
-    if (record.stopRequestedBy && record.accepted && !record.verifiedAnswer && !record.stoppedTerminal) {
+    if (record.accepted?.session === this.opts.session && !record.verifiedAnswer && !record.stoppedTerminal) {
       const proof = await recoverStoppedOrcaTerminal(record.accepted);
       if (proof) record = await ledger.recordStoppedTerminal(record.key, proof);
     }
@@ -331,10 +331,11 @@ export class OrcaImDispatcher {
       const released = await releaseStoppedOrcaHome(record.accepted, record.stoppedTerminal);
       if (released === 'busy' || released === 'unmatched') return 'defer';
       const outcome = await ledger.recordRunOutcome(record.key, record.revision,
-        { kind: 'terminal', phase: 'answer', reasonCode: 'stopped' });
+        { kind: 'terminal', phase: 'answer', reasonCode: 'terminal' });
       if (!outcome.applied && outcome.record.status !== 'failed_terminal') return 'defer';
       return;
     }
+    if (!mayObserve) return;
     if (record.stopRequestedBy && (record.status === 'send_prepared' || record.uncertainty?.phase === 'send') && record.prepared) {
       const recovered = await this.recoverStoppedSend(record);
       if (recovered === 'defer') return recovered;
@@ -435,7 +436,10 @@ export class OrcaImDispatcher {
       }
     };
     const onTerminal: NonNullable<OrcaRunCheckpoint['onTerminal']> = async (proof, persistHomeProof) => {
-      if (!(await ledger.get(key))?.stopRequestedBy) return false;
+      const stopped = (await ledger.get(key))?.stopRequestedBy;
+      // Only a successful own turn can yield a verified answer. The other
+      // exact terminal outcomes need a durable checkpoint even without stop.
+      if (!stopped && hasOwnSuccessfulTurn(proof)) return false;
       await persistHomeProof();
       record = await ledger.recordStoppedTerminal(key, proof);
       return !!record.stoppedTerminal;

@@ -154,7 +154,99 @@ function overrideWait(a: OrcaAccepted, code: number, result: Record<string, unkn
       result: { requestId: a.requestId, orcaSessionId: a.orcaSessionId, ...result } } }));
 }
 
+async function seedQuestionPair() {
+  const chatId = 'oc_dm_' + allowed;
+  const original = { appId, chatId, chatType: 'p2p' as const, senderOpenId: allowed, senderType: 'user' as const };
+  const orcaSessionId = session.slice('orca_session_id:'.length);
+  for (const [messageId, inboundText] of [['om_a', 'tokA'], ['om_b', 'tokB']] as const) {
+    await ledger.recordInbound({ source: { appId, chatId, chatType: 'p2p', senderId: allowed, original,
+      messageId, replyToMessageId: messageId }, scopeId: chatId, inboundText, orcaSessionId });
+  }
+}
+
+function crashWorker(mode: string) {
+  const child = promisify(execFile)(process.execPath, [viteNode, crashFixture, dirname(dirname(ledger.filePath)), mode, appId, session],
+    { cwd: checkout, env: process.env, timeout: 9000, killSignal: 'SIGKILL' });
+  return child.then(() => undefined, (err: unknown) => err);
+}
+
 describe('request-scoped /stop through SDK 0.6.1 events', () => {
+  it.each([
+    { name: 'shared failure with late stop', code: 0, terminal: { status: 'done', turn: 'shared', outcome: 'failure' }, stopA: true },
+    { name: 'pre-turn refusal with late stop', code: 1, terminal: { status: 'refused', reason: 'rejected_before_turn' }, stopA: true },
+    { name: 'own failure without stop', code: 0, terminal: { status: 'done', turn: 'own', outcome: 'failure' }, stopA: false },
+    { name: 'own cancellation without stop', code: 0, terminal: { status: 'done', turn: 'own', outcome: 'cancellation' }, stopA: false },
+  ])('recovers $name after SIGKILL following Home release with the runtime receipt unreadable', async ({ code, terminal, stopA }) => {
+    await seedQuestionPair();
+    await hold('hold-wait-tokA');
+    const exited = crashWorker('terminal-release');
+    const command = stopMessage('om_stop_terminal', 'om_a');
+    try {
+      await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+      const a = (await row('om_a'))!.accepted!;
+      const lease = await readlink(leaseLink());
+      await overrideWait(a, code, terminal);
+      await hold('capture-terminal-wire');
+      await release('hold-wait-tokA');
+      await vi.waitFor(async () => expect(await readFile(marker('after-terminal-read'), 'utf8')).toBe('paused'), poll);
+      expect((await row('om_a'))?.stoppedTerminal).toBeUndefined();
+      if (stopA) {
+        const h = await open();
+        await h.inject(command);
+        await vi.waitFor(async () => expect((await row('om_stop_terminal'))?.stopCommand?.ack?.state).toBe('sent'), poll);
+        await stop();
+      }
+      expect(await readlink(leaseLink())).toBe(lease);
+      await hold('terminal-return');
+      expect(await exited).toMatchObject({ signal: 'SIGKILL', killed: false });
+      await expect(readlink(leaseLink())).rejects.toMatchObject({ code: 'ENOENT' });
+      expect((await row('om_a'))?.status).toBe('send_accepted');
+      expect((await row('om_a'))?.stoppedTerminal).toMatchObject({ requestId: a.requestId, ...terminal });
+
+      const waits = waitCalls(a.requestId).length;
+      await overrideWait(a, 1, { status: 'unproven', reason: 'receipt_unreadable' });
+      const restarted = await open();
+      if (stopA) await restarted.inject(command);
+      await sent('om_b', 'B');
+      expect(waitCalls(a.requestId)).toHaveLength(waits);
+      expect((await row('om_a'))?.terminalFailure?.reasonCode).toBe(stopA ? 'stopped' : 'terminal');
+      checkSends('tokA', 'tokB');
+      checkBodies('om_b', ...(stopA ? ['om_stop_terminal'] : []));
+    } finally {
+      await release('hold-wait-tokA');
+      await hold('terminal-return');
+      await exited;
+    }
+  }, 16000);
+
+  it('recovers an unstopped shared completion from Home after SIGKILL before its ledger checkpoint', async () => {
+    await seedQuestionPair();
+    await hold('hold-wait-tokA');
+    const exited = crashWorker('terminal-proof');
+    try {
+      await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+      const a = (await row('om_a'))!.accepted!;
+      const lease = await readlink(leaseLink());
+      await overrideWait(a, 0, { status: 'done', turn: 'shared', outcome: 'success' });
+      await release('hold-wait-tokA');
+      expect(await exited).toMatchObject({ signal: 'SIGKILL', killed: false });
+      expect(await readlink(leaseLink())).toBe(lease);
+      expect((await row('om_a'))?.stoppedTerminal).toBeUndefined();
+      const waits = waitCalls(a.requestId).length;
+      await overrideWait(a, 1, { status: 'unproven', reason: 'receipt_unreadable' });
+      await open();
+      await sent('om_b', 'B');
+      expect(waitCalls(a.requestId)).toHaveLength(waits);
+      expect((await row('om_a'))?.stoppedTerminal).toMatchObject({ requestId: a.requestId, status: 'done', turn: 'shared' });
+      expect((await row('om_a'))?.terminalFailure?.reasonCode).toBe('terminal');
+      checkSends('tokA', 'tokB');
+      checkBodies('om_b');
+    } finally {
+      await release('hold-wait-tokA');
+      await exited;
+    }
+  }, 16000);
+
   it('reconciles a stop accepted by the replacement SDK connection before dispatch activation', async () => {
     const old = await open();
     let outgoingStopped = false;
@@ -502,20 +594,11 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
 
   it.each(['intent', 'terminal', 'terminal-proof', 'receipt', 'prepared', 'refusal'] as const)(
     'recovers exact Home work after SIGKILL at the %s checkpoint', async mode => {
-      const chatId = 'oc_dm_' + allowed;
-      const original = { appId, chatId, chatType: 'p2p' as const, senderOpenId: allowed, senderType: 'user' as const };
-      const orcaSessionId = session.slice('orca_session_id:'.length);
-      for (const [messageId, inboundText] of [['om_a', 'tokA'], ['om_b', 'tokB']] as const) {
-        await ledger.recordInbound({ source: { appId, chatId, chatType: 'p2p', senderId: allowed, original,
-          messageId, replyToMessageId: messageId },
-          scopeId: chatId, inboundText, orcaSessionId });
-      }
+      await seedQuestionPair();
       if (mode === 'terminal' || mode === 'terminal-proof' || mode === 'intent' || mode === 'receipt') await hold('hold-wait-tokA');
       if (mode === 'refusal') await hold('inject-refusal');
       const command = stopMessage('om_stop_crashed', 'om_a');
-      const child = promisify(execFile)(process.execPath, [viteNode, crashFixture, dirname(dirname(ledger.filePath)), mode, appId, session],
-        { cwd: checkout, env: process.env, timeout: 9000, killSignal: 'SIGKILL' });
-      const exited = child.then(() => undefined, (err: unknown) => err);
+      const exited = crashWorker(mode);
       if (mode === 'terminal' || mode === 'terminal-proof' || mode === 'refusal') {
         if (mode === 'refusal') {
           await vi.waitFor(async () => expect(await readFile(marker('after-refusal-read'), 'utf8')).toBe('paused'), poll);

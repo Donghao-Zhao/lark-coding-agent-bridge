@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, copyFile, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { build } from 'tsup';
@@ -248,6 +248,15 @@ it('resumes on a new process only after acceptance and excludes competing recove
   const log = await calls();
   expect(log.map(x => x.verb)).toEqual(['read', 'send', 'wait', 'read']);
   expect(log[2]!.args[0]).toBe(accepted.requestId);
+});
+it('does not reopen a retired Home for a stale accepted snapshot', async () => {
+  expect((await run()).events).toEqual(success);
+  const before = await calls();
+  const lease = join(dir, '.lark-channel', 'registry', 'locks', 'orca-ask', session.slice('orca_session_id:'.length) + '.lock');
+  await expect(lstat(lease)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect((await run('resume')).events).toEqual(error('resume_wait'));
+  await expect(lstat(lease)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await calls()).toEqual(before);
 });
 it.each(['requestId', 'runtimeId', 'prompt', 'nonce', 'dispatchToken', 'baseline', 'chat', 'session'])(
   'refuses contradictory stored %s before touching the original request', async field => {

@@ -229,58 +229,61 @@ export async function recoverStoppedOrcaTerminal(accepted: OrcaAccepted): Promis
   } catch { /* Missing or contradictory proof leaves the request fenced. */ }
 }
 
+async function claimExistingHome(paths: HomePaths, accepted: OrcaAccepted | undefined, guarded: boolean) {
+  try {
+    const dir = await currentLease(paths);
+    if (accepted) {
+      const authorize = async () => {
+        await requireNonce(dir, accepted.nonce);
+        await requireReceipt(paths, accepted, dir);
+      };
+      await authorize();
+      return { dir, generation: await claimStale(paths, dir, authorize) };
+    }
+    // A process can die before it writes any prepared row. Only leases
+    // from the guarded protocol with no admission marker are reclaimable.
+    await claimStale(paths, dir, async () => {
+      if (!guarded || await optionalFile(join(dir, 'pre-admission')) !== 'guarded' ||
+          await optionalFile(join(dir, 'admission-started')) !== undefined) throw unresolved();
+    });
+    await release(paths, dir);
+    throw new OrcaAskError('Retired an unstarted Orca Home lease.', 'not_sent');
+  } catch (error) {
+    if (error instanceof OrcaAskError) throw error;
+    // A legitimate owner can finish between observing and claiming its lease.
+    if (code(error) === 'ENOENT' && await lstat(paths.lock).then(() => false, err => code(err) === 'ENOENT')) {
+      throw new OrcaAskError('Orca Home lease is no longer present.', accepted ? 'resume_wait' : 'not_sent');
+    }
+    throw unresolved(); // Includes CP3 ownerless locks.
+  }
+}
+
+async function createHomeLease(paths: HomePaths, nonce: string, guarded: boolean) {
+  const dir = paths.prefix + randomUUID();
+  await mkdir(dir, { mode: 0o700 });
+  try {
+    await writeFile(join(dir, 'nonce'), nonce, { mode: 0o600 });
+    await writeFile(join(dir, 'owner-0'), String(process.pid), { mode: 0o600 });
+    if (guarded) await writeFile(join(dir, 'pre-admission'), 'guarded', { mode: 0o600 });
+    // CP3 mkdir-based processes also respect this shared OS-user-wide name.
+    await symlink(dir, paths.lock, 'junction');
+    return { dir, generation: 0 };
+  } catch (err) {
+    await rm(dir, { recursive: true, force: true });
+    if (code(err) !== 'EEXIST') throw unresolved();
+    return claimExistingHome(paths, undefined, guarded);
+  }
+}
+
 export async function acquireOrcaHome(id: string, nonce: string, accepted?: OrcaAccepted, guarded = false) {
+  if (accepted && (accepted.orcaSessionId !== id || accepted.nonce !== nonce)) throw unresolved();
   const paths = pathsFor(id);
   await mkdir(paths.parent, { recursive: true, mode: 0o700 });
-  if (accepted) {
-    const prior = await currentLease(paths).catch(err => { if (code(err) !== 'ENOENT') throw err; });
-    const ownLease = prior && await optionalFile(join(prior, 'nonce')) === accepted.nonce ? prior : undefined;
-    await requireReceipt(paths, accepted, ownLease);
-  }
-  const fresh = paths.prefix + randomUUID();
-  await mkdir(fresh, { mode: 0o700 });
-  let dir = fresh;
-  let generation = 0;
-  try {
-    await writeFile(join(fresh, 'nonce'), nonce, { mode: 0o600 });
-    await writeFile(join(fresh, 'owner-0'), String(process.pid), { mode: 0o600 });
-    if (guarded) await writeFile(join(fresh, 'pre-admission'), 'guarded', { mode: 0o600 });
-    // CP3 mkdir-based processes also respect this shared OS-user-wide name.
-    await symlink(fresh, paths.lock, 'junction');
-  } catch (err) {
-    await rm(fresh, { recursive: true, force: true });
-    if (code(err) !== 'EEXIST') throw unresolved();
-    try {
-      dir = await currentLease(paths);
-      const prior = dir;
-      if (!accepted && guarded) {
-        // A process can die before it writes any prepared row. Only leases
-        // from the guarded protocol with no admission marker are reclaimable.
-        await claimStale(paths, prior, async () => {
-          if (await optionalFile(join(prior, 'pre-admission')) !== 'guarded' ||
-              await optionalFile(join(prior, 'admission-started')) !== undefined) throw unresolved();
-        });
-        await release(paths, prior);
-        throw new OrcaAskError('Retired an unstarted Orca Home lease.', 'not_sent');
-      }
-      generation = await claimStale(paths, prior, async () => {
-        if (!accepted) throw unresolved();
-        await requireNonce(prior, accepted.nonce);
-        await requireReceipt(paths, accepted, prior);
-      });
-    } catch (error) {
-      if (error instanceof OrcaAskError) throw error;
-      // A legitimate owner can finish between our failed symlink and inspection.
-      // Keep a new inbound eligible when the public lock has actually disappeared.
-      if (code(error) === 'ENOENT' && await lstat(paths.lock).then(() => false, err => code(err) === 'ENOENT')) {
-        throw new OrcaAskError('Orca Home changed before acquisition.', accepted ? 'resume_wait' : 'not_sent');
-      }
-      throw unresolved(); // Includes CP3 ownerless locks.
-    }
-  }
-  if (accepted && dir === fresh) {
-    try { await requireReceipt(paths, accepted); } catch (err) { await release(paths, dir); throw err; }
-  }
+  // Only a fresh send can publish a lease. A stale accepted snapshot may
+  // outlive terminal persistence and retirement of the original lease.
+  const { dir, generation } = accepted
+    ? await claimExistingHome(paths, accepted, guarded)
+    : await createHomeLease(paths, nonce, guarded);
   return {
     release: () => release(paths, dir),
     preserve: () => writeFile(join(dir, 'idle-' + generation), 'released', { flag: 'wx', mode: 0o600 }),
@@ -352,7 +355,7 @@ export async function releaseUnstartedOrcaHome(p: OrcaPrepared): Promise<OrcaVer
   });
 }
 
-/** The stopped ledger row and the matching lease independently hold terminal proof. */
+/** The ledger row and the matching lease independently hold terminal proof. */
 export async function releaseStoppedOrcaHome(a: OrcaAccepted, proof: OrcaTerminal): Promise<OrcaVerifiedRelease> {
   if (!validPrepared(a) || !matchesOrcaTerminal(a, proof)) return 'unmatched';
   return releaseStoppedLease(a, async (dir, paths) => {
@@ -368,7 +371,7 @@ async function releaseStoppedLease(p: OrcaPrepared, proof: (dir: string, paths: 
     const paths = pathsFor(validateOrcaSession(p.session));
     const dir = await currentLease(paths).catch(err => { if (code(err) !== 'ENOENT') throw err; });
     if (!dir) return 'absent';
-    // An old stop must never wait on or change a later request's owner.
+    // Cleanup of an old request must leave a later lease and its owner intact.
     const nonce = await optionalFile(join(dir, 'nonce'));
     if (isRequestId(nonce) && nonce !== p.nonce) return 'absent';
     if (nonce !== p.nonce) throw unresolved();
