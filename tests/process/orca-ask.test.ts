@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'tsup';
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { askOrcaText } from '../../src/agent/orca/ask';
 
 const cwd = process.cwd();
 const business = '--environment=remote\n \t" `echo x` $(echo x) & | ;  ';
@@ -56,6 +57,11 @@ function expectRefusal(result: Awaited<ReturnType<typeof run>>) {
   expect(result.stderr).not.toContain('synthetic private child diagnostic');
   expect(result.stdout + result.stderr).not.toContain('SYNTHETIC_TOOL_INPUT_SENTINEL');
   expect(result.stdout + result.stderr).not.toContain('SYNTHETIC_TOOL_OUTPUT_SENTINEL');
+}
+
+function homeLockExists() {
+  return access(join(dir, '.lark-channel', 'registry', 'locks', 'orca-ask', id + '.lock'))
+    .then(() => true, () => false);
 }
 
 it('returns the full answer twice for identical input, independently binding each send and its wait', async () => {
@@ -188,7 +194,7 @@ it.each(['send runtime', 'send unknown', 'wait runtime', 'wait session', 'wait i
     expect((await calls()).map(x => x.verb)).toEqual(verbs);
   });
 
-it.each(['shared', 'failure', 'cancellation', 'refused'])(
+it.each(['shared'])(
   'withholds delivery and retains Home without exclusive own-success proof for %s', async scenario => {
     await setup(scenario);
     expectRefusal(await run());
@@ -196,6 +202,26 @@ it.each(['shared', 'failure', 'cancellation', 'refused'])(
     await setup('normal');
     expectRefusal(await run());
     expect((await calls()).map(x => x.verb)).toEqual(['read', 'send', 'wait']);
+  });
+
+it.each(['failure', 'cancellation', 'refused'])(
+  'releases only this no-checkpoint ask Home with terminal disposition for %s', async scenario => {
+    await setup(scenario);
+    const originalCwd = process.cwd();
+    vi.stubEnv('HOME', dir);
+    vi.stubEnv('USERPROFILE', dir);
+    vi.stubEnv('ORCA_CLI_COMMAND', process.execPath);
+    process.chdir(dir);
+    try {
+      await expect(askOrcaText(session(), business)).rejects.toMatchObject({
+        disposition: 'terminal',
+      });
+    } finally {
+      process.chdir(originalCwd);
+    }
+    expect((await calls()).map(x => x.verb)).toEqual(['read', 'send', 'wait']);
+    expect(await homeLockExists()).toBe(false);
+    expect((await calls()).filter(x => x.verb === 'send')).toHaveLength(1);
   });
 
 it('releases the Home after a verified pre-admission Orca refusal', async () => {

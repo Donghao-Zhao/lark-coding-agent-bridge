@@ -26,11 +26,11 @@ function record(details) {
   fs.appendFileSync(file('calls.jsonl'), JSON.stringify({ verb, ...details }) + '\n');
   recorded = true;
 }
-function emit(envelope, exitCode = 0) {
-  console.log(JSON.stringify({ ...envelope, _meta: { runtimeId } }));
+function emit(envelope, exitCode = 0, responseRuntimeId = runtimeId) {
+  console.log(JSON.stringify({ ...envelope, _meta: { runtimeId: responseRuntimeId } }));
   process.exitCode = exitCode;
 }
-const ok = (result, code) => emit({ ok: true, result }, code);
+const ok = (result, code, responseRuntimeId) => emit({ ok: true, result }, code, responseRuntimeId);
 
 async function main() {
   if (command !== 'agent' || !args.includes('--environment=local') || !args.includes('--json')) {
@@ -39,9 +39,15 @@ async function main() {
   if (verb === 'read' && args[0] === session) {
     const entries = read('history.json');
     const limit = Number(flag('limit'));
+    const calls = fs.existsSync(file('calls.jsonl')) ? fs.readFileSync(file('calls.jsonl'), 'utf8').trimEnd().split('\n')
+      .filter(Boolean).map(line => JSON.parse(line)) : [];
+    const afterWait = calls.some(call => call.verb === 'wait');
     record({ session, entries: entries.length });
-    return ok({ kind: 'chat', source: 'chat', orcaSessionId, state: 'done',
-      limited: entries.length > limit || entries.some(entry => entry.shortened === true), entries: entries.slice(-limit) });
+    const readRuntimeId = afterWait && scenario === 'post_wait_wrong_runtime' ? 'other-runtime' : runtimeId;
+    const readHome = afterWait && scenario === 'post_wait_wrong_home' ? 'other-home' : orcaSessionId;
+    return ok({ kind: 'chat', source: 'chat', orcaSessionId: readHome, state: 'done',
+      limited: entries.length > limit || entries.some(entry => entry.shortened === true), entries: entries.slice(-limit) },
+    undefined, readRuntimeId);
   }
   if (verb === 'send' && flag('id') === session && flag('text')) {
     const requestId = randomUUID();

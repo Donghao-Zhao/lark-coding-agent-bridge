@@ -170,6 +170,36 @@ async function seedQuestionPair() {
   }
 }
 
+async function prepareRecoveryTarget(id = 'om_service_recovery') {
+  const h = await open(1500);
+  const paths = resolveAppPaths({ profile: 'gate6b' });
+  await saveRootConfig(createRootConfig('gate6b', h.cfg), paths.configFile);
+  await register({ appId, tenant: 'feishu', profileName: 'gate6b', agentKind: 'orca',
+    configPath: paths.configFile, version: 'synthetic', registryFile: paths.userRegistryFile });
+
+  const chatId = 'oc_dm_' + allowed;
+  const original = { appId, chatId, chatType: 'p2p' as const, senderOpenId: allowed, senderType: 'user' as const };
+  const { record } = await ledger.recordInbound({ source: { appId, messageId: id, replyToMessageId: id,
+    chatId, chatType: 'p2p', senderId: allowed, senderIdType: 'open_id', original },
+  scopeId: chatId, inboundText: 'tokA', orcaSessionId: session.slice('orca_session_id:'.length) });
+  const prepared = syntheticOrcaPreparation(record.dispatchToken, session, record.inboundText);
+  prepared.runtimeId = 'cp4-local-runtime';
+  await ledger.prepareSend(record.key, prepared);
+  const accepted = { ...prepared, requestId: randomUUID(), orcaSessionId: session.slice('orca_session_id:'.length),
+    delivery: 'admitted_submitted' as const };
+  await ledger.recordSendAccepted(record.key, accepted);
+  const acceptedRow = (await ledger.get(record.key))!;
+  await ledger.markUncertain(record.key, 'answer', 'reconcile', acceptedRow.revision);
+  const home = await acquireOrcaHome(accepted.orcaSessionId, accepted.nonce);
+  await home.recordAcceptance(accepted);
+  await home.preserve();
+  await writeFile(marker('receipts.json'), JSON.stringify({ [accepted.requestId]: { requestId: accepted.requestId,
+    prompt: accepted.prompt } }));
+  const priorSend = { verb: 'send', session, requestId: accepted.requestId, prompt: accepted.prompt };
+  await writeFile(marker('calls.jsonl'), JSON.stringify(priorSend) + '\n');
+  return { id, record, accepted, priorSend, chatId, original };
+}
+
 function crashWorker(mode: string) {
   const child = promisify(execFile)(process.execPath, [viteNode, crashFixture, dirname(dirname(ledger.filePath)), mode, appId, session],
     { cwd: checkout, env: process.env, timeout: 9000, killSignal: 'SIGKILL' });
@@ -236,33 +266,7 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
   }, 16000);
 
   it('recovers one accepted row through the real running profile service control command', async () => {
-    const h = await open(1500);
-    const paths = resolveAppPaths({ profile: 'gate6b' });
-    await saveRootConfig(createRootConfig('gate6b', h.cfg), paths.configFile);
-    await register({ appId, tenant: 'feishu', profileName: 'gate6b', agentKind: 'orca',
-      configPath: paths.configFile, version: 'synthetic', registryFile: paths.userRegistryFile });
-
-    const id = 'om_service_recovery';
-    const chatId = 'oc_dm_' + allowed;
-    const original = { appId, chatId, chatType: 'p2p' as const, senderOpenId: allowed, senderType: 'user' as const };
-    const { record } = await ledger.recordInbound({ source: { appId, messageId: id, replyToMessageId: id,
-      chatId, chatType: 'p2p', senderId: allowed, senderIdType: 'open_id', original },
-    scopeId: chatId, inboundText: 'tokA', orcaSessionId: session.slice('orca_session_id:'.length) });
-    const prepared = syntheticOrcaPreparation(record.dispatchToken, session, record.inboundText);
-    prepared.runtimeId = 'cp4-local-runtime';
-    await ledger.prepareSend(record.key, prepared);
-    const accepted = { ...prepared, requestId: randomUUID(), orcaSessionId: session.slice('orca_session_id:'.length),
-      delivery: 'admitted_submitted' as const };
-    await ledger.recordSendAccepted(record.key, accepted);
-    const acceptedRow = (await ledger.get(record.key))!;
-    await ledger.markUncertain(record.key, 'answer', 'reconcile', acceptedRow.revision);
-    const home = await acquireOrcaHome(accepted.orcaSessionId, accepted.nonce);
-    await home.recordAcceptance(accepted);
-    await home.preserve();
-    await writeFile(marker('receipts.json'), JSON.stringify({ [accepted.requestId]: { requestId: accepted.requestId,
-      prompt: accepted.prompt } }));
-    const priorSend = { verb: 'send', session, requestId: accepted.requestId, prompt: accepted.prompt };
-    await writeFile(marker('calls.jsonl'), JSON.stringify(priorSend) + '\n');
+    const { id, record, accepted, priorSend, chatId, original } = await prepareRecoveryTarget();
     expect(JSON.parse(await readFile(marker('receipts.json'), 'utf8'))[accepted.requestId]).toEqual({
       requestId: accepted.requestId, prompt: accepted.prompt,
     });
@@ -279,6 +283,7 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
 
     expect((await row(id))?.status).toBe('outbound_sent');
     expect((await row(id))?.verifiedAnswer).toMatchObject({ requestId: accepted.requestId });
+    expect((await row(id))?.sentReply?.feishuMessageId).toBe('om_out_' + id);
     expect(calls().filter(call => call.verb === 'send')).toEqual([priorSend]);
     expect(calls().filter(call => call.verb === 'wait').map(call => call.requestId)).toEqual([accepted.requestId]);
     expect(service.events('reply', id)).toHaveLength(1);
@@ -320,6 +325,48 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
     expect(waitCalls(acceptedB.requestId).every(call => call.requestId === acceptedB.requestId)).toBe(true);
     expect(calls().filter(call => call.verb === 'send')).toEqual([priorSend]);
     expect(replyText(idB)).toEqual(['ACK-B']);
+  });
+
+  it('reports deferred after a Feishu reply effect loses its receipt and never resends it', async () => {
+    const { id, accepted, priorSend } = await prepareRecoveryTarget('om_service_reply_receipt_lost');
+    service.lostReplyReceipts.add(id);
+    const output = vi.spyOn(console, 'log').mockImplementation(() => {});
+    let outcome: string;
+    try {
+      outcome = await runOrcaAnswerRecovery({ profile: 'gate6b', appId, sourceMessageId: id, timeoutMs: 5000 });
+    } finally { output.mockRestore(); }
+
+    expect(outcome!).toBe('deferred');
+    expect((await row(id))?.status).toBe('uncertain');
+    expect((await row(id))?.uncertainty).toMatchObject({ phase: 'outbound', reasonCode: 'reply_unknown' });
+    expect((await row(id))?.sentReply).toBeUndefined();
+    expect(service.events('reply', id)).toHaveLength(1);
+    expect(service.events('reply-effect-without-receipt', id)).toHaveLength(1);
+    expect(calls().filter(call => call.verb === 'send')).toEqual([priorSend]);
+    expect(waitCalls(accepted.requestId).map(call => call.requestId)).toEqual([accepted.requestId]);
+  });
+
+  it('reports terminal after exact answer-unverifiable cleanup without sending a Feishu body', async () => {
+    scenario('answer_unverifiable');
+    const { id, accepted, priorSend } = await prepareRecoveryTarget('om_service_answer_unverifiable');
+    const output = vi.spyOn(console, 'log').mockImplementation(() => {});
+    let outcome: string;
+    try {
+      outcome = await runOrcaAnswerRecovery({ profile: 'gate6b', appId, sourceMessageId: id, timeoutMs: 5000 });
+    } finally { output.mockRestore(); }
+
+    const completed = await row(id);
+    expect(outcome!).toBe('terminal');
+    expect(completed).toMatchObject({ status: 'failed_terminal', terminalFailure: {
+      phase: 'answer', reasonCode: 'answer_unverifiable' }, answerHomeSettled: true,
+      answerTerminal: { requestId: accepted.requestId, orcaSessionId: accepted.orcaSessionId,
+        runtimeId: accepted.runtimeId, status: 'done', turn: 'own', outcome: 'success' } });
+    expect(completed?.verifiedAnswer).toBeUndefined();
+    expect(completed?.sentReply).toBeUndefined();
+    await expect(readlink(leaseLink())).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(service.events('reply', id)).toEqual([]);
+    expect(calls().filter(call => call.verb === 'send')).toEqual([priorSend]);
+    expect(waitCalls(accepted.requestId).every(call => call.requestId === accepted.requestId)).toBe(true);
   });
 
   it.each(['answer-terminal-before-home', 'answer-terminal-after-home'] as const)(
@@ -443,6 +490,39 @@ describe('request-scoped /stop through SDK 0.6.1 events', () => {
     expect((await row('om_b'))?.status).toBe('received');
     expect(sentRequests()).toHaveLength(1);
     expect(service.events('reply')).toEqual([]);
+    await stop();
+  }, 16000);
+
+  it.each([
+    ['runtime', 'post_wait_wrong_runtime'],
+    ['Home', 'post_wait_wrong_home'],
+  ] as const)('keeps A leased and B protected after an exact wait plus post-wait wrong %s', async (_identity, fakeScenario) => {
+    scenario(fakeScenario);
+    await seedQuestionPair();
+    await hold('hold-wait-tokA');
+    const h = await open();
+    await h.inject(message('om_a'));
+    await vi.waitFor(async () => expect((await row('om_a'))?.accepted).toBeDefined(), poll);
+    const a = (await row('om_a'))!.accepted!;
+    await vi.waitFor(() => expect(waitCalls(a.requestId)).toHaveLength(1), poll);
+    const originalLease = await readlink(leaseLink());
+    expect((await row('om_b'))?.status).toBe('received');
+    await release('hold-wait-tokA');
+
+    await vi.waitFor(async () => expect((await row('om_a'))?.uncertainty?.phase).toBe('answer'), poll);
+    const uncertain = await row('om_a');
+    expect(uncertain).toMatchObject({ status: 'uncertain', accepted: { requestId: a.requestId } });
+    expect(uncertain?.stoppedTerminal).toBeUndefined();
+    expect(uncertain?.answerTerminal).toBeUndefined();
+    expect(uncertain?.bodylessTerminal).toBeUndefined();
+    expect(uncertain?.verifiedAnswer).toBeUndefined();
+    expect(uncertain?.terminalFailure).toBeUndefined();
+    expect(await readlink(leaseLink())).toBe(originalLease);
+    expect((await row('om_b'))?.status).toBe('received');
+    expect(sentRequests()).toHaveLength(1);
+    expect(service.events('reply')).toEqual([]);
+    expect(replyText('om_a')).toEqual([]);
+    await expect(acquireOrcaHome(a.orcaSessionId, randomUUID())).rejects.toMatchObject({ disposition: 'reconcile' });
     await stop();
   }, 16000);
 
