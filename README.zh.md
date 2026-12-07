@@ -37,6 +37,8 @@ lark-channel-bridge --version
 
 ## 连接 Orca Home
 
+使用公开预发布版绑定本人飞书私聊，见 [Orca Home 中文快速开始](./docs/orca-quickstart.zh.md)。
+
 1. 自选一个 profile 名称（下文用 `orca`）并为它准备独立的飞书 / Lark 机器人 App ID。多个 profile 可以共用一个 `LARK_CHANNEL_HOME`，同时运行的每个 bot 应使用不同的 App ID。
 2. 在本机选择已有的**结构化、非群组 Home**。先在其中完成一轮对话，再将它专用于此 bridge。复制它的 `orca_session_id:…` 地址。bridge 调用本地 CLI 的 `agent send`、`agent wait`、`agent read`，核对请求和答案后才回传。等待超时后，原任务可能仍在 Orca 中运行。
 3. 在应用后台启用机器人，配置长连接并订阅 `im.message.receive_v1`，给应用开通接收机器人私聊和以机器人身份回复的权限。发布应用版本，并把目标用户纳入可用范围。获取该用户**在此 App ID 下**的 `open_id`，例如该应用收到的消息事件中的 `sender.sender_id.open_id`。App Secret 校验成功只说明应用能获取租户令牌。
