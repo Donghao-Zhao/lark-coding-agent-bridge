@@ -34,11 +34,22 @@ async function observe(args: string[], timeoutMs: number, signal?: AbortSignal) 
 
 type Entry = Record<string, unknown>;
 
+class OrcaReadIdentityMismatchError extends Error {
+  constructor() {
+    super('Orca read explicitly named a different runtime or Home.');
+    this.name = 'OrcaReadIdentityMismatchError';
+  }
+}
+
 async function readChat(session: string, id: string, limit: number, timeoutMs: number, signal?: AbortSignal, expectedRuntime?: string) {
   const { code, result, runtimeId } = await observe(['read', session, `--limit=${limit}`], timeoutMs, signal);
   const entries: unknown = result.entries;
-  if (code !== 0 || (expectedRuntime !== undefined && expectedRuntime !== runtimeId) || result.kind !== 'chat' ||
-      result.source !== 'chat' || result.orcaSessionId !== id || result.state !== 'done' ||
+  if ((expectedRuntime !== undefined && expectedRuntime !== runtimeId) ||
+      (typeof result.orcaSessionId === 'string' && result.orcaSessionId !== id)) {
+    throw new OrcaReadIdentityMismatchError();
+  }
+  if (code !== 0 || result.kind !== 'chat' ||
+      result.source !== 'chat' || typeof result.orcaSessionId !== 'string' || result.orcaSessionId !== id || result.state !== 'done' ||
       typeof result.limited !== 'boolean' || !Array.isArray(entries) || entries.length > limit ||
       !entries.every(validEntry) || entries.at(-1)?.kind !== 'message' || entries.at(-1)?.role !== 'assistant' ||
       (!result.limited && entries.some(entry => entry.shortened === true))) {
@@ -145,6 +156,14 @@ export async function askOrcaText(
   let accepted = resumed;
   let proof: OrcaTerminal | undefined;
   async function finishCheckpointedTerminal(a: OrcaAccepted, t: OrcaTerminal) {
+    if (!checkpoint && !hasOwnSuccessfulTurn(t)) {
+      if (isBodylessTerminalProof(a, t)) {
+        release = true;
+        throw new OrcaAskError('Orca request ended without a bridge answer.', 'terminal');
+      }
+      release = false;
+      throw new OrcaAskError('Orca terminal result is not exclusive authority for this request.', 'reconcile');
+    }
     let persisted: boolean | undefined;
     try {
       persisted = await checkpoint?.onTerminal?.(t, () => lock.recordStoppedTerminal(a, t));
@@ -246,6 +265,10 @@ export async function askOrcaText(
         break;
       } catch (err) {
         verificationError = err;
+        if (err instanceof OrcaReadIdentityMismatchError) {
+          release = false;
+          throw new OrcaAskError('Orca read returned a contradictory runtime or Home identity.', 'reconcile');
+        }
         if (attempt + 1 < attempts && !signal?.aborted && performance.now() < deadline) {
           try { await delay(Math.min(50, Math.max(1, remaining(deadline))), undefined, signal ? { signal } : undefined); }
           catch { /* Preserve the local interruption/deadline classification below. */ }

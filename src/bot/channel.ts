@@ -41,6 +41,7 @@ import {
 } from '../config/schema';
 import { resolveAppSecret } from '../config/secret-resolver';
 import { log, reportMetric, withTrace } from '../core/logger';
+import type { OrcaAnswerRecoveryResult } from './orca-recovery-control';
 import { MediaCache, type LocalAttachment } from '../media/cache';
 import {
   toPolicyAttachment,
@@ -175,7 +176,7 @@ export interface BridgeChannel {
   channel: LarkChannel;
   disconnect(): Promise<void>;
   activateOrcaDispatch?(): Promise<void>;
-  recoverOrcaAnswerOnce?(appId: string, sourceMessageId: string): Promise<'recovered' | 'refused' | 'deferred'>;
+  recoverOrcaAnswerOnce?(appId: string, sourceMessageId: string): Promise<OrcaAnswerRecoveryResult>;
 }
 
 export interface StartChannelDeps {

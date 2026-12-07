@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
 
-export type OrcaAnswerRecoveryResult = 'recovered' | 'refused' | 'deferred';
+export type OrcaAnswerRecoveryResult = 'recovered' | 'refused' | 'deferred' | 'terminal';
 type RequestState = 'pending' | 'claimed' | 'completed';
 interface RequestRecord {
   version: 1;
@@ -34,7 +34,7 @@ function validRequest(value: unknown): value is RequestRecord {
     typeof r.sourceMessageId === 'string' && !!r.sourceMessageId.trim() && !r.sourceMessageId.includes('\0') &&
     Number.isSafeInteger(r.createdAt) && Number.isSafeInteger(r.expiresAt) &&
     (r.state === 'pending' || r.state === 'claimed' || r.state === 'completed') &&
-    (r.state === 'completed' ? ['recovered', 'refused', 'deferred'].includes(String(r.outcome)) : r.outcome === undefined) &&
+    (r.state === 'completed' ? ['recovered', 'refused', 'deferred', 'terminal'].includes(String(r.outcome)) : r.outcome === undefined) &&
     Object.keys(r).every(key => ['version', 'requestId', 'appId', 'sourceMessageId', 'createdAt', 'expiresAt', 'state', 'outcome'].includes(key));
 }
 

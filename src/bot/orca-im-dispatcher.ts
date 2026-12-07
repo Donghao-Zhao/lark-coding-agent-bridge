@@ -158,7 +158,7 @@ export class OrcaImDispatcher {
   }
 
   /** One explicit attempt against one authorized legacy answer/reconcile row. */
-  async recoverAnswerOnce(appId: string, sourceMessageId: string): Promise<'recovered' | 'refused' | 'deferred'> {
+  async recoverAnswerOnce(appId: string, sourceMessageId: string): Promise<'recovered' | 'refused' | 'deferred' | 'terminal'> {
     let key: string;
     try { key = orcaLedgerKey(appId, sourceMessageId); }
     catch { return 'refused'; }
@@ -188,9 +188,30 @@ export class OrcaImDispatcher {
         if (!receipt || !isDeepStrictEqual(receipt, accepted)) return 'refused';
       } catch { return 'refused'; }
 
+      const selected = {
+        key: record.key, appId: record.appId, sourceMessageId: record.sourceMessageId,
+        source: structuredClone(source), dispatchToken: record.dispatchToken, accepted: structuredClone(accepted),
+      };
       const result = await this.ask(record);
       if (!result || result === 'defer') return 'deferred';
-      return await this.process(result) === 'defer' ? 'deferred' : 'recovered';
+      await this.process(result);
+      let committed: OrcaLedgerRecord | undefined;
+      try { committed = await this.opts.ledger.get(key); }
+      catch { return 'deferred'; }
+      if (!committed || committed.key !== selected.key || committed.appId !== selected.appId ||
+          committed.sourceMessageId !== selected.sourceMessageId || committed.dispatchToken !== selected.dispatchToken ||
+          !isDeepStrictEqual(committed.source, selected.source) ||
+          !isDeepStrictEqual(committed.accepted, selected.accepted)) return 'deferred';
+      if (committed.status === 'outbound_sent' && typeof committed.sentReply?.feishuMessageId === 'string' &&
+          committed.sentReply.feishuMessageId.trim().length > 0 &&
+          committed.verifiedAnswer?.requestId === selected.accepted.requestId &&
+          committed.verifiedAnswer.orcaSessionId === selected.accepted.orcaSessionId) return 'recovered';
+      if (committed.status === 'failed_terminal' && committed.terminalFailure && !committed.sentReply &&
+          !committed.outboundClaim &&
+          (committed.terminalFailure.reasonCode !== 'answer_unverifiable' || committed.answerHomeSettled === true) &&
+          (!committed.bodylessTerminal || committed.bodylessHomeSettled === true) &&
+          (!committed.stopRequestedBy || committed.stopHomeSettled === true)) return 'terminal';
+      return 'deferred';
     } catch { return 'deferred'; }
     finally { this.targetedRecoveryAttempts.delete(key); }
   }
@@ -241,7 +262,7 @@ export class OrcaImDispatcher {
         if (this.stopSignal.signal.aborted) return;
         const claim = await claimNextOrcaAnswerRecoveryRequest(this.opts.ledger.filePath);
         if (!claim) return;
-        let outcome: 'recovered' | 'refused' | 'deferred' = 'deferred';
+        let outcome: 'recovered' | 'refused' | 'deferred' | 'terminal' = 'deferred';
         try { outcome = await this.recoverAnswerOnce(claim.request.appId, claim.request.sourceMessageId); }
         catch { outcome = 'deferred'; }
         await finishOrcaAnswerRecoveryRequest(claim.file, claim.request.requestId, outcome).catch(() => {});

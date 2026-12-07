@@ -2,7 +2,8 @@ import { join } from 'node:path';
 import { resolveAppPaths } from '../../config/app-paths';
 import { loadRootConfig, runtimeProfileConfig } from '../../config/profile-store';
 import { orcaLedgerRootDir } from '../../bot/orca-ledger';
-import { createOrcaAnswerRecoveryRequest, discardCompletedOrcaAnswerRecoveryRequest, waitForOrcaAnswerRecoveryRequest } from '../../bot/orca-recovery-control';
+import { createOrcaAnswerRecoveryRequest, discardCompletedOrcaAnswerRecoveryRequest, waitForOrcaAnswerRecoveryRequest,
+  type OrcaAnswerRecoveryResult } from '../../bot/orca-recovery-control';
 import { readAndPrune, isAlive } from '../../runtime/registry';
 
 export interface OrcaAnswerRecoveryOptions {
@@ -14,7 +15,7 @@ export interface OrcaAnswerRecoveryOptions {
 }
 
 /** Submit one explicit request to the already-running bridge dispatcher. */
-export async function runOrcaAnswerRecovery(options: OrcaAnswerRecoveryOptions): Promise<'recovered' | 'refused' | 'deferred'> {
+export async function runOrcaAnswerRecovery(options: OrcaAnswerRecoveryOptions): Promise<OrcaAnswerRecoveryResult> {
   const { profile, appId, sourceMessageId } = options;
   if (!profile.trim() || !appId.trim() || !sourceMessageId.trim() || sourceMessageId.includes('\0')) {
     throw new Error('profile, app ID and source message ID are required');

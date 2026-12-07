@@ -5,8 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'tsup';
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
-import { askOrcaText } from '../../src/agent/orca/ask';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 
 const cwd = process.cwd();
 const business = '--environment=remote\n \t" `echo x` $(echo x) & | ;  ';
@@ -20,7 +19,7 @@ const session = () => 'orca_session_id:' + id;
 
 beforeAll(async () => {
   out = await mkdtemp(join(cwd, 'node_modules', '.bridge-orca-ask-'));
-  await build({ entry: { bridge: 'src/cli/index.ts' }, config: false, outDir: out, format: ['esm'],
+  await build({ entry: { bridge: 'src/cli/index.ts', ask: 'src/agent/orca/ask.ts' }, config: false, outDir: out, format: ['esm'],
     outExtension: () => ({ js: '.mjs' }), loader: { '.html': 'text' }, silent: true });
 });
 afterAll(() => rm(out, { recursive: true, force: true }));
@@ -62,6 +61,23 @@ function expectRefusal(result: Awaited<ReturnType<typeof run>>) {
 function homeLockExists() {
   return access(join(dir, '.lark-channel', 'registry', 'locks', 'orca-ask', id + '.lock'))
     .then(() => true, () => false);
+}
+
+async function runDirect() {
+  const script = join(dir, 'ask-direct.mjs');
+  await writeFile(script, [
+    "import { pathToFileURL } from 'node:url';",
+    'const { askOrcaText } = await import(pathToFileURL(process.env.ORCA_ASK_BUNDLE).href);',
+    'const [session, text] = process.argv.slice(2);',
+    "try { await askOrcaText(session, text); process.stdout.write(JSON.stringify({ disposition: 'answered' })); }",
+    "catch (error) { process.stdout.write(JSON.stringify({ disposition: error?.disposition ?? 'unknown' })); process.exitCode = 1; }",
+  ].join('\n'));
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LARK_CHANNEL_HOME: join(dir, 'bridge-state'),
+    ORCA_CLI_COMMAND: process.execPath, ORCA_ENVIRONMENT: 'other-host', ORCA_ASK_BUNDLE: join(out, 'ask.mjs') };
+  return new Promise<{ code: number | string | undefined; stdout: string; stderr: string }>(resolve => {
+    execFile(process.execPath, [script, session(), business], { cwd: dir, env, encoding: 'utf8', timeout: 10_000 },
+      (error, stdout, stderr) => resolve({ code: error ? error.code ?? undefined : 0, stdout, stderr }));
+  });
 }
 
 it('returns the full answer twice for identical input, independently binding each send and its wait', async () => {
@@ -207,18 +223,10 @@ it.each(['shared'])(
 it.each(['failure', 'cancellation', 'refused'])(
   'releases only this no-checkpoint ask Home with terminal disposition for %s', async scenario => {
     await setup(scenario);
-    const originalCwd = process.cwd();
-    vi.stubEnv('HOME', dir);
-    vi.stubEnv('USERPROFILE', dir);
-    vi.stubEnv('ORCA_CLI_COMMAND', process.execPath);
-    process.chdir(dir);
-    try {
-      await expect(askOrcaText(session(), business)).rejects.toMatchObject({
-        disposition: 'terminal',
-      });
-    } finally {
-      process.chdir(originalCwd);
-    }
+    const result = await runDirect();
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout)).toEqual({ disposition: 'terminal' });
+    expect(result.stderr).toBe('');
     expect((await calls()).map(x => x.verb)).toEqual(['read', 'send', 'wait']);
     expect(await homeLockExists()).toBe(false);
     expect((await calls()).filter(x => x.verb === 'send')).toHaveLength(1);
