@@ -8,7 +8,9 @@ import {
   flushLogger,
   log,
   sanitizeLogsForDoctor,
+  withTrace,
 } from '../../../src/core/logger.js';
+import { telemetry } from '../../../src/core/telemetry.js';
 
 let logsDir = '';
 
@@ -45,6 +47,18 @@ describe('logger redaction', () => {
     expect(text).not.toContain('/Users/example/private/project');
     expect(text).toContain('[REDACTED]');
     expect(text).toContain('[REDACTED_PATH]');
+  });
+
+  it('keeps local diagnostics out of trace context and external telemetry', async () => {
+    const external = vi.spyOn(telemetry(), 'emit');
+    await withTrace({ traceId: 'trace-private', chatId: 'chat-private', msgId: 'message-private' }, async () => {
+      log.localInfo('orca', 'card-callback-ingress', { app: 'matched', tag: 'button', kind: 'view' });
+    });
+    await flushLogger();
+    const { ts, ...entry } = JSON.parse((await readTodayLog()).trim());
+    expect(typeof ts).toBe('string');
+    expect(entry).toEqual({ level: 'info', phase: 'orca', event: 'card-callback-ingress', app: 'matched', tag: 'button', kind: 'view' });
+    expect(external).not.toHaveBeenCalled();
   });
 
   it('redacts nested sdk args after stringify-style recursion', async () => {

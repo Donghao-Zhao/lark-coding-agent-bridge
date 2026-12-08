@@ -410,7 +410,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       log.info('intake', 'reject', { chatId: evt.chatId, reason: evt.reason });
     },
     cardAction: async (evt) => {
-      if (orca) return transportClosed ? undefined : orca.cardAction(evt);
+      if (orca) {
+        if (!transportClosed) return orca.cardAction(evt);
+        log.localInfo('orca', 'card-callback-ingress', { outcome: 'connection_closed' });
+        return;
+      }
       await withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
         await handleCardAction({
           channel,

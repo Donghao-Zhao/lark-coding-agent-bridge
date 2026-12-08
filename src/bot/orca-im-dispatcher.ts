@@ -189,9 +189,17 @@ export class OrcaImDispatcher {
   private readonly allowedStop = (source: OrcaLedgerSource) => this.opts.allowedStop?.(source) === true;
 
   async cardAction(evt: CardActionEvent) {
-    if (this.stopSignal.signal.aborted || evt.action.tag !== 'button' || !isRecord(evt.raw) || evt.raw.app_id !== this.opts.appId) return;
+    const rawApp = isRecord(evt.raw) ? evt.raw.app_id : undefined;
+    const app = typeof rawApp !== 'string' ? 'missing' : rawApp === this.opts.appId ? 'matched' : 'mismatch';
+    const tag = evt.action.tag === 'button' ? 'button' : 'unsupported';
     const action = readOrcaCardAction(evt.action.value);
-    if (!action) return;
+    const kind = !action ? 'invalid' : 'view' in action ? 'view' : 'stop';
+    log.localInfo('orca', 'card-callback-ingress', { app, tag, kind });
+    const localOutcome = (outcome: 'unavailable' | 'invalid_envelope' | 'binding_denied' | 'missing_event' |
+      'stop_denied' | 'answer_already_sent' | 'stop_recorded' | 'stop_not_committed' | 'handling_error' | 'callback_deadline') =>
+      log.localInfo('orca', 'card-callback-outcome', { kind, outcome });
+    if (this.stopSignal.signal.aborted) return localOutcome('unavailable');
+    if (app !== 'matched' || tag !== 'button' || !action || !isRecord(evt.raw)) return localOutcome('invalid_envelope');
     const eventId = evt.raw.event_id;
     const toast = (content: string) => ({ toast: { type: 'info', content } });
     const current = (record: OrcaLedgerRecord) => !this.stopSignal.signal.aborted && this.executionEligible(record) &&
@@ -201,26 +209,38 @@ export class OrcaImDispatcher {
       action.token === orcaCardToken(record.dispatchToken, record.appId, record.sourceMessageId);
     const run = async () => {
       const record = await this.opts.ledger.findLiveCard(this.opts.appId, evt.messageId);
-      if (!record || !current(record)) return toast('当前无法操作这张卡片。');
+      if (!record || !current(record)) {
+        localOutcome('binding_denied');
+        return toast('当前无法操作这张卡片。');
+      }
       if ('view' in action) {
-        if (typeof eventId !== 'string') return;
+        if (typeof eventId !== 'string') return localOutcome('missing_event');
         return await this.liveCards.showView(record, action.view, current, undefined, { ...action, eventId })
           ? undefined : toast('执行记录正在刷新，请稍后再试。');
       }
-      if (!this.allowedStop(record.source)) return toast('当前无法操作这张卡片。');
-      if (record.sentReply) return toast(stopNotices.already_sent);
+      if (!this.allowedStop(record.source)) {
+        localOutcome('stop_denied');
+        return toast('当前无法操作这张卡片。');
+      }
+      if (record.sentReply) {
+        localOutcome('answer_already_sent');
+        return toast(stopNotices.already_sent);
+      }
       const messageId = 'orca_card_stop_' + createHash('sha256').update(record.key).digest('hex');
       const source = { ...record.source, messageId, replyToMessageId: messageId };
       const command = await this.receiveStop(source, record.scopeId, record.sourceMessageId,
         { replyId: evt.messageId, token: action.token, allowed: current });
+      localOutcome(command ? 'stop_recorded' : 'stop_not_committed');
       return command ? toast('已记录停答请求。') : toast('卡片状态已变化，请查看原回复。');
     };
     // The SDK callback has a three-second window. Durable stop and ordered
     // card writes continue independently after the callback deadline.
     const controller = new AbortController();
     try {
-      return await Promise.race([run().catch(() => toast('当前无法确认卡片操作。')),
-        delay(1_500, undefined, { signal: controller.signal, ref: false })]);
+      return await Promise.race([run().catch(() => {
+        localOutcome('handling_error');
+        return toast('当前无法确认卡片操作。');
+      }), delay(1_500, undefined, { signal: controller.signal, ref: false }).then(() => localOutcome('callback_deadline'))]);
     } finally { controller.abort(); }
   }
 

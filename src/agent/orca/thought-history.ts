@@ -2,7 +2,8 @@ import type { OrcaAccepted } from './checkpoint';
 import { isDeepStrictEqual } from 'node:util';
 import { isRecord } from './prepared';
 import { validChatReceipt } from './send';
-import { orcaTraceTool, redactOrcaTraceText } from './trace-display';
+import { orcaToolInput, orcaTraceTool, redactOrcaTraceText } from './trace-display';
+import { executionTrialCommands, isTrialCommandName, toolTrialFixture, trialNativeToolMatches, type OrcaExecutionExpectation } from './tool-trial';
 
 export type OrcaThoughtDisplay = { state: 'running' | 'completed'; durationMs?: number };
 export type OrcaToolDisplay = {
@@ -14,7 +15,7 @@ export type OrcaTraceCall = Omit<OrcaToolDisplay, 'tool'> & ReturnType<typeof or
 export type OrcaProgressItem = Position & (OrcaThoughtDisplay | OrcaTraceCall & { callId: string; expanded?: true });
 export type OrcaThoughtSnapshot = {
   kind: 'own'; turnId: string; openerId: string; head: number; provider?: string; ended: boolean; items: OrcaProgressItem[];
-  durationMs?: number; partial?: true; rich?: true;
+  durationMs?: number; partial?: true; rich?: true; executionVerified?: true;
 };
 export type OrcaThoughtSample =
   | { kind: 'generic' }
@@ -179,7 +180,58 @@ export function supportsThoughtAcrossGap(page: Record<string, unknown>, accepted
   });
 }
 
-export function projectOrcaThoughtHistory(result: unknown, accepted: OrcaAccepted, rich = false, ownTerminalWindow = false): OrcaThoughtSample {
+function matchesTrialCommand(actual: unknown, command: string): boolean {
+  if (actual === command) return true;
+  const quoted = "'" + command.replaceAll("'", "'\\''") + "'";
+  return ['/bin/zsh -lc ', '/bin/bash -lc ', '/bin/zsh -c ', '/bin/bash -c '].some(prefix =>
+    actual === prefix + quoted || actual === prefix + JSON.stringify(command));
+}
+
+function matchesTrialNativeRow(body: Record<string, unknown>, trial: OrcaExecutionExpectation): boolean {
+  const native = trial.native.nativeTool;
+  if (typeof body.name !== 'string' || !trialNativeToolMatches(native, body.name)) return false;
+  const input = orcaToolInput(body.input);
+  if (native === 'feishu-cn/fetch_doc') {
+    const identity = body.mcpIdentity;
+    if (!isRecord(identity) || typeof identity.server !== 'string' || typeof identity.tool !== 'string') return false;
+    const qualified = `${identity.server}/${identity.tool}`;
+    return trialNativeToolMatches(native, qualified) && (body.name === qualified ||
+      body.name === `mcp__${identity.server}__${identity.tool}` ||
+      body.name === `mcp__${identity.server.replaceAll('-', '_')}__${identity.tool}`) && isRecord(input) &&
+      input.doc_id === trial.native.nativeDocId && input.limit === 200 && input.need_url === false && input.skip_task_detail === true &&
+      Object.keys(input).every(key => ['doc_id', 'limit', 'need_url', 'skip_task_detail'].includes(key));
+  }
+  if (native === 'Read') {
+    return body.mcpIdentity === undefined && isRecord(input) &&
+      (input.file_path ?? input.path) === toolTrialFixture(trial.id) && input.command === undefined && input.cmd === undefined;
+  }
+  const identity = body.mcpIdentity;
+  if (identity !== undefined && (!isRecord(identity) || typeof identity.server !== 'string' || typeof identity.tool !== 'string' ||
+      !trialNativeToolMatches(native, `${identity.server}/${identity.tool}`))) return false;
+  return input == null || isRecord(input) && Object.keys(input).length === 0;
+}
+
+function verifiesTrialExecution(rows: Row[], turnId: string, trial: OrcaExecutionExpectation): boolean {
+  const calls = rows.filter(row => row.body.kind === 'tool-call');
+  const commands = executionTrialCommands(trial.id, trial.long);
+  if (calls.length !== commands.length + 1 || calls.length !== trial.toolNames.length) return false;
+  const ids = new Set<string>();
+  return calls.every((row, index) => {
+    const { name, callId, state, endedAs } = row.body;
+    const turnScope = scope(row);
+    if (!root(row) || turnScope?.kind !== 'turn' || turnScope.turnItemId !== turnId || row.recovered === true ||
+        !key(callId) || ids.has(callId) || state !== 'completed' || endedAs !== undefined ||
+        typeof name !== 'string' || name !== trial.toolNames[index] || index > 0 && sourceOrder(calls[index - 1]!, row) >= 0) return false;
+    ids.add(callId);
+    const command = commands[index];
+    if (command === undefined) return matchesTrialNativeRow(row.body, trial);
+    const input = orcaToolInput(row.body.input);
+    return isTrialCommandName(name) && row.body.mcpIdentity === undefined && isRecord(input) && matchesTrialCommand(input.command, command);
+  });
+}
+
+export function projectOrcaThoughtHistory(result: unknown, accepted: OrcaAccepted, rich = false, ownTerminalWindow = false,
+  trial?: OrcaExecutionExpectation): OrcaThoughtSample {
   const chat = accepted.chat;
   if (!chat) return fenced;
   if (!isRecord(result) || !isRecord(result.page)) return generic;
@@ -233,6 +285,11 @@ export function projectOrcaThoughtHistory(result: unknown, accepted: OrcaAccepte
       window.some(row => root(row) && row.shortened === true && row.body.kind !== 'tool-call')) return generic;
   if (ours.recovered === true || window.some(row => root(row) && row.body.kind === 'message' && row.body.role === 'user' &&
       !openerIds.has(row.itemId)) || !soleInput(rows, sends, own, turnIndex, turnRow.itemId, previous)) return fenced;
+  if (trial) {
+    if (!rich || !ownTerminalWindow || body.state !== 'completed' ||
+        !verifiesTrialExecution(rows.slice(turnIndex + 1), turnRow.itemId, trial)) return fenced;
+    return { kind: 'own', turnId: turnRow.itemId, openerId: body.userItemId, head, ended: true, items: [], executionVerified: true };
+  }
 
   const provider = result.providerSession;
   if (provider !== undefined && (!isRecord(provider) || !key(provider.id) ||

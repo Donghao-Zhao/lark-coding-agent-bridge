@@ -26,6 +26,9 @@ export type OrcaToolTrialGrant = { id: string; grantSha256: string; profile?: st
 const nativeTools = ['Read', 'list_mcp_resources', 'list_mcp_resource_templates', 'mcp__clock__curr_time', 'feishu-cn/fetch_doc'] as const;
 export type OrcaTrialNativeTool = typeof nativeTools[number];
 export type OrcaTrialNative = { nativeTool: OrcaTrialNativeTool; nativeDocId?: string };
+export type OrcaExecutionExpectation = { id: string; long: boolean; native: OrcaTrialNative; toolNames: readonly string[] };
+const commandSlotNames = new Set(['shell', 'bash', 'Bash', 'exec_command', 'read', 'search', 'list']);
+export const isTrialCommandName = (name: string) => commandSlotNames.has(name);
 export type OrcaExecutionTrialGrant = OrcaToolTrialGrant & OrcaTrialNative;
 export type OrcaTrialGrant = OrcaToolTrialGrant | OrcaExecutionTrialGrant;
 export function isExecutionTrialGrant<T extends OrcaToolTrialGrant>(value: T): value is T & OrcaExecutionTrialGrant {

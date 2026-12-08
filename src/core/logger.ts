@@ -233,8 +233,8 @@ function redactId(value: unknown): unknown {
   return `...${value.slice(-6)}`;
 }
 
-function emit(level: Level, phase: string, event: string, fields: LogFields = {}): void {
-  const ctx = als.getStore() ?? {};
+function emit(level: Level, phase: string, event: string, fields: LogFields = {}, localOnly = false): void {
+  const ctx = localOnly ? {} : als.getStore() ?? {};
   const entry = sanitizeLogEntry({
     ts: formatLocalTimestamp(loggerOptions.now()),
     level,
@@ -250,8 +250,6 @@ function emit(level: Level, phase: string, event: string, fields: LogFields = {}
     }
   }
 
-  const externalEntry = sanitizeLogEntry(entry, EXTERNAL_SANITIZE);
-  const telemetrySafe = telemetryPayloadFromEntry(externalEntry);
   const s = getStream();
   if (s) {
     try {
@@ -260,6 +258,10 @@ function emit(level: Level, phase: string, event: string, fields: LogFields = {}
       /* swallow disk errors — logging should never crash the bot */
     }
   }
+  if (localOnly) return;
+
+  const externalEntry = sanitizeLogEntry(entry, EXTERNAL_SANITIZE);
+  const telemetrySafe = telemetryPayloadFromEntry(externalEntry);
 
   try {
     telemetry().emit({
@@ -456,6 +458,10 @@ function formatFields(fields: LogFields): string {
 }
 
 export const log = {
+  /** A profile-local diagnostic without message context or external telemetry. */
+  localInfo(phase: string, event: string, fields?: LogFields): void {
+    emit('info', phase, event, fields, true);
+  },
   info(phase: string, event: string, fields?: LogFields): void {
     emit('info', phase, event, fields);
   },

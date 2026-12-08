@@ -363,7 +363,10 @@ export class OrcaLiveCards {
     };
     const reserved = await this.ledger.reserveLiveCardView(record.key, eligible, completedTrace,
       gesture && { ...gesture, render, afterInteraction });
-    if (!reserved) return false;
+    if (!reserved) {
+      if (gesture) log.localInfo('orca', 'card-callback-outcome', { kind: 'view', outcome: 'unreserved' });
+      return false;
+    }
     const { viewSequence: sequence, viewWrite } = reserved.dmLiveCard!;
     const started = await this.ledger.startLiveCardCall<ViewResult>(record.key, r => {
       if (!eligible(r) || sequence === undefined || r.dmLiveCard?.viewSequence !== sequence ||
@@ -381,6 +384,7 @@ export class OrcaLiveCards {
     const outcome = started ? await started.pending : 'refused';
     if (!viewWrite) return outcome === 'confirmed';
     await this.ledger.recordLiveCardViewOutcome(record.key, viewWrite, outcome === 'unknown' && !this.transport.replayView ? 'refused' : outcome);
+    log.localInfo('orca', 'card-callback-outcome', { kind: 'view', outcome });
     if (outcome === 'interaction_busy' && gesture && !viewWrite.retried) {
       // 200810 explicitly rejects a write while the original callback is open.
       // Give the callback time to return before using the one ordered retry.

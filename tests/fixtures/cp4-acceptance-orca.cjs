@@ -114,12 +114,17 @@ async function main() {
       entries.push({ kind: 'message', role: 'user', text: prompt });
       if (trial || scenario === 'tool_answer' || scenario === 'long_answer') entries.push({ kind: 'tool', name: 'shell', state: 'completed' });
       if (execution) {
-        for (let i = 0; i < (execution[2] ? 9 : 2); i++) entries.push({ kind: 'tool', name: 'shell', state: 'completed',
+        const slot = fs.existsSync(file('execution-command-slot.json')) ? read('execution-command-slot.json') : undefined;
+        const calls = [];
+        for (let i = 0; i < (execution[2] ? 9 : 2); i++) calls.push({ kind: 'tool', name: slot?.index === i ? slot.name : 'shell', state: 'completed',
           ...(execution[2] && i === 1 && { shortened: true }) });
         if (!fs.existsSync(file('missing-execution-tool'))) {
           const native = fs.existsSync(file('execution-native-name.json')) ? read('execution-native-name.json') : execution[3];
-          entries.push({ kind: 'tool', name: native, state: 'completed' });
+          const nativeTool = { kind: 'tool', name: native, state: 'completed' };
+          if (fs.existsSync(file('execution-native-first'))) calls.unshift(nativeTool);
+          else calls.push(nativeTool);
         }
+        entries.push(...calls);
       }
       if (trial && fs.existsSync(file('extra-trial-tool'))) entries.push({ kind: 'tool', name: 'read', state: 'completed' });
       entries.push(assistant);

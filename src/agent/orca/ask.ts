@@ -5,11 +5,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { OrcaSendNotAdmitted, isRequestId, sendOrcaText, validChatReceipt, validateOrcaText } from './send';
 import { acquireOrcaHome, recoverStoppedOrcaTerminal } from './home-lock';
-import { hasOwnSuccessfulTurn, isBodylessTerminalProof, OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
+import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof, OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
   type OrcaTerminal, type OrcaWaitDisplay } from './checkpoint';
 import { frame, isRecord, maxToolEntries, orcaBaselineReadLimit, readLimit, toolSummary, validPrepared, validEntry, validCompletedTool } from './prepared';
-import { executionTrialCommands, executionTrialFromText, orcaToolQuestion, trialNativeToolMatches, validTrialNative,
-  type OrcaTrialNative } from './tool-trial';
+import { executionTrialCommands, executionTrialFromText, isTrialCommandName, orcaToolQuestion, trialNativeToolMatches, validTrialNative,
+  type OrcaExecutionExpectation, type OrcaTrialNative } from './tool-trial';
+import { createOrcaThoughtReader } from './thought-local';
 
 const localTarget = ['--environment=local', '--json'];
 const ordinaryWaitSeconds = 12;
@@ -166,7 +167,7 @@ function completeMessage(entry: Entry | undefined, role: string): entry is Entry
 function verifiedAnswer(
   before: OrcaPrepared['baseline'], after: Awaited<ReturnType<typeof readChat>>,
   prompt: string, nonce: string, trialText?: string, trialNative?: OrcaTrialNative, toolOptIn?: true,
-) {
+): { text: string; trial?: OrcaExecutionExpectation } {
   const start = '[bridge-reply ' + nonce + ']';
   const end = '[/bridge-reply ' + nonce + ']';
   const toolRequest = !!trialNative || !!toolOptIn;
@@ -202,18 +203,31 @@ function verifiedAnswer(
   if (trialText && trialNative) {
     const mode = executionTrialFromText(trialText);
     const calls = mode && executionTrialCommands(mode.id, mode.long).length;
-    const matches = tools.filter(entry => trialNativeToolMatches(trialNative.nativeTool, entry.name));
-    if (!calls || answer !== 'ACK-' + trialText || tools.length !== calls + 1 || approvals.length > tools.length || matches.length !== 1 ||
-        tools.some(entry => entry !== matches[0] && !/^(?:shell|bash|exec_command|read|list|search)$/iu.test(entry.name))) {
+    const last = tools.at(-1);
+    if (!mode || !calls || answer !== 'ACK-' + trialText || tools.length !== calls + 1 || approvals.length > tools.length ||
+        !last || !trialNativeToolMatches(trialNative.nativeTool, last.name) ||
+        tools.slice(0, -1).some(entry => !isTrialCommandName(entry.name))) {
       throw new Error('The Orca execution sample did not verify its complete command and tool interval.');
     }
-    return answer;
+    return { text: answer, trial: { ...mode, native: trialNative, toolNames: tools.map(entry => entry.name) } };
   }
   if (trialText && (answer !== 'ACK-' + trialText || tools.length !== 1 ||
       (tools[0]?.name !== 'read' && tools[0]?.name !== 'shell'))) throw new Error('The Orca trial did not produce its exact read-only sample result.');
-  if (toolOptIn) return answer;
+  if (toolOptIn) return { text: answer };
   const summary = toolSummary(tools);
-  return summary ? answer + '\n\n' + summary : answer;
+  return { text: summary ? answer + '\n\n' + summary : answer };
+}
+
+async function verifyExecution(accepted: OrcaAccepted, proof: OrcaTerminal, trial: OrcaExecutionExpectation, deadline: number, signal?: AbortSignal) {
+  if (!isExclusiveTerminalProof(accepted, proof)) return false;
+  const budget = Math.min(4_000, remaining(deadline));
+  const controller = new AbortController();
+  const sourceSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+  try {
+    const reading = createOrcaThoughtReader()(accepted, sourceSignal, Math.min(deadline, performance.now() + budget), undefined, true, true, trial);
+    const sample = await Promise.race([reading, delay(budget, undefined, { signal: sourceSignal, ref: false })]);
+    return sample?.kind === 'own' && sample.ended && sample.executionVerified === true;
+  } finally { controller.abort(); }
 }
 
 function validateResume(a: OrcaAccepted, token: string, session: string, id: string, text: string, trial?: string,
@@ -376,8 +390,12 @@ export async function askOrcaText(
     for (let attempt = 0; attempt < attempts; attempt++) {
       try {
         const after = await readChat(session, id, readLimit, remaining(deadline), signal, accepted.runtimeId);
-        answer = verifiedAnswer(accepted.baseline, after, accepted.prompt, nonce,
+        const candidate = verifiedAnswer(accepted.baseline, after, accepted.prompt, nonce,
           checkpoint?.toolTrialId ? text : undefined, nativeTool, toolOptIn);
+        if (candidate.trial && !await verifyExecution(accepted, proof, candidate.trial, deadline, signal)) {
+          throw new Error('The Orca execution sample did not prove the approved script and tool on its original turn.');
+        }
+        answer = candidate.text;
         verificationError = undefined;
         break;
       } catch (err) {

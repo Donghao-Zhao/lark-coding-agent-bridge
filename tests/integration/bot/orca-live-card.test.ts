@@ -16,6 +16,7 @@ import { renderLiveCard } from '../../../src/bot/orca-live-card-frames';
 import type { Controls } from '../../../src/commands';
 import { resolveAppPaths } from '../../../src/config/app-paths';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
+import { log } from '../../../src/core/logger';
 import { createRuntimeAgent } from '../../../src/runtime/agent-runtime';
 import { SessionStore } from '../../../src/session/store';
 import { WorkspaceStore } from '../../../src/workspace/store';
@@ -352,48 +353,43 @@ function executionHistory(a: OrcaAccepted, markerId: string, ended: boolean, lon
   const commands = executionTrialCommands(markerId, long);
   const [server, tool] = nativeName.split('/');
   const output = 'PUBLIC-LONG-OUTPUT\n'.repeat(1_200);
-  const credentialFixtures = new Map(long ? [
-    [2, { input: { command: 'curl -OJsu fixture:SHELL-CLUSTER-SECRET https://fixture.invalid', description: 'public detail '.repeat(20) },
-      output: 'SHELL-CLUSTER-SECRET' }],
-    [3, { input: { argv: ['curl', '-OJsufixture:ARGV-CLUSTER-SECRET', 'https://fixture.invalid'], description: 'public detail '.repeat(20) },
-      output: 'ARGV-CLUSTER-SECRET' }],
-    [4, { input: { argv: ['curl', '-OJsb', 'session=ARGV-COOKIE-SECRET', 'https://fixture.invalid'], description: 'public detail '.repeat(20) },
-      output: 'ARGV-COOKIE-SECRET' }],
-    [5, { input: { command: 'curl --proxy-cert=fixture.p12:SHELL-CERT-SECRET https://fixture.invalid', description: 'public detail '.repeat(20) },
-      output: 'SHELL-CERT-SECRET' }],
-    [6, { input: { args: ['/usr/bin/printenv', 'DEMO_API_KEY'], description: 'public detail '.repeat(20) },
-      output: 'SOURCE-ARGV-SECRET' }],
-    [9, { input: { api_key: 'MCP-ECHO-SECRET', description: 'public detail '.repeat(20) },
-      output: JSON.stringify({ content: 'Public synthetic fetch_doc body. This line echoed MCP-ECHO-SECRET.' }) }],
-  ] : []);
+  const nativeDocId = 'TestingExistingDoc123456';
+  const credentialFixtures = long ? new Map([
+    [2, 'SHELL-CLUSTER-SECRET'], [3, 'ARGV-CLUSTER-SECRET'], [4, 'ARGV-COOKIE-SECRET'],
+    [5, 'SHELL-CERT-SECRET'], [6, 'SOURCE-ARGV-SECRET'],
+  ]) : new Map<number, string>();
   const call = (index: number, sequence: number, sequenceIndex = 0, expand = false) => ({
     itemId: `private-row-${index}`, sequence, sequenceIndex, revision: ended ? 3 : 1,
     turnScope: { kind: 'turn', turnItemId: base.page.latestTurn.itemId },
     body: { kind: 'tool-call', callId: `private-call-${index}`, name: commands[index] ? 'shell' : nativeName,
       ...(!commands[index] && { mcpIdentity: { server, tool } }),
       state: ended ? 'completed' : 'running',
-      input: credentialFixtures.get(index)?.input ?? { command: commands[index], description: 'synthetic flag '.repeat(index === 0 ? 50 : 1),
-        nested: { clientSecret: 'INPUT-SECRET', boundary: '<at id="all">sample</at>',
+      input: !commands[index] ? { doc_id: nativeDocId, limit: 200, need_url: false, skip_task_detail: true } :
+        { command: commands[index], description: 'synthetic flag '.repeat(index === 1 || credentialFixtures.has(index) ? 50 : 1),
+        nested: { clientSecret: credentialFixtures.get(index) ?? 'INPUT-SECRET', boundary: '<at id="all">sample</at>',
           argv: ['sample-tool', '--token', 'ARGV-SECRET', '-H', 'ARGV-HEADER-SECRET', '--api-key=ARGV-EQUALS-SECRET',
             '--oauth2-bearer', 'ARGV-OAUTH-SECRET'],
           shellArgs: ['curl -ufixture:SHELL-USER-SECRET https://fixture.invalid',
             'curl --proxy-user fixture:SHELL-PROXY-SECRET https://fixture.invalid'] } },
       ...(ended && { durationMs: index === 0 ? 1_200 : 10,
         output: { head: long && index === 1 ? expand ? output : output.slice(0, 16_384) :
-          credentialFixtures.get(index)?.output ?? 'token=OUTPUT-SECRET\nsynthetic output',
+          credentialFixtures.get(index) ?? (!commands[index] ? JSON.stringify({
+            content: 'Public synthetic fetch_doc body. This line echoed ' + nativeDocId + '.',
+          }) : 'token=OUTPUT-SECRET\nsynthetic output'),
           truncated: long && index === 1 && !expand } }) },
   });
-  if (ended) items.push(call(1, 18)); // Missed while live and earlier than the visible stable ID.
-  items.push(call(0, 19));
+  if (ended) items.push(call(0, 18)); // Missed while live and earlier than the visible stable ID.
+  items.push(call(1, 19));
   if (ended) for (let i = 2; i <= commands.length; i++) items.push(call(i, 18 + i));
   const last = Number(items.at(-1)!.sequence);
   const result = { ...base, page: { ...base.page, items, hasOlder: ended, latestTurn: { ...base.page.latestTurn, turn: lifecycle },
     window: { ...base.page.window, newest: { epoch: a.chat!.epoch, sequence: last } },
     liveCursor: { epoch: a.chat!.epoch, sequence: ended ? 80 : 30 } } };
-  return { result, expandedItem: call(1, 18, 0, true), output };
+  return { result, expandedItem: call(1, 19, 0, true), output };
 }
 
 it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer before a bounded trace reconciliation, then paginates the same card', async () => {
+  const diagnostic = vi.spyOn(log, 'localInfo');
   const nativeDocId = 'TestingExistingDoc123456';
   const trial = await armTrial({ nativeTool: 'feishu-cn/fetch_doc', nativeDocId }, 'long');
   const nativeName = 'feishu/fetch-doc';
@@ -403,14 +399,14 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   await writeFile(marker('history.json'), JSON.stringify(Array.from({ length: 105 }, (_, index) =>
     ({ kind: 'message', role: 'assistant', text: `earlier ${index}` }))));
   await writeFile(marker('execution-native-name.json'), JSON.stringify(nativeName));
-  const h = await openThought(id, async a => {
+  const h = await openThought(id, a => {
     if (!ending) return executionHistory(a, trial.id, false, true, nativeName).result;
     finalSource = executionHistory(a, trial.id, true, true, nativeName);
+    return finalSource.result;
+  }, undefined, undefined, trial.text, async itemId => {
+    expect(itemId).toBe(finalSource.expandedItem.itemId);
     terminalRead.release();
     await releaseTerminal.promise;
-    return finalSource.result;
-  }, undefined, undefined, trial.text, itemId => {
-    expect(itemId).toBe(finalSource.expandedItem.itemId);
     return { item: finalSource.expandedItem };
   });
   expect((await row(id))?.executionTrial).toMatchObject({ id: trial.id, nativeTool: 'feishu-cn/fetch_doc', claimed: true });
@@ -447,7 +443,7 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   await vi.waitFor(() => expect(fake.visible(id)).toContain('9 条命令 · 1 次工具'), poll);
   expect(h.calls.filter(method => method === 'agentSession.item')).toHaveLength(1);
   expect((await row(id))?.dmLiveCard?.completedTrace?.rows).toHaveLength(11);
-  expect((await row(id))?.dmLiveCard?.completedTrace?.rows[1]).toMatchObject({ output: finalSource.output });
+  expect((await row(id))?.dmLiveCard?.completedTrace?.rows[2]).toMatchObject({ output: finalSource.output });
   expect(await readFile(ledger.filePath, 'utf8')).not.toMatch(/INPUT-SECRET|OUTPUT-SECRET|(?:ARGV|SHELL|SOURCE|MCP)-.*SECRET|private-(row|call)/u);
   await h.click(replyId, chatId, owner, originalButton);
   expect(executionElements(id).find(e => e.element_id === originalDetailId)?.expanded).toBe(true);
@@ -460,7 +456,7 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   const documentPanel = executionElements(id).find(element => element.element_id === `call_${document.id}`)!;
   await h.click(replyId, chatId, owner, documentPanel.elements!.find(element => element.tag === 'button')!.behaviors![0]!.value);
   expect(fake.content(id)).toContain('Public synthetic fetch_doc body. This line echoed [REDACTED].');
-  expect(fake.content(id)).not.toContain('MCP-ECHO-SECRET');
+  expect(fake.content(id)).not.toContain(nativeDocId);
   await h.click(replyId, chatId, owner, actionValue(id, '上一页记录')!);
   const shown = (await row(id))!.dmLiveCard!.viewSequence;
   await h.act({ messageId: replyId, chatId, operator: { openId: owner }, action: { tag: 'button', value: firstNext },
@@ -471,7 +467,7 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   await h.click(replyId, chatId, owner, secondNext);
   expect(fake.content(id)).toContain(`工具 · ${nativeName}`);
   await h.click(replyId, chatId, owner, actionValue(id, '上一页记录')!);
-  const longDetail = executionElements(id).filter(e => e.tag === 'collapsible_panel')[1]!;
+  const longDetail = executionElements(id).filter(e => e.tag === 'collapsible_panel')[2]!;
   await h.click(replyId, chatId, owner, longDetail.elements!.find(e => e.tag === 'button')!.behaviors![0]!.value);
   const detailAfter = actionValue(id, '下一段')!;
   expect(detailAfter).toBeDefined();
@@ -492,7 +488,56 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   expect(fake.mounted.get(id)).toHaveLength(1);
   expect(sent()).toHaveLength(1);
   expect(h.errors).toEqual([]);
+  expect(diagnostic).toHaveBeenCalledWith('orca', 'card-callback-ingress', { app: 'matched', tag: 'button', kind: 'view' });
+  expect(diagnostic).toHaveBeenCalledWith('orca', 'card-callback-outcome', { kind: 'view', outcome: 'confirmed' });
+  expect(JSON.stringify(diagnostic.mock.calls)).not.toContain(replyId);
 }, 12_000);
+
+it.runIf(process.platform === 'darwin').each(['native read', 'classified command', 'swapped commands', 'repeated command',
+  'native first', 'wrong document', 'wrong turn', 'wrong native identity'] as const)(
+  'requires the approved v2 execution on its bound source turn (%s)', async mode => {
+    const trial = await armTrial({ nativeTool: 'feishu-cn/fetch_doc', nativeDocId: 'TestingExistingDoc123456' }, 'long');
+    const id = 'om_bound_trial', authorized = executionTrialCommands(trial.id, true);
+    const nativeName = 'feishu/fetch-doc';
+    await writeFile(marker('execution-native-name.json'), JSON.stringify(nativeName));
+    if (mode === 'native read' || mode === 'classified command') {
+      await writeFile(marker('execution-command-slot.json'), JSON.stringify({ index: 0, name: 'read' }));
+    }
+    if (mode === 'native first') await writeFile(marker('execution-native-first'), '');
+    let ended = false;
+    let expanded: ReturnType<typeof executionHistory>['expandedItem'];
+    const h = await openThought(id, a => {
+      const fixture = executionHistory(a, trial.id, ended, true, nativeName);
+      expanded = fixture.expandedItem;
+      if (!ended) return fixture.result;
+      const first = fixture.result.page.items.find(item => item.itemId === 'private-row-0')!;
+      const second = fixture.result.page.items.find(item => item.itemId === 'private-row-1')!;
+      const native = fixture.result.page.items.find(item => item.itemId === 'private-row-9')!;
+      const body = (item: Record<string, unknown>) => item.body as { name: string; input: Record<string, unknown>; mcpIdentity?: unknown };
+      if (mode === 'native read') Object.assign(body(first), { name: 'read', input: { file_path: '/fixture/doc' } });
+      if (mode === 'classified command') {
+        Object.assign(body(first), { name: 'read', input: { command: "/bin/zsh -lc '" + authorized[0]!.replaceAll("'", "'\\''") + "'" } });
+      }
+      if (mode === 'repeated command' || mode === 'swapped commands') body(second).input.command = authorized[0];
+      if (mode === 'swapped commands') body(first).input.command = authorized[1];
+      if (mode === 'wrong document') body(native).input.doc_id = 'WrongFixtureDocument123';
+      if (mode === 'wrong turn') first.turnScope = { kind: 'turn', turnItemId: 'neighbor-turn' };
+      if (mode === 'wrong native identity') body(native).mcpIdentity = { server: 'feishu-cn', tool: 'fetch_doc' };
+      return fixture.result;
+    }, undefined, undefined, trial.text, () => ({ item: expanded }));
+    ended = true;
+    await release('wait');
+    if (mode === 'classified command') {
+      const result = await delivered(id);
+      expect(result.verifiedAnswer).toMatchObject({ requestId: h.a.requestId, text: 'ACK-' + trial.text });
+    } else {
+      await vi.waitFor(async () => expect((await row(id))?.terminalFailure?.reasonCode).toBe('answer_unverifiable'), poll);
+      expect((await row(id))?.verifiedAnswer).toBeUndefined();
+      expect((await row(id))?.sentReply).toBeUndefined();
+    }
+    expect(h.errors).toEqual([]);
+    expect(sent()).toHaveLength(1);
+  }, 12_000);
 
 it.runIf(process.platform === 'darwin').each(['neighbor name', 'wrong nonce'] as const)(
   'retains proven same-card trace on answer verification failure (%s)', async mismatch => {
@@ -627,6 +672,7 @@ it.runIf(process.platform === 'darwin')('refuses a missing, revoked, or unverifi
 }, 12_000);
 
 it('binds the stop button to the authenticated card and records exactly one durable stop', async () => {
+  const diagnostic = vi.spyOn(log, 'localInfo');
   const h = await open(true, true, true, undefined, [owner, other]);
   await hold('wait');
   const id = 'om_execution_stop';
@@ -646,6 +692,8 @@ it('binds the stop button to the authenticated card and records exactly one dura
   const action = { tag: 'button', value: payload };
   await h.act({ messageId: replyId, chatId, operator: { openId: owner }, action,
     raw: { app_id: 'cli_wrong_app' } } as unknown as Parameters<EventMap['cardAction']>[0]);
+  await h.act({ messageId: replyId, chatId, operator: { openId: owner },
+    action: { tag: 'unsupported-private-tag', value: { opaque: 'arbitrary-client-value' } } } as unknown as Parameters<EventMap['cardAction']>[0]);
   await h.click(replyId, chatId, owner, payload);
   await vi.waitFor(() => expect(service.events('reply', id)).toHaveLength(1), poll);
   expect(JSON.stringify(service.events('reply', id))).toContain('Orca 运行取消未获确认');
@@ -655,6 +703,15 @@ it('binds the stop button to the authenticated card and records exactly one dura
   expect((await row(id))?.stopRequestedBy).toBe(stopped.stopRequestedBy);
   expect((await row(id))?.sentReply).toBeUndefined();
   expect(sent()).toHaveLength(1);
+  expect(diagnostic).toHaveBeenCalledWith('orca', 'card-callback-ingress', { app: 'matched', tag: 'button', kind: 'stop' });
+  expect(diagnostic).toHaveBeenCalledWith('orca', 'card-callback-ingress', { app: 'mismatch', tag: 'button', kind: 'stop' });
+  expect(diagnostic).toHaveBeenCalledWith('orca', 'card-callback-ingress', { app: 'missing', tag: 'unsupported', kind: 'invalid' });
+  expect(diagnostic).toHaveBeenCalledWith('orca', 'card-callback-outcome', { kind: 'stop', outcome: 'binding_denied' });
+  expect(diagnostic).toHaveBeenCalledWith('orca', 'card-callback-outcome', { kind: 'stop', outcome: 'stop_recorded' });
+  const logged = JSON.stringify(diagnostic.mock.calls);
+  for (const privateValue of [replyId, chatId, owner, appId, 'cli_wrong_app', 'unsupported-private-tag', 'arbitrary-client-value', payload.token]) {
+    expect(logged).not.toContain(privateValue);
+  }
 }, 12_000);
 
 it.runIf(process.platform === 'darwin')('keeps the pure Thought lifecycle for an ordinary owner DM', async () => {
