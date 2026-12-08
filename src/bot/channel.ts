@@ -303,6 +303,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         imAccess(controls, source, bot).ok;
     },
     strictPolicy: () => controls.profileConfig.orca?.mentionGroups !== undefined,
+    dmFinalCard: () => controls.profileConfig.orca?.dmFinalCard === true,
   }) : undefined;
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 

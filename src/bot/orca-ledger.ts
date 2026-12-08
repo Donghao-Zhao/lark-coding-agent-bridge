@@ -3,10 +3,12 @@ import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof, matchesOrcaTerminal, type OrcaTerminal } from '../agent/orca/checkpoint';
+import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof, matchesOrcaTerminal,
+  type OrcaTerminal, type OrcaWaitDisplay } from '../agent/orca/checkpoint';
 import { validateOrcaText } from '../agent/orca/send';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
+import { renderOrcaFinalCard, type OrcaFinalCard } from './orca-reply';
 
 export type OrcaLedgerStatus =
   | 'received' | 'send_prepared' | 'send_accepted' | 'answer_verified'
@@ -66,7 +68,10 @@ export type StopNotice = 'choose_source' | 'not_admitted' | 'admission_unknown' 
 type StopAck = { notice: StopNotice; state: 'claimed' | 'sent' | 'unknown' | 'denied'; replyId?: string };
 
 type TypingPhase = 'pending' | 'add_unknown' | 'present' | 'remove_unknown' | 'settled';
+export type OrcaReactionType = 'OneSecond' | 'Typing';
 export interface OrcaTypingState {
+  /** Missing on pre-card Typing records. */
+  emojiType?: OrcaReactionType;
   phase: TypingPhase;
   cleanup: boolean;
   reactionId?: string;
@@ -99,6 +104,8 @@ export interface OrcaLedgerRecord {
   accepted?: OrcaAccepted;
   verifiedAnswer?: Answer & { verifiedAt: number };
   outboundPreparedAt?: number;
+  /** Immutable source reply payload and UUID, selected before claiming send. */
+  outboundCard?: OrcaFinalCard;
   outboundClaim?: { token: string; ownerId: string; claimedAt: number };
   lastOutcome?: Failure & { kind: OutcomeKind };
   terminalFailure?: Failure;
@@ -106,6 +113,7 @@ export interface OrcaLedgerRecord {
   sentReply?: { feishuMessageId: string; sentAt: number };
   uncertainty?: Failure & { lastConfirmedStatus: ConfirmedStatus };
   typing?: OrcaTypingState;
+  dmDisplay?: { oneSecond: OrcaTypingState; observation?: OrcaWaitDisplay };
   stopRequestedBy?: string;
   stopHomeSettled?: true;
   /** Exact own-success proof for the accepted /stop request. Retains the legacy field name. */
@@ -150,19 +158,20 @@ export type OrcaAnswerTerminalResult =
 
 type Inbound = {
   source: OrcaLedgerSource; scopeId: string; inboundText: string; orcaSessionId?: string; typing?: true;
+  dmFinalCard?: true;
 };
 type Attempt = (lease: { token: string; record: Readonly<OrcaLedgerRecord> }) => Promise<OrcaOutboundAttempt>;
 
 export interface OrcaMessageLedger {
   readonly filePath: string;
   now(): number;
-  recordInbound(input: Inbound): Promise<{ record: OrcaLedgerRecord; duplicate: boolean }>;
+  recordInbound(input: Inbound, allowed?: (source: OrcaLedgerSource) => boolean): Promise<{ record: OrcaLedgerRecord; duplicate: boolean }>;
   prepareSend(key: string, prepared: OrcaPrepared, guarded?: boolean): Promise<OrcaLedgerRecord>;
   claimSend(key: string, nonce: string): Promise<OrcaLedgerRecord>;
   recordSendNotAdmitted(key: string, nonce: string): Promise<OrcaLedgerRecord>;
   recordSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
   recordVerifiedAnswer(key: string, answer: Answer): Promise<OrcaLedgerRecord>;
-  prepareOutbound(key: string): Promise<OrcaLedgerRecord>;
+  prepareOutbound(key: string, renderCard?: boolean): Promise<OrcaLedgerRecord>;
   withOutboundClaim(key: string, ownerId: string, attempt: Attempt,
     allowed?: (source: OrcaLedgerSource) => boolean): Promise<OrcaOutboundClaimResult>;
   markUncertain(key: string, phase: OrcaLedgerPhase, reasonCode: string, expectedRevision: number): Promise<OrcaLedgerRecord>;
@@ -176,12 +185,14 @@ export interface OrcaMessageLedger {
   resolveOutboundSent(key: string, feishuMessageId: string): Promise<OrcaLedgerRecord>;
   get(key: string): Promise<OrcaLedgerRecord | undefined>;
   listRecoverable(): Promise<OrcaLedgerRecord[]>;
-  listTypingWork(appId: string, allowed?: (source: OrcaLedgerSource) => boolean): Promise<OrcaLedgerRecord[]>;
+  listTypingWork(appId: string, allowed?: (source: OrcaLedgerSource) => boolean, dmFinalCard?: () => boolean): Promise<OrcaLedgerRecord[]>;
   withTypingOwner(key: string, work: () => Promise<void>): Promise<void>;
   updateTyping(key: string, expected: TypingPhase, fields: {
     phase: TypingPhase; evidence: NonNullable<OrcaTypingState['evidence']>; reactionId?: string; backoff?: boolean;
-  }): Promise<OrcaLedgerRecord>;
+  }, emoji?: OrcaReactionType): Promise<OrcaLedgerRecord>;
   stopTyping(key: string, shouldStop: (source: OrcaLedgerSource) => boolean): Promise<OrcaLedgerRecord>;
+  recordWaitDisplay(key: string, sample: OrcaWaitDisplay,
+    canDisplay: (source: OrcaLedgerSource) => boolean): Promise<OrcaLedgerRecord>;
   recordStop(input: Inbound, targetId: string | undefined, allowed: StopAccess): Promise<OrcaLedgerRecord | undefined>;
   listStopAcks(appId: string): Promise<OrcaLedgerRecord[]>;
   claimStopAck(key: string, allowed: StopAccess): Promise<{ record: OrcaLedgerRecord; notice?: StopNotice }>;
@@ -193,7 +204,7 @@ export interface OrcaMessageLedger {
 type StopAccess = (source: OrcaLedgerSource) => boolean;
 
 class LedgerError extends Error {}
-type Code = 'invalid_input' | 'conflict' | 'invalid_state' | 'unknown_key' | 'invalid_snapshot' | 'storage' | 'busy';
+type Code = 'invalid_input' | 'conflict' | 'invalid_state' | 'unknown_key' | 'invalid_snapshot' | 'storage' | 'busy' | 'authorization_denied';
 function requireThat(condition: unknown, code: Code): asserts condition {
   if (!condition) throw new LedgerError('orca_ledger_' + code);
 }
@@ -336,6 +347,30 @@ function ended(status: OrcaLedgerStatus): boolean {
   return status === 'uncertain' || status === 'failed_terminal' || status === 'outbound_sent';
 }
 
+function pendingReaction(at: number, emojiType?: OrcaReactionType): OrcaTypingState {
+  return { phase: 'pending', cleanup: false, attempts: 0, updatedAt: at, ...(emojiType && { emojiType }) };
+}
+
+export function orcaReaction(record: OrcaLedgerRecord, emoji: OrcaReactionType) {
+  return emoji === 'OneSecond' ? record.dmDisplay?.oneSecond : record.typing;
+}
+
+function cleanupReaction(state: OrcaTypingState): OrcaTypingState {
+  return state.cleanup ? state : { ...state, cleanup: true };
+}
+
+function cleanupReactions(r: OrcaLedgerRecord): OrcaLedgerRecord {
+  const typing = r.typing && cleanupReaction(r.typing);
+  const wait = r.dmDisplay && cleanupReaction(r.dmDisplay.oneSecond);
+  if (typing === r.typing && wait === r.dmDisplay?.oneSecond) return r;
+  return { ...r, ...(typing && { typing }), ...(r.dmDisplay && wait && { dmDisplay: { ...r.dmDisplay, oneSecond: wait } }) };
+}
+
+function matchesWaitDisplay(a: OrcaAccepted | undefined, sample: OrcaWaitDisplay): boolean {
+  return !!a && !!sample && (sample.state === 'running' || sample.state === 'human_wait') &&
+    a.runtimeId === sample.runtimeId && a.orcaSessionId === sample.orcaSessionId && a.requestId === sample.requestId;
+}
+
 function validTyping(t: OrcaTypingState, r: OrcaLedgerRecord): boolean {
   if (!t || !integer(t.attempts) || !integer(t.updatedAt) || t.updatedAt < r.createdAt ||
       typeof t.cleanup !== 'boolean' || ((ended(r.status) || r.stopRequestedBy) && !t.cleanup) ||
@@ -359,7 +394,15 @@ function validateRecord(r: OrcaLedgerRecord): void {
   check(r && r.version === 1 && validSource(r.source) && r.appId === r.source.appId &&
     r.sourceMessageId === r.source.messageId && r.key === orcaLedgerKey(r.appId, r.sourceMessageId));
   check(id(r.scopeId) && optionalId(r.orcaSessionId) && id(r.dispatchToken) && typeof r.inboundText === 'string');
-  check(r.typing === undefined || validTyping(r.typing, r));
+  check(r.typing === undefined || validTyping(r.typing, r) && r.typing.emojiType === (r.dmDisplay ? 'Typing' : undefined));
+  if (r.dmDisplay !== undefined) {
+    const d = r.dmDisplay;
+    check(d && r.source.chatType === 'p2p' && (r.source.original || r.source.stopOrigin) && !r.stopCommand &&
+      validTyping(d.oneSecond, r) && d.oneSecond.emojiType === 'OneSecond');
+    check(d.observation === undefined || matchesWaitDisplay(r.accepted, d.observation));
+    check(!r.typing || (d.observation?.state === 'running' || d.observation?.state === 'human_wait' && r.typing.cleanup));
+    check(!r.verifiedAnswer || d.oneSecond.cleanup && (!r.typing || r.typing.cleanup));
+  }
   check(r.sendGate === undefined || r.prepared && (r.sendGate === 'started' || r.sendGate === 'prepared' && !r.accepted));
   check(r.sendNotAdmitted === undefined || r.sendNotAdmitted === true && r.prepared && r.sendGate &&
     !r.accepted && (r.status === 'send_prepared' || stoppedBeforeAdmission(r)));
@@ -407,6 +450,12 @@ function validateRecord(r: OrcaLedgerRecord): void {
     confirmTime(r.outboundPreparedAt);
     status = 'outbound_prepared';
     minRevision++;
+  }
+  if (r.outboundCard !== undefined) {
+    const card = r.outboundCard;
+    check(status === 'outbound_prepared' && r.dmDisplay && r.verifiedAnswer && card &&
+      uuid(card.uuid) && card.uuid !== r.dispatchToken && typeof card.content === 'string' &&
+      card.content === renderOrcaFinalCard(r.verifiedAnswer.text));
   }
   if (r.outboundClaim !== undefined) {
     check(status === 'outbound_prepared' && r.outboundClaim && id(r.outboundClaim.token) && id(r.outboundClaim.ownerId));
@@ -493,7 +542,11 @@ function validateRecords(records: OrcaLedgerRecord[]): void {
   }
 }
 
-type Snapshot = { version: 1 | 2; records: OrcaLedgerRecord[] };
+type Snapshot = { version: 1 | 2 | 3; records: OrcaLedgerRecord[] };
+
+function needsCardFormat(records: OrcaLedgerRecord[]) {
+  return records.some(r => r.dmDisplay !== undefined || r.outboundCard !== undefined);
+}
 
 // Old dispatchers interpret a settled /stop row as an ordinary received slash
 // command. Keep the format fence even after all stop work has settled.
@@ -527,9 +580,10 @@ async function readEnvelope(file: string): Promise<Snapshot> {
   }
   try {
     const snapshot = JSON.parse(bytes);
-    requireThat((snapshot?.version === 1 || snapshot?.version === 2) && Array.isArray(snapshot.records) &&
+    requireThat((snapshot?.version === 1 || snapshot?.version === 2 || snapshot?.version === 3) && Array.isArray(snapshot.records) &&
       hash(JSON.stringify(snapshot.records)) === snapshot.checksum, 'invalid_snapshot');
     validateRecords(snapshot.records);
+    requireThat(snapshot.version === 3 || !needsCardFormat(snapshot.records), 'invalid_snapshot');
     return snapshot;
   } catch {
     throw new LedgerError('orca_ledger_invalid_snapshot');
@@ -581,8 +635,7 @@ function needed(record: OrcaLedgerRecord | undefined): OrcaLedgerRecord {
 type Transition<R = OrcaLedgerRecord> = (record: R, at: number) => OrcaLedgerRecord | Promise<OrcaLedgerRecord>;
 function change(r: OrcaLedgerRecord, at: number, fields: Partial<OrcaLedgerRecord>): OrcaLedgerRecord {
   const next = { ...r, revision: r.revision + 1, updatedAt: at, ...fields };
-  if (next.typing && !next.typing.cleanup && ended(next.status)) next.typing = { ...next.typing, cleanup: true };
-  return next;
+  return ended(next.status) || next.dmDisplay && next.verifiedAnswer ? cleanupReactions(next) : next;
 }
 
 function uncertain(r: OrcaLedgerRecord, at: number, phase: OrcaLedgerPhase, reasonCode: string): OrcaLedgerRecord {
@@ -671,7 +724,8 @@ export function createOrcaMessageLedger(options: {
         if (index < 0) records.push(record);
         else records[index] = record;
         validateRecords(records);
-        await writeSnapshot(filePath, version === 2 || needsFormatFence(records) ? 2 : 1, records);
+        const format = version === 3 || needsCardFormat(records) ? 3 : version === 2 || needsFormatFence(records) ? 2 : 1;
+        await writeSnapshot(filePath, format, records);
         return record;
       });
     });
@@ -682,7 +736,7 @@ export function createOrcaMessageLedger(options: {
 
   async function readForRecovery() {
     const snapshot = await readEnvelope(filePath);
-    if (snapshot.version === 2 || !needsFormatFence(snapshot.records)) return snapshot.records;
+    if (snapshot.version !== 1 || !needsFormatFence(snapshot.records)) return snapshot.records;
     // A previous stop build could leave V1 rows, including settled commands.
     // Migrate the envelope atomically before dispatching anything from it.
     return withSnapshotLock(filePath, async () => {
@@ -750,9 +804,10 @@ export function createOrcaMessageLedger(options: {
 
   return {
     filePath, get, now: clock,
-    async recordInbound(input) {
+    async recordInbound(input, allowed) {
       requireThat(input && validSource(input.source) && id(input.scopeId) && optionalId(input.orcaSessionId) &&
-        typeof input.inboundText === 'string', 'invalid_input');
+        typeof input.inboundText === 'string' && (!input.dmFinalCard || !input.typing && input.orcaSessionId &&
+          input.source.chatType === 'p2p' && (input.source.original || input.source.stopOrigin)), 'invalid_input');
       const { appId, messageId, chatId, replyToMessageId, threadId, topicRootId, chatType, senderId, senderIdType } = input.source;
       const original = input.source.original && { ...input.source.original };
       const stopOrigin = input.source.stopOrigin && { ...input.source.stopOrigin };
@@ -772,12 +827,14 @@ export function createOrcaMessageLedger(options: {
           duplicate = true;
           return !r.orcaSessionId && input.orcaSessionId ? change(r, at, { orcaSessionId: input.orcaSessionId }) : r;
         }
+        requireThat(!allowed || allowed(input.source), 'authorization_denied');
         return { version: 1, key, appId, sourceMessageId: messageId,
           source: { ...source, ...(senderIdType ? { senderIdType } : {}), ...(original ? { original } : {}),
             ...(stopOrigin ? { stopOrigin } : {}) }, scopeId: input.scopeId,
           inboundText: input.inboundText, orcaSessionId: input.orcaSessionId, dispatchToken: mintToken(),
           status: 'received', revision: 1, createdAt: at, updatedAt: at,
-          ...(input.typing ? { typing: { phase: 'pending' as const, cleanup: false, attempts: 0, updatedAt: at } } : {}) };
+          ...(input.typing && { typing: pendingReaction(at) }),
+          ...(input.dmFinalCard && { dmDisplay: { oneSecond: pendingReaction(at, 'OneSecond') } }) };
       });
       return { record: needed(record), duplicate };
     },
@@ -807,10 +864,12 @@ export function createOrcaMessageLedger(options: {
     resolveSendAccepted: (key, a) => acceptance(key, a, true),
     recordVerifiedAnswer: (key, a) => answer(key, a, false),
     resolveVerifiedAnswer: (key, a) => answer(key, a, true),
-    prepareOutbound: key => update(key, (r, at) => {
+    prepareOutbound: (key, renderCard) => update(key, (r, at) => {
       if (r.stopRequestedBy || ['outbound_prepared', 'outbound_claimed', 'outbound_sent'].includes(r.status)) return r;
       requireThat(r.status === 'answer_verified', 'invalid_state');
-      return change(r, at, { status: 'outbound_prepared', outboundPreparedAt: at });
+      const content = renderCard && r.dmDisplay && r.verifiedAnswer ? renderOrcaFinalCard(r.verifiedAnswer.text) : undefined;
+      return change(r, at, { status: 'outbound_prepared', outboundPreparedAt: at,
+        ...(content && { outboundCard: { uuid: randomUUID(), content } }) });
     }),
     withOutboundClaim: (key, ownerId, attempt, allowed) => withKeyLock<OrcaOutboundClaimResult>(ownerFile(key),
       async () => ({ kind: 'busy', record: needed(await get(key)) }), async () => {
@@ -947,29 +1006,49 @@ export function createOrcaMessageLedger(options: {
     // This owner spans only reaction I/O. Never let a reaction write advance the
     // body's revision or invalidate an in-flight acceptance/outcome CAS.
     withTypingOwner: (key, work) => withKeyLock(join(directory, 'typing-' + hash(key) + '.lock'), async () => {}, work),
-    updateTyping: (key, expected, fields) => update(key, (r, at) => {
-      const t = r.typing;
+    updateTyping: (key, expected, fields, emoji = 'Typing') => update(key, (r, at) => {
+      const t = orcaReaction(r, emoji);
       requireThat(t && t.phase === expected, 'conflict');
       // A terminal transition can win between the worker's read and this claim.
       if (expected === 'pending' && fields.phase === 'add_unknown' && t.cleanup) return r;
       const attempts = fields.backoff ? Math.min(t.attempts + 1, 30) : t.attempts;
       const updatedAt = Math.max(at, t.updatedAt);
-      return { ...r, typing: { ...t, phase: fields.phase, evidence: fields.evidence, attempts, updatedAt,
+      const updated = { ...t, phase: fields.phase, evidence: fields.evidence, attempts, updatedAt,
         retryAt: fields.backoff ? updatedAt + Math.min(1000 * 2 ** (attempts - 1), 60_000) : undefined,
-        reactionId: fields.reactionId ?? t.reactionId } };
+        reactionId: fields.reactionId ?? t.reactionId };
+      if (emoji === 'OneSecond') return { ...r, dmDisplay: { ...r.dmDisplay!, oneSecond: updated } };
+      // Only a receipt or the exact App's paginated discovery confirms add.
+      // Commit that confirmation and release the waiting reaction together.
+      if (r.dmDisplay && updated.phase === 'present') {
+        return { ...r, typing: updated, dmDisplay: { ...r.dmDisplay, oneSecond: cleanupReaction(r.dmDisplay.oneSecond) } };
+      }
+      return { ...r, typing: updated };
     }),
-    stopTyping: (key, shouldStop) => update(key, r => !r.typing || r.typing.cleanup || !shouldStop(r.source)
-      ? r : { ...r, typing: { ...r.typing, cleanup: true } }),
-    listTypingWork: (appId, allowed) => safe(async () => {
+    stopTyping: (key, shouldStop) => update(key, r => shouldStop(r.source) ? cleanupReactions(r) : r),
+    recordWaitDisplay: (key, observation, canDisplay) => update(key, (r, at) => {
+      const d = r.dmDisplay;
+      if (!d || r.status !== 'send_accepted' || r.stopRequestedBy || d.observation?.state === 'human_wait' ||
+          !matchesWaitDisplay(r.accepted, observation) || !canDisplay(r.source)) return r;
+      if (observation.state === 'running') {
+        // Repeated observations cannot re-create a reaction that is cleaning up.
+        if (r.typing || d.oneSecond.cleanup) return r;
+        return { ...r, typing: pendingReaction(at, 'Typing'), dmDisplay: { ...d, observation: { ...observation } } };
+      }
+      return { ...r, ...(r.typing && { typing: cleanupReaction(r.typing) }), dmDisplay: { ...d, observation: { ...observation } } };
+    }),
+    listTypingWork: (appId, allowed, dmFinalCard) => safe(async () => {
       const now = clock();
       return (await readSnapshot(filePath)).filter(r => {
-        const t = r.typing;
-        if (r.appId !== appId || !t || t.phase === 'settled') return false;
+        if (r.appId !== appId) return false;
         // Evaluate the live policy on this read-only scan, even while the body
-        // dispatcher is waiting on another Home. Only a revoked present row
-        // needs a reaction owner; process() rechecks once it acquires that owner.
-        if (t.phase === 'present' && !t.cleanup) return allowed?.(r.source) === false;
-        return t.retryAt === undefined || t.retryAt <= now || t.phase === 'pending' && t.cleanup;
+        // dispatcher is waiting on another Home. process() rechecks under ownership.
+        const disabled = r.dmDisplay && dmFinalCard?.() === false;
+        return [r.typing, r.dmDisplay?.oneSecond].some(t => {
+          if (!t || t.phase === 'settled') return false;
+          if (!t.cleanup && (disabled || allowed?.(r.source) === false)) return true;
+          if (t.phase === 'present' && !t.cleanup) return false;
+          return t.retryAt === undefined || t.retryAt <= now || t.phase === 'pending' && t.cleanup;
+        });
       });
     }),
     recordStop: (input, targetId, allowed) => {
@@ -996,8 +1075,7 @@ export function createOrcaMessageLedger(options: {
         if (target.stopRequestedBy) return command;
         // Keep the body revision intact while a send receipt or outbound HTTP
         // result is in flight. Only the still-unclaimed work can be cancelled.
-        const stopped = { ...target, stopRequestedBy: key,
-          ...(target.typing ? { typing: { ...target.typing, cleanup: true } } : {}) };
+        const stopped = cleanupReactions({ ...target, stopRequestedBy: key });
         const unclaimed = (target.sendGate === 'prepared' || target.sendNotAdmitted) &&
           (target.status === 'send_prepared' || target.uncertainty?.lastConfirmedStatus === 'send_prepared');
         records[index] = target.status === 'received' || unclaimed

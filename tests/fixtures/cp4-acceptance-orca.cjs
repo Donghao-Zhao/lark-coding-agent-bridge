@@ -80,11 +80,13 @@ async function main() {
     const entries = read('history.json');
     if (!entries.some(entry => entry.role === 'user' && entry.text === prompt)) {
       const nonce = prompt.match(/\[bridge-reply ([a-f0-9-]+)\]/)?.[1];
-      const answer = prompt.includes('tokB') ? 'ACK-B' : 'ACK-A';
+      const answer = scenario === 'long_answer' ? '答'.repeat(4_001) : prompt.includes('tokB') ? 'ACK-B' : 'ACK-A';
       const text = nonce ? `[bridge-reply ${nonce}]\n${answer}\n[/bridge-reply ${nonce}]` : answer;
       const assistant = { kind: 'message', role: 'assistant', text };
       if (scenario === 'answer_unverifiable' && /tokA/u.test(prompt)) assistant.shortened = true;
-      entries.push({ kind: 'message', role: 'user', text: prompt }, assistant);
+      entries.push({ kind: 'message', role: 'user', text: prompt });
+      if (scenario === 'tool_answer') entries.push({ kind: 'tool', name: 'shell', state: 'completed' });
+      entries.push(assistant);
       write('history.json', entries);
     }
     return ok({ requestId, orcaSessionId, status: 'done', turn: 'own', outcome: 'success' });

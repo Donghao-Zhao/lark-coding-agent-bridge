@@ -37,9 +37,14 @@ async function main() {
     return;
   }
   if (verb === 'wait' && fs.existsSync(file('override-wait.json'))) {
-    const { code, wanted, wire } = JSON.parse(fs.readFileSync(file('override-wait.json'), 'utf8'));
+    const { code, wanted, wire, holdAfter } = JSON.parse(fs.readFileSync(file('override-wait.json'), 'utf8'));
     if (requestId === wanted) {
       if (fs.existsSync(file('capture-terminal-wire'))) fs.writeFileSync(file('terminal-wire-returned'), '');
+      record({ op: 'cli-wait-sample', requestId, stage: wire.result.stage, blockedOn: wire.result.blockedOn });
+      if (holdAfter) {
+        fs.unlinkSync(file('override-wait.json'));
+        fs.writeFileSync(file('hold-wait'), '');
+      }
       console.log(JSON.stringify(wire));
       process.exitCode = code;
       return;

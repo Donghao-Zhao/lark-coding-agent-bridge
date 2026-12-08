@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { OrcaSendNotAdmitted, isRequestId, sendOrcaText, validChatReceipt, validateOrcaText } from './send';
 import { acquireOrcaHome, recoverStoppedOrcaTerminal } from './home-lock';
 import { hasOwnSuccessfulTurn, isBodylessTerminalProof, OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
-  type OrcaTerminal } from './checkpoint';
+  type OrcaTerminal, type OrcaWaitDisplay } from './checkpoint';
 import { frame, isRecord, readLimit, toolSummary, validPrepared, validEntry, validCompletedTool } from './prepared';
 
 const localTarget = ['--environment=local', '--json'];
@@ -66,7 +66,14 @@ function remaining(deadline: number) {
 
 async function waitForTerminal(
   id: string, requestId: string, runtimeId: string, deadline: number, signal?: AbortSignal,
+  onDisplay?: OrcaRunCheckpoint['onWaitDisplay'],
 ): Promise<OrcaTerminal> {
+  let reportedRunning = false;
+  const display = (state: OrcaWaitDisplay['state']) => {
+    if (!onDisplay) return;
+    try { void Promise.resolve(onDisplay({ requestId, orcaSessionId: id, runtimeId, state })).catch(() => {}); }
+    catch { /* Display work cannot change the wait disposition. */ }
+  };
   for (;;) {
     const budget = remaining(deadline);
     const seconds = Math.min(12, Math.ceil(budget / 1000));
@@ -75,7 +82,16 @@ async function waitForTerminal(
     if (wait.runtimeId !== runtimeId || r.orcaSessionId !== id || r.requestId !== requestId) {
       throw new Error('Orca wait target or request ID could not be verified.');
     }
-    if (r.blockedOn !== undefined) throw new Error('Orca wait requires human input.');
+    const waiting = wait.code === 2 && r.status === 'timed_out' &&
+      (r.stage === 'queued' || r.stage === 'submitted' || r.stage === 'turn_running') &&
+      r.turn === undefined && r.outcome === undefined;
+    if (r.blockedOn !== undefined) {
+      if (waiting && r.reason === undefined && r.stage === 'turn_running' &&
+          (r.blockedOn === 'permission' || r.blockedOn === 'question')) {
+        display('human_wait');
+      }
+      throw new Error('Orca wait requires human input.');
+    }
     if (wait.code === 0 && r.status === 'done' && r.stage === undefined && r.reason === undefined &&
         (r.turn === 'own' || r.turn === 'shared') &&
         (r.outcome === 'success' || r.outcome === 'failure' || r.outcome === 'cancellation')) {
@@ -85,9 +101,13 @@ async function waitForTerminal(
         (r.reason === 'rejected_before_turn' || r.reason === 'send_refused')) {
       return { requestId, orcaSessionId: id, runtimeId, status: 'refused', reason: r.reason };
     }
-    if (wait.code === 2 && r.status === 'timed_out' &&
-        (r.stage === 'queued' || r.stage === 'submitted' || r.stage === 'turn_running') &&
-        r.turn === undefined && r.outcome === undefined) continue;
+    if (waiting) {
+      if (r.stage === 'turn_running' && r.reason === undefined && !reportedRunning) {
+        reportedRunning = true;
+        display('running');
+      }
+      continue;
+    }
     throw new Error('Orca wait did not establish a successful own turn.');
   }
 }
@@ -245,7 +265,7 @@ export async function askOrcaText(
     // A recovery visit can reach the lease using a snapshot from before
     // another owner checkpointed terminal evidence. Check again under ownership.
     if (resumed && checkpoint?.onTerminal) proof = await recoverStoppedOrcaTerminal(resumed);
-    proof ??= await waitForTerminal(id, accepted.requestId, accepted.runtimeId, deadline, signal);
+    proof ??= await waitForTerminal(id, accepted.requestId, accepted.runtimeId, deadline, signal, checkpoint?.onWaitDisplay);
     await finishCheckpointedTerminal(accepted, proof);
     if (!hasOwnSuccessfulTurn(proof)) {
       release = false; // Shared, failed, refused or non-own results cannot retire this request's Home.

@@ -1,6 +1,6 @@
 import type { LarkChannel } from '@larksuite/channel';
 import { existsSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { appendFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { OrcaAdapter } from '../../src/agent/orca/adapter';
@@ -28,7 +28,14 @@ if (mode === 'answer-home-proof-only') {
 }
 const agent = new OrcaAdapter({ session, timeoutMs: 12000 });
 const channel = { rawClient: { im: { v1: { message: {
-  async reply() { throw Error('unexpected child delivery'); },
+  async reply(request: { path: { message_id: string }; data: { msg_type: string } }) {
+    if (mode !== 'final-card-after-effect' || request.data.msg_type !== 'interactive') throw Error('unexpected child delivery');
+    const id = request.path.message_id;
+    const log = join(process.env.CP4_FAKE_ORCA_DIR!, 'audit.jsonl');
+    await appendFile(log, [JSON.stringify({ op: 'reply', id, request }),
+      JSON.stringify({ op: 'reply-effect-without-receipt', id })].join('\n') + '\n');
+    die();
+  },
 } } } } } as unknown as LarkChannel;
 if (mode === 'receipt') ledger.recordSendAccepted = async () => die();
 if (mode === 'terminal-proof') ledger.recordStoppedTerminal = async () => die();
@@ -97,7 +104,8 @@ if (mode === 'prepared') {
   const prepare = ledger.prepareSend;
   ledger.prepareSend = async (...args) => { await prepare(...args); die(); };
 }
-const dispatcher = new OrcaImDispatcher({ channel, agent, appId, session, ledger, allowed: () => true });
+const dispatcher = new OrcaImDispatcher({ channel, agent, appId, session, ledger, allowed: () => true,
+  dmFinalCard: () => mode === 'final-card-after-effect' });
 await dispatcher.start();
 for (;;) {
   const a = await read(key);

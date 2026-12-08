@@ -38,6 +38,7 @@ interface DispatcherOptions {
   allowed(source: OrcaLedgerSource): boolean;
   allowedStop?(source: OrcaLedgerSource): boolean;
   strictPolicy?(): boolean;
+  dmFinalCard?(): boolean;
 }
 
 /** One configured Home serves all the profile's IM scopes. Keep the queue
@@ -62,8 +63,10 @@ export class OrcaImDispatcher {
 
   constructor(private readonly opts: DispatcherOptions) {
     this.target = opts.session.slice('orca_session_id:'.length);
-    this.typing = new OrcaTyping(opts.ledger, opts.channel, opts.appId, opts.allowed);
+    this.typing = new OrcaTyping(opts.ledger, opts.channel, opts.appId, opts.allowed, this.dmFinalCardEnabled);
   }
+
+  private readonly dmFinalCardEnabled = () => this.opts.dmFinalCard?.() === true;
 
   async receive(msg: NormalizedMessage, scopeId: string, chatType: ChatMode,
     senderIdType?: OrcaLedgerSource['senderIdType'], original?: OrcaLedgerSource['original'],
@@ -89,26 +92,32 @@ export class OrcaImDispatcher {
     }
     const direct = original?.mentionedOpenId !== undefined || msg.mentionedBot && !msg.mentionAll;
     const typing = !slashCommand.test(msg.content) && (msg.chatType === 'p2p' || direct);
-    const input = { source, scopeId, inboundText: msg.content, orcaSessionId: this.target, ...(typing ? { typing: true as const } : {}) };
     // SDK 0.6.0 releases its delivery lock even when the handler throws.
     // Retain this exact authorized input through bounded local storage retries.
     for (const pause of [0, 75, 250, 750]) {
       if (pause) await delay(pause);
       try {
-        const { record, duplicate } = await this.opts.ledger.recordInbound(input);
-        if (!duplicate && record.typing) this.typing.wake(record.key);
+        // Intake also checked policy. Re-check after any local intake retry
+        // so a revoked sender cannot create a Stage 1 intent while queued here.
+        const stage = typing && source.chatType === 'p2p' && provenance && this.dmFinalCardEnabled();
+        if (stage && !this.opts.allowed(source)) return;
+        const input = { source, scopeId, inboundText: msg.content, orcaSessionId: this.target,
+          ...(stage ? { dmFinalCard: true as const } : typing ? { typing: true as const } : {}) };
+        const { record, duplicate } = await this.opts.ledger.recordInbound(input, stage ? this.opts.allowed : undefined);
+        if (!duplicate && (record.typing || record.dmDisplay)) this.typing.wake(record.key);
         this.enqueue(record);
         this.wake();
         return;
       } catch (err) {
         if (!(err instanceof Error)) throw err;
+        if (err.message === 'orca_ledger_authorization_denied') return;
         if (err.message === 'orca_ledger_conflict') {
           // A later REST lookup may reveal a thread absent from the first
           // delivery. Keep its original routing and immutable source identity.
           const prior = await this.opts.ledger.get(orcaLedgerKey(source.appId, msg.messageId));
           if (prior?.source.chatId === source.chatId && prior.source.senderId === source.senderId &&
               (prior.source.chatType === 'p2p') === (source.chatType === 'p2p') && prior.source.replyToMessageId === msg.messageId &&
-              prior.inboundText === input.inboundText && prior.orcaSessionId === this.target) {
+              prior.inboundText === msg.content && prior.orcaSessionId === this.target) {
             this.enqueue(prior);
             this.wake();
             return;
@@ -353,7 +362,7 @@ export class OrcaImDispatcher {
         const finishAccepted = record?.accepted?.session === this.opts.session && original &&
           (original.chatType === 'p2p' || original.mentionedOpenId !== undefined);
         const allowed = record && this.opts.allowed(record.source);
-        if (record?.typing && !allowed && !finishAccepted) {
+        if (record?.typing && !record.dmDisplay && !allowed && !finishAccepted) {
           // Preserve the body's existing disposition. A storage failure here
           // leaves the key queued for the next drain, including after restart.
           await this.opts.ledger.stopTyping(key, source => !this.stopSignal.signal.aborted && !this.opts.allowed(source));
@@ -365,7 +374,7 @@ export class OrcaImDispatcher {
           if (!record.verifiedAnswer) homeBlocked = true;
           continue;
         }
-        if (record?.typing) this.typing.wake(key);
+        if (record?.typing || record?.dmDisplay) this.typing.wake(key);
       } catch {
         // Always reread durable state on retry. A failed commit after an
         // external call must never repeat that call using an in-memory guess.
@@ -526,7 +535,7 @@ export class OrcaImDispatcher {
       await ledger.settleStoppedHome(record.key);
       return;
     }
-    if (record.status === 'answer_verified') await ledger.prepareOutbound(record.key);
+    if (record.status === 'answer_verified') await ledger.prepareOutbound(record.key, this.dmFinalCardEnabled());
     const result = await ledger.withOutboundClaim(record.key, this.ownerId, async ({ record: owned }) => {
       if (this.stopSignal.signal.aborted) return { kind: 'proven_not_sent', reasonCode: 'not_sent' };
       if (!owned.verifiedAnswer) return { kind: 'terminal', reasonCode: 'terminal' };
@@ -537,12 +546,13 @@ export class OrcaImDispatcher {
         if ((await ledger.get(owned.key))?.stopRequestedBy) return { kind: 'proven_not_sent', reasonCode: 'not_sent' };
         if (this.stopSignal.signal.aborted) return { kind: 'proven_not_sent', reasonCode: 'not_sent' };
         if (!this.opts.allowed(owned.source)) return { kind: 'terminal', reasonCode: 'authorization_denied' };
-        const feishuMessageId = await replyToOrcaSource(this.opts.channel, owned.source, owned.verifiedAnswer.text, owned.dispatchToken);
+        const feishuMessageId = await replyToOrcaSource(this.opts.channel, owned.source, owned.verifiedAnswer.text,
+          owned.dispatchToken, owned.outboundCard);
         return { kind: 'sent', feishuMessageId };
       } catch {
         return { kind: 'uncertain', reasonCode: 'reply_unknown' };
       }
-    }, source => !this.requiresStrictCheck(source) || this.opts.allowed(source));
+    }, source => !record.dmDisplay && !this.requiresStrictCheck(source) || this.opts.allowed(source));
     if (result.kind === 'busy') return 'defer';
     if (result.kind === 'reconcile' && result.record.status === 'outbound_claimed') {
       await ledger.markUncertain(record.key, 'outbound', 'reply_unknown', result.record.revision);
@@ -610,6 +620,12 @@ export class OrcaImDispatcher {
     const signal = this.stopSignal.signal;
     if (signal.aborted) return;
     let record = initial;
+    const onWaitDisplay: OrcaRunCheckpoint['onWaitDisplay'] = !record.dmDisplay ? undefined : sample => {
+      if (!this.dmFinalCardEnabled() || signal.aborted) return;
+      void ledger.recordWaitDisplay(key, sample,
+        source => !signal.aborted && this.dmFinalCardEnabled() && this.opts.allowed(source))
+        .then(() => this.typing.wake(key), () => log.warn('orca', 'wait-display-unavailable'));
+    };
     // This callback runs under the adapter's Home lock. Once another profile
     // extends Home history, a fresh read might no longer verify this answer.
     const onVerified = async (answer: { text: string; requestId: string; orcaSessionId: string }) => {
@@ -659,9 +675,9 @@ export class OrcaImDispatcher {
     let terminal: Extract<AgentEvent, { type: 'done' | 'error' }> | undefined;
     const run = agent.run({
       runId: dispatchToken, prompt: record.inboundText, signal,
-      orcaCheckpoint: record.accepted ? { mode: 'resume', dispatchToken, accepted: record.accepted, onVerified, onTerminal,
+      orcaCheckpoint: record.accepted ? { mode: 'resume', dispatchToken, accepted: record.accepted, onWaitDisplay, onVerified, onTerminal,
         onAnswerUnverifiable, onBodylessTerminal } : {
-        mode: 'new', dispatchToken, onVerified, onTerminal, onAnswerUnverifiable, onBodylessTerminal,
+        mode: 'new', dispatchToken, onWaitDisplay, onVerified, onTerminal, onAnswerUnverifiable, onBodylessTerminal,
         beforeSend: async (prepared) => {
           if (signal.aborted || record.status !== 'received') throw new Error('orca-send-unavailable');
           const claimed = await ledger.prepareSend(key, prepared, true);

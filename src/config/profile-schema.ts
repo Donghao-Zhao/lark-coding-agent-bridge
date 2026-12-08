@@ -27,6 +27,8 @@ export interface OrcaConfig {
   dmOnly?: boolean;
   /** Present on personal profiles that gate DMs by allowedUsers and groups by direct mention. */
   mentionGroups?: string[];
+  /** Opt in to two-phase reactions and a final card for new Orca DMs. */
+  dmFinalCard?: boolean;
 }
 
 /** Creation input only. The explicit list becomes access.allowedUsers in the saved profile. */
@@ -60,9 +62,13 @@ export function normalizeOrcaConfig(input: unknown, mode?: unknown): OrcaConfig 
   if (raw.timeoutMs !== undefined && (!Number.isSafeInteger(raw.timeoutMs) || raw.timeoutMs <= 0 || raw.timeoutMs > 2_147_483_647)) {
     throw new Error('Invalid Orca timeoutMs.');
   }
+  if (raw.dmFinalCard !== undefined && typeof raw.dmFinalCard !== 'boolean') {
+    throw new Error('orca.dmFinalCard must be a boolean.');
+  }
   return {
     session: raw.session,
     ...(raw.timeoutMs === undefined ? {} : { timeoutMs: raw.timeoutMs }),
+    ...(raw.dmFinalCard === undefined ? {} : { dmFinalCard: raw.dmFinalCard }),
     ...access,
   };
 }

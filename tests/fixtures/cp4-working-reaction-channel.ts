@@ -80,9 +80,9 @@ export class FeishuService {
     }
     return [...live.values()];
   }
-  seed(id: string) {
+  seed(id: string, reaction = 'Typing') {
     for (const [operator_type, operator_id, emoji] of [
-      ['app', 'cli_other_app', 'Typing'], ['user', 'ou_other_user', 'Typing'], ['app', appId, 'OK'],
+      ['app', 'cli_other_app', reaction], ['user', 'ou_other_user', reaction], ['app', appId, 'OK'],
     ] as const) this.log({ op: 'seed', id, rid: randomUUID(), operator: { operator_id, operator_type }, emoji });
     return this.visible(id);
   }
@@ -144,7 +144,7 @@ export class FeishuService {
     }
     const hasMore = (!page && this.listMode === 'page-error') || offset + items.length < rows.length;
     const next = hasMore ? 'after-' + items.at(-1)!.reaction_id : '';
-    this.log({ op: 'list', id, page, next, resultIds: items.map(row => row.reaction_id) });
+    this.log({ op: 'list', id, page, next, emoji: req.params?.reaction_type, resultIds: items.map(row => row.reaction_id) });
     return { code: 0, data: { items, has_more: hasMore, page_token: next } };
   }
   async reply(req: Reply) {

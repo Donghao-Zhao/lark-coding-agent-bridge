@@ -36,6 +36,13 @@ export interface OrcaVerified {
   orcaSessionId: string;
 }
 
+export interface OrcaWaitDisplay {
+  requestId: string;
+  orcaSessionId: string;
+  runtimeId: string;
+  state: 'running' | 'human_wait';
+}
+
 export type OrcaTerminal = {
   requestId: string;
   orcaSessionId: string;
@@ -78,6 +85,8 @@ export type OrcaRunCheckpoint = (
       onAccepted(accepted: OrcaAccepted): Promise<void> }
   | { mode: 'resume'; dispatchToken: string; accepted: OrcaAccepted }
 ) & {
+  // A display-only observation. The adapter never awaits this callback.
+  onWaitDisplay?(sample: OrcaWaitDisplay): void | Promise<void>;
   onVerified(answer: OrcaVerified): Promise<void>;
   // True authorizes /stop cleanup after exact own-success proof is durable in both places.
   onTerminal?(proof: OrcaTerminal, persistHomeProof: () => Promise<void>): Promise<boolean>;

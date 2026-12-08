@@ -45,7 +45,7 @@ let tmp: Awaited<ReturnType<typeof createTmpProfile>>;
 let bridge: BridgeChannel | undefined;
 let ledger: ReturnType<typeof createOrcaMessageLedger>;
 let service: FeishuService;
-let expectedAdds: string[];
+let expectedAdds: Array<[string, string]>;
 
 function marker(name: string) { return join(tmp.profile, name); }
 function hold(name: string) { return writeFile(marker(name), ''); }
@@ -97,9 +97,8 @@ afterEach(async context => {
       cli: calls().map(({ verb, timedOut, invalid }) => ({ verb, timedOut, invalid })) }));
     // Whole-channel assertions catch extra writes to a root, another scope,
     // foreign reactions, a fallback API, or a duplicate after the main check.
-    expect.soft(events.filter(e => e.op === 'add').map(e => e.id).sort(), 'source Typing POSTs').toEqual(expectedAdds.sort());
+    expect.soft(events.filter(e => e.op === 'add').map(e => [e.id, e.emoji]).sort(), 'source reaction POSTs').toEqual(expectedAdds.sort());
     for (const entry of events.filter(e => e.op === 'add')) {
-      expect.soft(entry.emoji).toBe('Typing');
       expect.soft(service.events('admission', entry.id)).toContainEqual(expect.objectContaining({ persisted: true }));
     }
     const applied = events.filter(e => e.op === 'applied');
@@ -116,9 +115,9 @@ afterEach(async context => {
   }
 });
 
-async function open(timeoutMs = 12000, allowedUsers = [allowed], mentionGroups = [listed], deferOrcaDispatch = false) {
+async function open(timeoutMs = 12000, allowedUsers = [allowed], mentionGroups = [listed], deferOrcaDispatch = false, dmFinalCard?: boolean) {
   const cfg = createDefaultProfileConfig({
-    agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs, mentionGroups },
+    agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs, mentionGroups, dmFinalCard },
     accounts: { app: { id: appId, tenant: 'feishu', secret: 'synthetic-gate6b' } },
     access: { allowedUsers, allowedChats: [], admins: [admin], requireMentionInGroup: true },
   });
@@ -138,7 +137,7 @@ async function open(timeoutMs = 12000, allowedUsers = [allowed], mentionGroups =
   return { inject: transport.inject, cfg, connection: bridge };
 }
 
-function expectAdds(...ids: string[]) { expectedAdds.push(...ids); }
+function expectAdds(...ids: string[]) { expectedAdds.push(...ids.map((id): [string, string] => [id, 'Typing'])); }
 function count(op: string, id?: string) { return service.events(op, id).length; }
 
 function stopMessage(id: string, parent?: string, options?: Parameters<typeof message>[1], root?: string) {
@@ -154,11 +153,352 @@ const replyText = (id: string) => service.events('reply', id).map(({ request }) 
   JSON.parse(request!.data.content).zh_cn.content[0][0].text as string);
 const leaseLink = () => join(tmp.root, '.lark-channel', 'registry', 'locks', 'orca-ask', 'gate6b_synthetic.lock');
 
-function overrideWait(a: OrcaAccepted, code: number, result: Record<string, unknown>) {
-  return writeFile(marker('override-wait.json'), JSON.stringify({ code, wanted: a.requestId,
-    wire: { ok: true, _meta: { runtimeId: a.runtimeId },
+function overrideWait(a: OrcaAccepted, code: number, result: Record<string, unknown>,
+  { runtimeId = a.runtimeId, holdAfter = false } = {}) {
+  return writeFile(marker('override-wait.json'), JSON.stringify({ code, wanted: a.requestId, holdAfter,
+    wire: { ok: true, _meta: { runtimeId },
       result: { requestId: a.requestId, orcaSessionId: a.orcaSessionId, ...result } } }));
 }
+
+describe('Orca DM final card', () => {
+  const stageOpen = () => open(15_000, [allowed], [listed], false, true);
+  const marks = (id: string) => service.visible(id)
+    .filter(r => r.operator.operator_id === appId && r.operator.operator_type === 'app')
+    .map(r => r.reaction_type.emoji_type).sort();
+  const start = async (id = 'om_stage') => {
+    await hold('hold-wait');
+    const h = await stageOpen();
+    await h.inject(message(id));
+    await vi.waitFor(async () => expect((await row(id))?.status).toBe('send_accepted'), poll);
+    await vi.waitFor(() => expect(marks(id)).toContain('OneSecond'), poll);
+    await vi.waitFor(async () => expect((await row(id))?.dmDisplay?.oneSecond.phase).toBe('present'), poll);
+    const accepted = (await row(id))!.accepted!;
+    await vi.waitFor(() => expect(waitCalls(accepted.requestId)).toHaveLength(1), poll);
+    return { ...h, id, accepted };
+  };
+  const sample = async (accepted: OrcaAccepted, stage: string) => {
+    const n = waitCalls(accepted.requestId).length;
+    await overrideWait(accepted, 2, { status: 'timed_out', stage }, { holdAfter: true });
+    await release('hold-wait');
+    await vi.waitFor(() => expect(waitCalls(accepted.requestId)).toHaveLength(n + 1), poll);
+  };
+  const replyRequest = (id: string) => service.events('reply', id).map(e => e.request!);
+  const settled = (id: string) => vi.waitFor(async () => {
+    const r = (await row(id))!;
+    expect(r.dmDisplay?.oneSecond.phase).toBe('settled');
+    if (r.typing) expect(r.typing.phase).toBe('settled');
+  }, poll);
+
+  it('keeps OneSecond through queued and submitted, then confirms Typing before clearing it', async () => {
+    scenario('tool_answer');
+    const a = 'om_stage_a', b = 'om_stage_b';
+    expectedAdds.push([a, 'OneSecond'], [a, 'Typing'], [b, 'OneSecond']);
+    const h = await start(a);
+    await h.inject(message('om_denied_stage', { sender: other }));
+    expect(await row('om_denied_stage')).toBeUndefined();
+    await sample(h.accepted, 'queued');
+    await h.inject(message(b, { text: 'tokB' }));
+    await vi.waitFor(() => expect(marks(b)).toEqual(['OneSecond']), poll);
+    await sample(h.accepted, 'submitted');
+    expect(marks(a)).toEqual(['OneSecond']);
+    expect((await row(a))?.typing).toBeUndefined();
+    expect((await row(b))?.status).toBe('received');
+    checkSends('tokA');
+
+    service.addMode = 'hold-receipt';
+    await sample(h.accepted, 'turn_running');
+    await vi.waitFor(() => expect(marks(a)).toEqual(['OneSecond', 'Typing']), poll);
+    expect((await row(a))?.typing).toMatchObject({ phase: 'add_unknown', emojiType: 'Typing' });
+    noDelete(a);
+    service.addGate.release();
+    await vi.waitFor(() => expect(marks(a)).toEqual(['Typing']), poll);
+    const trace = service.events(undefined, a);
+    expect(trace.findIndex(e => e.op === 'removed' && e.rid === trace.find(e => e.op === 'applied' && e.emoji === 'OneSecond')?.rid))
+      .toBeGreaterThan(trace.findIndex(e => e.op === 'add-receipt' && e.rid === trace.find(e => e.op === 'applied' && e.emoji === 'Typing')?.rid));
+    expect((await row(a))?.dmDisplay?.observation).toMatchObject({ state: 'running', requestId: h.accepted.requestId });
+    expect(marks(b)).toEqual(['OneSecond']);
+    await sample(h.accepted, 'turn_running');
+    await h.inject(message(a));
+    await release('hold-wait');
+    await vi.waitFor(async () => expect((await row(b))?.status).toBe('outbound_sent'), poll);
+    await Promise.all([settled(a), settled(b)]);
+    for (const [id, letter] of [[a, 'A'], [b, 'B']] as const) {
+      const final = (await row(id))!;
+      const [reply] = replyRequest(id);
+      expect(replyRequest(id)).toHaveLength(1);
+      expect(reply).toEqual({ path: { message_id: id }, data: { msg_type: 'interactive', ...final.outboundCard } });
+      expect(final.outboundCard?.uuid).not.toBe(final.dispatchToken);
+      expect(JSON.parse(reply!.data.content).body.elements).toEqual([
+        { tag: 'div', text: { tag: 'plain_text', content: `ACK-${letter}\n\n工具 · shell 已完成（1 次）` } },
+      ]);
+      expect(final.sentReply?.feishuMessageId).toBe('om_out_' + id);
+    }
+  });
+
+  it('cleans a late OneSecond add after the fast answer and never asks for Typing', async () => {
+    const id = 'om_fast_card';
+    expectedAdds.push([id, 'OneSecond']);
+    service.addMode = 'hold-effect';
+    const h = await stageOpen();
+    await h.inject(message(id));
+    await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+    expect(replyRequest(id).map(r => r.data.msg_type)).toEqual(['interactive']);
+    expect((await row(id))?.dmDisplay?.oneSecond).toMatchObject({ phase: 'add_unknown', cleanup: true });
+    expect((await row(id))?.typing).toBeUndefined();
+    expect(marks(id)).toEqual([]);
+    service.addGate.release();
+    await settled(id);
+    expect(marks(id)).toEqual([]);
+  });
+
+  it.each(['permission', 'question', 'shared'] as const)('cleans Running on %s without a final body or a Home release', async kind => {
+    const id = 'om_human_wait';
+    expectedAdds.push([id, 'OneSecond'], [id, 'Typing']);
+    const h = await start(id);
+    await sample(h.accepted, 'turn_running');
+    await vi.waitFor(() => expect(marks(id)).toEqual(['Typing']), poll);
+    await overrideWait(h.accepted, kind === 'shared' ? 0 : 2, kind === 'shared'
+      ? { status: 'done', turn: 'shared', outcome: 'success' }
+      : { status: 'timed_out', stage: 'turn_running', blockedOn: kind });
+    await release('hold-wait');
+    await vi.waitFor(async () => expect((await row(id))?.uncertainty?.phase).toBe('answer'), poll);
+    await settled(id);
+    expect((await row(id))?.dmDisplay?.observation?.state).toBe(kind === 'shared' ? 'running' : 'human_wait');
+    expect(replyRequest(id)).toEqual([]);
+    expect(await readlink(leaseLink())).toBeTruthy();
+  });
+
+  it.each([
+    ['runtime', { runtimeId: 'neighbor-runtime' }, {}],
+    ['Home', {}, { orcaSessionId: 'neighbor-home' }],
+    ['request', {}, { requestId: '11111111-1111-4111-a111-111111111111' }],
+    ['missing request', {}, { requestId: undefined }],
+    ['contradictory turn', {}, { turn: 'own' }],
+    ['unconfirmed blockedOn', {}, { blockedOn: 'unrecognized' }],
+  ] as const)('rejects a running sample with %s', async (_name, meta, fields) => {
+    const id = 'om_bad_observation';
+    expectedAdds.push([id, 'OneSecond']);
+    const h = await start(id);
+    await overrideWait(h.accepted, 2, { status: 'timed_out', stage: 'turn_running', ...fields }, meta);
+    await release('hold-wait');
+    await vi.waitFor(async () => expect((await row(id))?.uncertainty?.phase).toBe('answer'), poll);
+    await settled(id);
+    expect((await row(id))?.dmDisplay?.observation).toBeUndefined();
+    expect((await row(id))?.typing).toBeUndefined();
+    expect(replyRequest(id)).toEqual([]);
+  });
+
+  it('ignores a reason-bearing running sample without changing the existing business wait', async () => {
+    const id = 'om_ambiguous_running';
+    expectedAdds.push([id, 'OneSecond']);
+    const h = await start(id);
+    const waits = waitCalls(h.accepted.requestId).length;
+    await overrideWait(h.accepted, 2, { status: 'timed_out', stage: 'turn_running', reason: 'contradictory' }, { holdAfter: true });
+    await release('hold-wait');
+    await vi.waitFor(() => expect(waitCalls(h.accepted.requestId).length).toBeGreaterThan(waits), poll);
+    expect((await row(id))?.typing).toBeUndefined();
+    expect(marks(id)).toEqual(['OneSecond']);
+    await release('hold-wait');
+    await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+    expect(replyRequest(id).map(r => r.data.msg_type)).toEqual(['interactive']);
+  });
+
+  it('rechecks authorization during a running wait and cleans Typing before the wait returns', async () => {
+    const id = 'om_revoke_running';
+    expectedAdds.push([id, 'OneSecond'], [id, 'Typing']);
+    const h = await start(id);
+    await sample(h.accepted, 'turn_running');
+    await vi.waitFor(() => expect(marks(id)).toEqual(['Typing']), poll);
+    h.cfg.access.allowedUsers = [];
+    await settled(id);
+    expect((await row(id))?.status).toBe('send_accepted');
+    await sample(h.accepted, 'turn_running');
+    expect(marks(id)).toEqual([]);
+    await release('hold-wait');
+    await vi.waitFor(async () => expect((await row(id))?.terminalFailure?.reasonCode).toBe('authorization_denied'), poll);
+    expect(replyRequest(id)).toEqual([]);
+  });
+
+  it('finds the exact OneSecond across pages and cleans it after a receipt loss with the flag off', async () => {
+    const id = 'om_waiting_unknown';
+    expectedAdds.push([id, 'OneSecond']);
+    const otherReactions = service.seed(id, 'OneSecond');
+    service.addMode = 'lose-receipt';
+    service.listMode = 'denied';
+    await hold('hold-wait');
+    const h = await stageOpen();
+    await h.inject(message(id));
+    await vi.waitFor(async () => expect((await row(id))?.dmDisplay?.oneSecond.evidence).toBe('discovery_unresolved'), poll);
+    await stop();
+    service.listMode = 'ok';
+    const rollback = await open();
+    await rollback.inject(message(id));
+    await settled(id);
+    expect(service.visible(id)).toEqual(otherReactions);
+    expect(service.events('list', id)).toContainEqual(expect.objectContaining({ emoji: 'OneSecond', page: '' }));
+    expect(service.events('list', id).some(e => e.emoji === 'OneSecond' && e.page)).toBe(true);
+    await release('hold-wait');
+    await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+    expect(replyRequest(id).map(r => r.data.msg_type)).toEqual(['post']);
+    expect((await row(id))?.outboundCard).toBeUndefined();
+    checkSends('tokA');
+  });
+
+  it.each(['stop', 'revoke'] as const)('suppresses the prepared card when %s wins before claim', async mode => {
+    const id = 'om_card_suppressed';
+    expectedAdds.push([id, 'OneSecond']);
+    const h = await start(id);
+    const gate = barrier();
+    // Patch the prototype-less factory used by startChannel before opening
+    // the replacement with the accepted Home. Existing state stays on disk.
+    await stop();
+    const create = ledgerModule.createOrcaMessageLedger;
+    vi.spyOn(ledgerModule, 'createOrcaMessageLedger').mockImplementationOnce(options => {
+      const l = create(options);
+      const claim = l.withOutboundClaim;
+      l.withOutboundClaim = async (...args) => { await gate.promise; return claim(...args); };
+      return l;
+    });
+    const active = await stageOpen();
+    try {
+      await release('hold-wait');
+      await vi.waitFor(async () => expect((await row(id))?.outboundCard).toBeDefined(), poll);
+      if (mode === 'stop') await active.inject(stopMessage('om_stage_stop', id));
+      else active.cfg.access.allowedUsers = [];
+      gate.release();
+      if (mode === 'stop') {
+        await vi.waitFor(async () => expect((await row(id))?.stopHomeSettled).toBe(true), poll);
+        await vi.waitFor(async () => expect((await row('om_stage_stop'))?.stopCommand?.ack?.notice).toBe('answer_suppressed'), poll);
+      } else {
+        await vi.waitFor(async () => expect((await row(id))?.terminalFailure?.reasonCode).toBe('authorization_denied'), poll);
+      }
+      await settled(id);
+      expect(replyRequest(id)).toEqual([]);
+      checkSends('tokA');
+      expect(h.accepted.requestId).toBe((await row(id))?.accepted?.requestId);
+    } finally { gate.release(); vi.restoreAllMocks(); }
+  });
+
+  it('uses the already-prepared payload exactly once after restart with the flag off', async () => {
+    const id = 'om_disabled_prepared';
+    expectedAdds.push([id, 'OneSecond']);
+    const create = ledgerModule.createOrcaMessageLedger;
+    vi.spyOn(ledgerModule, 'createOrcaMessageLedger').mockImplementationOnce(options => {
+      const l = create(options);
+      const prepare = l.prepareOutbound;
+      l.prepareOutbound = async (...args) => {
+        await prepare(...args);
+        throw new Error('synthetic interruption after card preparation');
+      };
+      // Hold the prepared row until shutdown. The next process will use the
+      // real gate and the current profile with the flag disabled.
+      l.withOutboundClaim = async key => ({ kind: 'busy', record: (await l.get(key))! });
+      return l;
+    });
+    try {
+      const h = await start(id);
+      await release('hold-wait');
+      await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_prepared'), poll);
+      const prepared = (await row(id))!.outboundCard!;
+      expect(replyRequest(id)).toEqual([]);
+      await stop();
+      await open();
+      await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+      expect(replyRequest(id)).toEqual([{ path: { message_id: id }, data: { msg_type: 'interactive', ...prepared } }]);
+      await settled(id);
+      checkSends('tokA');
+      expect(h.accepted.requestId).toBe((await row(id))?.accepted?.requestId);
+    } finally { vi.restoreAllMocks(); }
+  });
+
+  it.each(['stop', 'revoke', 'lost receipt'] as const)('retains the original card intent after outbound wins over %s', async mode => {
+    const id = 'om_card_claim';
+    expectedAdds.push([id, 'OneSecond']);
+    const h = await start(id);
+    const gate = barrier();
+    service.replyGates.set(id, gate);
+    if (mode === 'lost receipt') service.lostReplyReceipts.add(id);
+    await release('hold-wait');
+    await until('reply', id);
+    const claimed = (await row(id))!;
+    expect(claimed.status).toBe('outbound_claimed');
+    if (mode === 'stop') {
+      await h.inject(stopMessage('om_stage_stop_late', id));
+      await vi.waitFor(async () => expect((await row('om_stage_stop_late'))?.stopCommand?.ack?.state).toBe('sent'), poll);
+      expect((await row('om_stage_stop_late'))?.stopCommand?.ack?.notice).toBe('reply_unknown');
+    } else if (mode === 'revoke') h.cfg.access.allowedUsers = [];
+    gate.release();
+    await vi.waitFor(async () => expect((await row(id))?.status).toBe(mode === 'lost receipt' ? 'uncertain' : 'outbound_sent'), poll);
+    await settled(id);
+    if (mode === 'lost receipt') {
+      expect((await row(id))?.uncertainty).toMatchObject({ phase: 'outbound', reasonCode: 'reply_unknown' });
+      expect(count('reply-effect-without-receipt', id)).toBe(1);
+    }
+    await stop();
+    const disabled = await open();
+    await disabled.inject(message(id));
+    await stop();
+    expect((await row(id))?.outboundCard).toEqual(claimed.outboundCard);
+    expect(replyRequest(id)).toEqual([{ path: { message_id: id }, data: { msg_type: 'interactive', ...claimed.outboundCard } }]);
+    checkSends('tokA');
+  });
+
+  it('recovers the outbound claim after SIGKILL with a visible card and no local receipt', async () => {
+    const id = 'om_a', chatId = 'oc_dm_' + allowed;
+    const original = { appId, chatId, chatType: 'p2p' as const, senderOpenId: allowed, senderType: 'user' as const };
+    const orcaSessionId = session.slice('orca_session_id:'.length);
+    const { record } = await ledger.recordInbound({ source: { appId, chatId, chatType: 'p2p', senderId: allowed, original,
+      messageId: id, replyToMessageId: id }, scopeId: chatId, orcaSessionId, inboundText: 'tokA', dmFinalCard: true });
+    const prepared = syntheticOrcaPreparation(record.dispatchToken, session, 'tokA');
+    const requestId = randomUUID();
+    await ledger.prepareSend(record.key, prepared);
+    await ledger.recordSendAccepted(record.key, { ...prepared, requestId, orcaSessionId, delivery: 'admitted_submitted' });
+    await ledger.recordVerifiedAnswer(record.key, { requestId, orcaSessionId, text: 'ACK-A' });
+    // Isolate the outbound crash cut. A concurrent reaction writer could
+    // leave a separate snapshot lock that the existing 30 s stale-lock policy
+    // deliberately keeps in place across immediate restart.
+    await ledger.updateTyping(record.key, 'pending', { phase: 'settled', evidence: 'never_created' }, 'OneSecond');
+    expect(await crashWorker('final-card-after-effect')).toMatchObject({ signal: 'SIGKILL', killed: false });
+    const claim = (await row(id))!;
+    expect(claim.status).toBe('outbound_claimed');
+    expect(claim.sentReply).toBeUndefined();
+    expect(count('reply-effect-without-receipt', id)).toBe(1);
+    const rollback = await open();
+    await rollback.inject(message(id));
+    await vi.waitFor(async () => expect((await row(id))?.uncertainty).toMatchObject({
+      phase: 'outbound', reasonCode: 'reply_unknown', lastConfirmedStatus: 'outbound_claimed',
+    }), poll);
+    await settled(id);
+    expect(replyRequest(id)).toEqual([{ path: { message_id: id }, data: { msg_type: 'interactive', ...claim.outboundCard } }]);
+    expect((await row(id))?.outboundCard).toEqual(claim.outboundCard);
+    expect(sentRequests()).toEqual([]);
+  });
+
+  it('selects a single legacy post when the card exceeds its local budget', async () => {
+    scenario('long_answer');
+    const id = 'om_oversize';
+    expectedAdds.push([id, 'OneSecond']);
+    const h = await stageOpen();
+    await h.inject(message(id));
+    await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+    const r = (await row(id))!;
+    expect(r.outboundCard).toBeUndefined();
+    expect(replyRequest(id).map(r => r.data)).toEqual([{
+      msg_type: 'post', uuid: r.dispatchToken,
+      content: JSON.stringify({ zh_cn: { title: '', content: [[{ tag: 'md', text: '答'.repeat(4_001) }]] } }),
+    }]);
+  });
+
+  it.each([false, true])('preserves group post routing with the flag on (topic=%s)', async topic => {
+    const h = await stageOpen(), id = 'om_stage_group';
+    expectAdds(id);
+    await h.inject(message(id, { group: listed, mention: 'direct', topic }));
+    await sent(id, 'A', topic);
+    expect((await row(id))?.dmDisplay).toBeUndefined();
+    expect((await row(id))?.outboundCard).toBeUndefined();
+    checkBodies(id);
+  });
+});
 
 async function seedQuestionPair() {
   const chatId = 'oc_dm_' + allowed;
