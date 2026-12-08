@@ -55,7 +55,8 @@ class CardKit {
   readonly mountReceipt = new Map<string, Promise<void>>();
   createCode = 0;
   answerUpdateCode = 0;
-  beforeUpdate?: (text: string) => Promise<void> | undefined;
+  beforeUpdate?: (text: string, sequence: number) => Promise<void> | undefined;
+  afterUpdate?: (text: string, sequence: number) => Promise<void> | undefined;
 
   create = async (req: { data: { type: string; data: string } }) => {
     const { type, data } = req.data;
@@ -96,9 +97,10 @@ class CardKit {
     const sourceId = [...this.mounted].find(([, mounts]) => mounts.some(m => m.cardId === cardId))?.[0];
     const saved = sourceId && (await row(sourceId))?.dmLiveCard?.update;
     expect(saved).toMatchObject({ sequence, uuid, content: card.data });
-    await this.beforeUpdate?.(text);
+    await this.beforeUpdate?.(text, sequence);
     if (sequence <= entity.sequence) { this.stale.push(sequence); return { code: 300317 }; }
     Object.assign(entity, { sequence, text });
+    await this.afterUpdate?.(text, sequence);
     return { code: text === body() ? this.answerUpdateCode : 0 };
   };
 
@@ -263,6 +265,8 @@ it.each([
   const a = await accepted(id);
   for (const [i, n] of seconds.entries()) {
     await vi.waitFor(() => expect(waits(a.requestId).at(i)?.timeoutSeconds).toBe(n), poll);
+    // The first call is unheld. Its fixture installs the hold for the next call.
+    if (i === 0) continue;
     if (i === seconds.length - 1) await contents(id, visible);
     await release('wait');
   }
@@ -494,4 +498,122 @@ it('withdraws old connection progress samples and leaves the original wait runni
   await delivered(id);
   expect(sent()).toHaveLength(1);
   expect(fake.visible(id)).toBe(body());
+}, 12000);
+
+async function holdRunningAtReconnect(id: string, runningStarted: ReturnType<typeof gate>) {
+  await hold('wait');
+  const h = await open();
+  await h.inject(message(id));
+  const a = await accepted(id);
+  await contents(id, 'Orca 已受理');
+  await vi.waitFor(() => expect(waits(a.requestId)).toHaveLength(1), poll);
+  await overrideWait(a, { status: 'timed_out', stage: 'turn_running' });
+  await runningStarted.promise;
+  h.reconnect();
+  return h;
+}
+
+it('publishes a conservative takeover frame before a previous connection can apply its stale update', async () => {
+  const id = 'om_reconnect_pending', started = gate(), completeOld = gate();
+  fake.beforeUpdate = text => {
+    if (text === '正在处理') { started.release(); return completeOld.promise; }
+  };
+  await holdRunningAtReconnect(id, started);
+  const oldSequence = fake.updates.find(u => u.text === '正在处理')!.sequence;
+  await vi.waitFor(async () => expect((await row(id))?.dmLiveCard?.update).toMatchObject({
+    sequence: oldSequence + 1, frame: 'accepted', applied: true,
+  }), poll);
+  completeOld.release();
+  await vi.waitFor(() => expect(fake.stale).toEqual([oldSequence]), poll);
+  expect(fake.visible(id)).toBe('Orca 已受理');
+  expect((await row(id))?.sentReply).toBeUndefined();
+  await release('wait');
+  await delivered(id);
+  expect(fake.visible(id)).toBe(body());
+  expect(sent()).toHaveLength(1);
+}, 12000);
+
+it('settles each receipt against its own sequence across repeated reconnects', async () => {
+  const id = 'om_reconnect_receipts';
+  const runningApplied = gate(), oldReceipt = gate(), middleApplied = gate(), middleReceipt = gate();
+  const oldSettled = gate(), middleSettled = gate();
+  let oldSequence = 0;
+  fake.afterUpdate = (text, sequence) => {
+    if (text === '正在处理') { oldSequence = sequence; runningApplied.release(); return oldReceipt.promise; }
+    if (text === 'Orca 已受理' && sequence === oldSequence + 1 && oldSequence > 0) {
+      middleApplied.release();
+      return middleReceipt.promise;
+    }
+  };
+  interceptLedger(store => {
+    const save = store.recordLiveCardReceipt;
+    store.recordLiveCardReceipt = async (key, receipt) => {
+      const result = await save(key, receipt);
+      if (receipt.kind === 'updated' && receipt.sequence === oldSequence) oldSettled.release();
+      if (receipt.kind === 'updated' && receipt.sequence === oldSequence + 1 && oldSequence > 0) middleSettled.release();
+      return result;
+    };
+  });
+  const h = await holdRunningAtReconnect(id, runningApplied);
+  await middleApplied.promise;
+  oldReceipt.release();
+  await oldSettled.promise;
+  const pending = (await row(id))?.dmLiveCard?.update;
+  expect(pending).toMatchObject({ sequence: oldSequence + 1, frame: 'accepted' });
+  expect(pending?.applied).toBeUndefined();
+  h.reconnect();
+  await vi.waitFor(async () => expect((await row(id))?.dmLiveCard?.update).toMatchObject({
+    sequence: oldSequence + 2, frame: 'accepted', applied: true,
+  }), poll);
+  middleReceipt.release();
+  await middleSettled.promise;
+  expect((await row(id))?.dmLiveCard?.update).toMatchObject({ sequence: oldSequence + 2, applied: true });
+  expect((await row(id))?.sentReply).toBeUndefined();
+  await release('wait');
+  await delivered(id);
+}, 12000);
+
+it.each(['answer', 'stop', 'revocation'] as const)('orders %s with progress from both connection generations', async mode => {
+  const id = 'om_reconnect_terminal';
+  const runningStarted = gate(), oldEffect = gate(), takeoverStarted = gate(), takeoverEffect = gate();
+  let oldSequence = 0;
+  fake.beforeUpdate = (text, sequence) => {
+    if (text === '正在处理') { oldSequence = sequence; runningStarted.release(); return oldEffect.promise; }
+    if (text === 'Orca 已受理' && sequence === oldSequence + 1 && oldSequence > 0) {
+      takeoverStarted.release();
+      return takeoverEffect.promise;
+    }
+  };
+  const h = await holdRunningAtReconnect(id, runningStarted);
+  await takeoverStarted.promise;
+  if (mode === 'stop') {
+    const stop = message('om_reconnect_stop', { text: '/stop' });
+    stop.message.parent_id = id;
+    await h.inject(stop);
+  }
+  if (mode === 'revocation') h.cfg.access.allowedUsers = [other];
+  await release('wait');
+  if (mode === 'answer') {
+    const outcome = await delivered(id);
+    expect(outcome.dmLiveCard?.update).toMatchObject({ sequence: oldSequence + 2, frame: 'answer', applied: true });
+  } else if (mode === 'stop') {
+    await contents(id, '已停止发送答案');
+    await vi.waitFor(async () => expect((await row(id))?.dmLiveCard?.update).toMatchObject({
+      sequence: oldSequence + 2, frame: 'stopped', applied: true,
+    }), poll);
+  } else {
+    await h.inject(message('om_reconnect_next', { sender: other, text: 'tokB' }));
+    await delivered('om_reconnect_next');
+  }
+  takeoverEffect.release();
+  oldEffect.release();
+  if (mode !== 'revocation') {
+    await vi.waitFor(() => expect(fake.stale).toEqual(expect.arrayContaining([oldSequence, oldSequence + 1])), poll);
+    expect(fake.visible(id)).toBe(mode === 'answer' ? body() : '已停止发送答案');
+  }
+  if (mode !== 'answer') {
+    expect((await row(id))?.sentReply).toBeUndefined();
+    expect(fake.updates.some(u => u.text === body())).toBe(false);
+  }
+  expect(fake.mounted.get(id)).toHaveLength(1);
 }, 12000);

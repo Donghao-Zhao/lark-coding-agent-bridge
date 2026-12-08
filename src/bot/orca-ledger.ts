@@ -195,7 +195,7 @@ export interface OrcaMessageLedger {
   resolveVerifiedAnswer(key: string, answer: Answer): Promise<OrcaLedgerRecord>;
   resolveOutboundSent(key: string, feishuMessageId: string): Promise<OrcaLedgerRecord>;
   get(key: string): Promise<OrcaLedgerRecord | undefined>;
-  prepareLiveCard(key: string, select: SelectLiveCardFrame): Promise<OrcaLedgerRecord>;
+  prepareLiveCard(key: string, select: SelectLiveCardFrame, replacesUnconfirmedSequence?: number): Promise<OrcaLedgerRecord>;
   startLiveCardCall<T>(key: string, start: (record: OrcaLedgerRecord) => { pending: Promise<T> } | undefined):
     Promise<{ pending: Promise<T> } | undefined>;
   recordLiveCardReceipt(key: string, receipt: LiveCardReceipt): Promise<OrcaLedgerRecord>;
@@ -1015,14 +1015,15 @@ export function createOrcaMessageLedger(options: {
     resolveSendAccepted: (key, a) => acceptance(key, a, true),
     recordVerifiedAnswer: (key, a) => answer(key, a, false),
     resolveVerifiedAnswer: (key, a) => answer(key, a, true),
-    prepareLiveCard: (key, select) => update(key, r => {
+    prepareLiveCard: (key, select, replacesUnconfirmedSequence) => update(key, r => {
       const live = r.dmLiveCard;
       requireThat(live, 'invalid_state');
       if (r.sentReply || live.cardId && !live.replyId) return r;
       const last = live.update ?? live.initial;
       if (last && terminalLiveFrame(last.frame) && (!live.update || live.update.applied)) return r;
       const frame = select(r);
-      if (!frame || last?.frame === frame || (frame === 'answer' && r.stopRequestedBy)) return r;
+      const replaceUnconfirmed = live.update && !live.update.applied && live.update.sequence === replacesUnconfirmedSequence;
+      if (!frame || last?.frame === frame && !replaceUnconfirmed || (frame === 'answer' && r.stopRequestedBy)) return r;
       const content = renderLiveCard(frame, r.verifiedAnswer?.text);
       requireThat(content, 'invalid_state');
       const payload = { frame, content, uuid: randomUUID() };

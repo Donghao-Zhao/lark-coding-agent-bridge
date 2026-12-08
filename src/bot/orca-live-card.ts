@@ -46,13 +46,14 @@ export function orcaCardTransport(channel: LarkChannel): OrcaCardTransport {
   };
 }
 
+type StartedProgress = { epoch: number; sequence: number; inFlight: boolean };
+
 type Job = {
   dirty: boolean;
   running?: Promise<void>;
   sample?: OrcaWaitDisplay;
   answerReady?: true;
-  progressInFlight?: true;
-  lastStartedSequence?: number;
+  progress?: StartedProgress;
 };
 
 function selectFrame(r: OrcaLedgerRecord, { sample, answerReady }: Job): LiveCardFrame {
@@ -161,14 +162,18 @@ export class OrcaLiveCards {
   }
 
   private async step(key: string, job: Job): Promise<'done' | void> {
+    const epoch = this.connectionEpoch;
     const select = (r: OrcaLedgerRecord) => {
-      if (!this.canPublish(r) || r.stopRequestedBy && !r.dmLiveCard?.replyId) return;
+      if (epoch !== this.connectionEpoch || !this.canPublish(r) || r.stopRequestedBy && !r.dmLiveCard?.replyId) return;
       const frame = selectFrame(r, job);
-      if (!job.progressInFlight || terminalLiveFrame(frame)) return frame;
+      if (job.progress?.epoch !== epoch || !job.progress.inFlight || terminalLiveFrame(frame)) return frame;
     };
-    const r = await this.ledger.prepareLiveCard(key, select);
+    // The current connection can fence an unconfirmed write from a previous
+    // connection, including an identical frame whose receipt is still unknown.
+    const replace = job.progress?.epoch !== epoch ? job.progress?.sequence : undefined;
+    const r = await this.ledger.prepareLiveCard(key, select, replace);
     const { initial, cardId, replyId, update } = r.dmLiveCard!;
-    if (!this.connected || this.stopped) return;
+    if (!this.connected || epoch !== this.connectionEpoch || this.stopped) return;
     if (!this.canPublish(r) || r.stopRequestedBy && !replyId) return 'done';
     if (!initial) return;
 
@@ -217,23 +222,23 @@ export class OrcaLiveCards {
       if (terminalLiveFrame(shown)) return 'done';
       return;
     }
-    if (job.lastStartedSequence === update.sequence) return;
+    if (job.progress?.sequence === update.sequence) return;
     const started = await this.ledger.startLiveCardCall(key, latest =>
       latest.dmLiveCard?.update?.uuid === update.uuid && !latest.dmLiveCard.update.applied &&
       select(latest) === update.frame
         ? invoke(() => this.transport.update(cardId, update.content, update.sequence, update.uuid)) : undefined);
     if (!started) { job.dirty = true; return; }
-    job.lastStartedSequence = update.sequence;
     const final = terminalLiveFrame(update.frame);
     if (!final && this.transport.orderedUpdates) {
-      // Keep at most one progress call in flight, but let a terminal frame
-      // supersede it. Feishu fences the old sequence even if it arrives last.
-      job.progressInFlight = true;
+      // Coalesce within one connection. A terminal frame or a new
+      // connection can supersede this sequence without awaiting its HTTP.
+      const progress = { epoch, sequence: update.sequence, inFlight: true };
+      job.progress = progress;
       void this.finishUpdate(key, update, started.pending).catch(() => {
         log.warn('orca', 'live-card-ledger-unconfirmed');
       }).finally(() => {
-        job.progressInFlight = undefined;
-        this.wake(key);
+        progress.inFlight = false;
+        if (job.progress === progress) this.wake(key);
       });
       return;
     }
