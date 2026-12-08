@@ -172,7 +172,9 @@ async function readCompleteHistory(endpoint: Endpoint, source: Source, accepted:
     if (binding !== undefined && (!isRecord(binding) || typeof binding.id !== 'string' || !binding.id ||
         (binding.key !== 'session_id' && binding.key !== 'conversation_id'))) return generic;
     const provider = binding && `${binding.key}:${binding.id}`;
-    if (previous && continuity) continuity = supportsThoughtAcrossGap(page, accepted, previous, cursor.sequence, provider, first, last);
+    if (previous && continuity) {
+      continuity = supportsThoughtAcrossGap(page, accepted, previous, cursor.sequence, provider, { first, last, before });
+    }
     if (!tail) tail = { result, page, head: cursor.sequence, provider };
     if (tail.provider !== provider || tail.page.fence !== page.fence || cursor.sequence < tail.head) return generic;
     if (cursor.sequence > tail.head) return continuity ? transient : generic;

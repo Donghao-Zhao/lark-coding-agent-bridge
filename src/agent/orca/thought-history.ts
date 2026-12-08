@@ -88,7 +88,8 @@ export function canReadOrcaThought({ chat, prompt }: OrcaAccepted) {
 
 /** A partial page never establishes ownership. Use it only to rule out retaining an earlier proof. */
 export function supportsThoughtAcrossGap(page: Record<string, unknown>, accepted: OrcaAccepted, previous: OrcaThoughtSnapshot,
-  head: number, provider: string | undefined, first: number, last: number): boolean {
+  head: number, provider: string | undefined, range: { first: number; last: number; before?: number }): boolean {
+  const { first, last, before } = range;
   const latest = page.latestTurn;
   if (head < previous.head || provider !== previous.provider || !isRecord(latest) || latest.itemId !== previous.turnId ||
       !isRecord(latest.turn) || !displayableTurn(latest.turn) || latest.turn.userItemId !== previous.openerId ||
@@ -112,9 +113,13 @@ export function supportsThoughtAcrossGap(page: Record<string, unknown>, accepted
   if (ownTurn && (!displayableTurn(current) || current.userItemId !== previous.openerId)) return false;
   if (start !== undefined && rows.some(row => root(row) && row.sequence >= start && row.body.kind === 'message' && row.body.role === 'user' &&
         row.itemId !== previous.openerId)) return false;
+  // Ordinary history fills the interval through head (tail), or up to its
+  // exclusive request cursor (before). Deleted rows do not set window.newest.
+  const from = page.hasOlder ? first : 0;
+  const through = before === undefined ? head : before - 1;
   return previous.thoughts.every(item => {
     const row = rows.find(entry => entry.itemId === item.itemId);
-    if (!row) return item.sequence < first || item.sequence > last;
+    if (!row) return item.sequence < from || item.sequence > through;
     return row.sequence === item.sequence && row.revision >= item.revision && root(row) && row.shortened !== true &&
       row.recovered !== true && row.body.kind === 'message' && row.body.role === 'reasoning' &&
       scope(row)?.kind === 'turn' && scope(row)?.turnItemId === previous.turnId &&

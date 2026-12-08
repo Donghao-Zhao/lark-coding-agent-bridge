@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import type { OrcaAccepted } from '../../../src/agent/orca/checkpoint';
-import { canReadOrcaThought, projectOrcaThoughtHistory } from '../../../src/agent/orca/thought-history';
+import { canReadOrcaThought, projectOrcaThoughtHistory, supportsThoughtAcrossGap } from '../../../src/agent/orca/thought-history';
 import { canonicalizeJcs } from '../../../src/session/jcs';
 import { thoughtHistory } from '../../helpers/orca-thought-history';
 
@@ -82,5 +82,26 @@ describe('versioned Orca Thought ownership', () => {
       { itemId: 'codex:root-reasoning', sequence: 17, revision: 4, state: 'completed' },
     ] });
     expect(JSON.stringify(projectOrcaThoughtHistory(sample, a))).not.toContain('durationMs');
+  });
+
+  it('checks missing Thought against the actual tail and exclusive before coverage', () => {
+    const source = thoughtHistory(a, 4, 'completed');
+    const previous = projectOrcaThoughtHistory(source, a);
+    if (previous.kind !== 'own') throw new Error('Fixture must have a trusted Thought');
+    const { page } = source;
+    page.items.pop(); // Thought 17 disappeared; the last visible row is 16.
+    page.hasOlder = true;
+    const supports = (first: number, last: number, before?: number) =>
+      supportsThoughtAcrossGap(page, a, previous, 22, previous.provider, { first, last, before });
+    expect(supports(12, 16)).toBe(false); // Tail still covers through head 22.
+    expect(supports(12, 16, 18)).toBe(false); // Before 18 covers the hole at 17.
+    expect(supports(12, 16, 17)).toBe(true); // The cursor is exclusive.
+
+    page.items = [{ ...page.items[1]!, sequence: 18 }];
+    page.submissions = [];
+    expect(supports(18, 18, 20)).toBe(true); // Older rows are genuinely outside the page.
+    page.hasOlder = false;
+    expect(supports(18, 18, 20)).toBe(false); // This before reaches the beginning.
+    expect(supports(18, 18)).toBe(false); // The full tail reaches the beginning as well.
   });
 });
