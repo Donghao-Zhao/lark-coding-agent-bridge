@@ -4,6 +4,7 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import * as homeLock from '../../../src/agent/orca/home-lock';
 import { startChannel, type BridgeChannel } from '../../../src/bot/channel';
 import * as ledgerModule from '../../../src/bot/orca-ledger';
 import { orcaLedgerKey, orcaLedgerRootDir, type OrcaAccepted } from '../../../src/bot/orca-ledger';
@@ -165,9 +166,9 @@ afterEach(async () => {
   }
 });
 
-async function open(dmLiveCard = true, dmFinalCard = true, dmLiveThought?: boolean) {
+async function open(dmLiveCard = true, dmFinalCard = true, dmLiveThought?: boolean, timeoutMs = 15000) {
   const cfg = createDefaultProfileConfig({
-    agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs: 15000, mentionGroups: [listed],
+    agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs, mentionGroups: [listed],
       dmFinalCard, dmLiveCard, dmLiveThought },
     accounts: { app: { id: appId, tenant: 'feishu', secret: 'synthetic-stage2' } },
     access: { allowedUsers: [allowed], allowedChats: [], admins: [], requireMentionInGroup: true },
@@ -233,7 +234,7 @@ function ownReactions(id: string) {
 }
 
 async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Socket, direction: 'tail' | 'before') => Promise<unknown> | unknown,
-  version = '1.4.298') {
+  version = '1.4.298', timeoutMs?: number) {
   vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', 'thought_answer');
   const path = await mkdtemp('/tmp/g98-');
   const endpoint = join(path, 'local.sock');
@@ -281,12 +282,83 @@ async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Sock
   await chmod(endpoint, 0o600);
   await writeFile(join(path, 'orca-runtime.json'), JSON.stringify({ runtimeId, authToken, transports: [{ kind: 'unix', endpoint }] }), { mode: 0o600 });
   await hold('wait');
-  const h = await open(true, true, true);
+  const h = await open(true, true, true, timeoutMs);
   await h.inject(message(id));
   const a = await accepted(id);
   await vi.waitFor(() => expect(waits(a.requestId)).toHaveLength(1), poll);
   return { ...h, a, calls, errors };
 }
+
+it.runIf(process.platform === 'darwin')('retires Thought at the business deadline and resumes the original wait with no new history reads', async () => {
+  const id = 'om_thought_resume_wait';
+  let reads = 0;
+  const h = await openThought(id, a => thoughtHistory(a, ++reads, 'running'), undefined, 1850);
+  await overrideWait(h.a, { status: 'timed_out', stage: 'turn_running' });
+  await contents(id, '正在处理\n思考中');
+  await contents(id, 'Orca 已受理，当前状态待确认');
+  const atDeadline = await row(id);
+  expect(atDeadline).toMatchObject({ status: 'send_accepted', accepted: { requestId: h.a.requestId },
+    dmLiveCard: { update: { frame: 'accepted_unavailable' } } });
+  expect(atDeadline?.dmLiveCard?.update?.thoughts).toBeUndefined();
+  const readsAtDeadline = reads;
+  await vi.waitFor(() => expect(waits(h.a.requestId).length).toBeGreaterThanOrEqual(3), poll);
+  const readsOnResume = reads;
+  await overrideWait(h.a, { status: 'timed_out', stage: 'turn_running' });
+  await contents(id, '正在处理');
+  await release('wait');
+  const final = await delivered(id);
+  expect(readsOnResume).toBe(readsAtDeadline);
+  expect(reads).toBe(readsAtDeadline);
+  expect(fake.visible(id)).toBe('ACK-A');
+  expect(final.dmLiveCard?.replyId).toBe(atDeadline?.dmLiveCard?.replyId);
+  expect(final.accepted?.requestId).toBe(h.a.requestId);
+  expect(sent()).toHaveLength(1);
+  expect(h.errors).toEqual([]);
+  await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
+  await settledReactions(id);
+}, 12000);
+
+it.runIf(process.platform === 'darwin')('closes a Thought socket at the business deadline while the attempt still owns Home', async () => {
+  const id = 'om_thought_deadline_in_flight';
+  const preserving = gate(), preserve = gate(), historyEntered = gate(), socketClosed = gate(), lateResult = gate();
+  const acquire = homeLock.acquireOrcaHome;
+  vi.spyOn(homeLock, 'acquireOrcaHome').mockImplementationOnce(async (...args) => {
+    const owned = await acquire(...args);
+    return { ...owned, async preserve() {
+      preserving.release();
+      await preserve.promise;
+      return owned.preserve();
+    } };
+  });
+  let reads = 0;
+  const h = await openThought(id, async (a, socket) => {
+    if (++reads === 1) return thoughtHistory(a, 1, 'running');
+    socket.once('close', () => socketClosed.release());
+    historyEntered.release();
+    await lateResult.promise;
+    return thoughtHistory(a, 2, 'completed');
+  }, undefined, 2200);
+  await overrideWait(h.a, { status: 'timed_out', stage: 'turn_running' });
+  await contents(id, '正在处理\n思考中');
+  await historyEntered.promise;
+  await preserving.promise;
+  await socketClosed.promise;
+  await contents(id, 'Orca 已受理，当前状态待确认');
+  expect(waits(h.a.requestId)).toHaveLength(2);
+  lateResult.release();
+  preserve.release();
+  await vi.waitFor(() => expect(waits(h.a.requestId).length).toBeGreaterThanOrEqual(3), poll);
+  await release('wait');
+  const final = await delivered(id);
+  expect(reads).toBe(2);
+  expect(sent()).toHaveLength(1);
+  expect(final.accepted?.requestId).toBe(h.a.requestId);
+  expect(fake.visible(id)).toBe('ACK-A');
+  expect(fake.updates.some(u => u.text.includes('Thought for'))).toBe(false);
+  expect(h.errors).toEqual([]);
+  await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
+  await settledReactions(id);
+}, 12000);
 
 it.runIf(process.platform === 'darwin')('streams a no-tool Thought from its durable admission and retains it on the same final card', async () => {
   const id = 'om_thought_no_tool';

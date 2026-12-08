@@ -748,13 +748,13 @@ export class OrcaImDispatcher {
             record = await ledger.recordSendNotAdmitted(key, record.prepared.nonce);
           }
         },
-        onAccepted: async (accepted) => {
+        onAccepted: async (accepted, observationDeadline) => {
           record = await ledger.recordSendAccepted(key, accepted);
           if (record.status !== 'send_accepted' || record.accepted?.requestId !== accepted.requestId) {
             throw new Error('orca-acceptance-not-persisted');
           }
           const admitted = record;
-          void Promise.resolve().then(() => this.liveCards.observeThought(admitted)).catch(() => {});
+          void Promise.resolve().then(() => this.liveCards.observeThought(admitted, observationDeadline)).catch(() => {});
           this.liveCards.wake(key);
         },
       },
@@ -764,7 +764,10 @@ export class OrcaImDispatcher {
         if (event.type === 'final_text') finalText = event.content;
         if (event.type === 'error' || event.type === 'done') terminal = event;
       }
-    } finally { display?.close(); }
+    } finally {
+      this.liveCards.endThought(key, !!record.verifiedAnswer);
+      display?.close();
+    }
     if (record.verifiedAnswer) {
       if (signal.aborted) return; // The replacement connection owns delivery after shutdown.
       if (terminal?.type === 'done' && terminal.terminationReason === 'normal' && finalText === record.verifiedAnswer.text) return record;
@@ -781,7 +784,6 @@ export class OrcaImDispatcher {
     // example, cancellation after beforeSend but before invoking the CLI).
     if (signal.aborted && !disposition) return;
     if (disposition === 'target_busy' || (disposition === 'resume_wait' && record.accepted)) return 'defer';
-    this.liveCards.endThought(key, false);
     if (record.sendNotAdmitted && disposition !== 'not_sent') return 'defer';
     const phase = record.accepted ? 'answer' : 'send';
     if (!record.accepted && (disposition === 'not_sent' || record.status === 'received' && disposition === 'reconcile')) {

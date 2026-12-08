@@ -300,7 +300,7 @@ export async function askOrcaText(
       if (checkpoint?.mode === 'new') {
         try {
           await lock.recordAcceptance(accepted);
-          await checkpoint.onAccepted(structuredClone(accepted));
+          await checkpoint.onAccepted(structuredClone(accepted), deadline);
         } catch { throw new Error('Could not persist the accepted Orca checkpoint.'); }
       }
     }

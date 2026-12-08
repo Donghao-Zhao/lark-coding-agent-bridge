@@ -1,4 +1,5 @@
 import type { LarkChannel } from '@larksuite/channel';
+import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { OrcaAccepted, OrcaWaitDisplay } from '../agent/orca/checkpoint';
@@ -50,10 +51,12 @@ export function orcaCardTransport(channel: LarkChannel): OrcaCardTransport {
 }
 
 type StartedProgress = { epoch: number; sequence: number; inFlight: boolean };
-type ThoughtReader = { enabled(): boolean; read(accepted: OrcaAccepted, signal: AbortSignal): Promise<OrcaThoughtSample> };
+type ThoughtReader = { enabled(): boolean; read(accepted: OrcaAccepted, signal: AbortSignal, deadline: number): Promise<OrcaThoughtSample> };
 type ThoughtObservation = {
   accepted: OrcaAccepted;
   controller: AbortController;
+  deadline: number;
+  expiry: NodeJS.Timeout;
   previous?: Extract<OrcaThoughtSample, { kind: 'own' }>;
   visible?: OrcaThought[];
 };
@@ -151,28 +154,44 @@ export class OrcaLiveCards {
   }
 
   /** Called exclusively from the fresh send checkpoint, after admission is durable. */
-  observeThought(r: OrcaLedgerRecord) {
+  observeThought(r: OrcaLedgerRecord, deadline?: number) {
     const job = this.jobs.get(r.key);
     if (!job || job.thought || !r.accepted || !canReadOrcaThought(r.accepted) || !this.mayObserve(r)) return;
-    const observation: ThoughtObservation = { accepted: r.accepted, controller: new AbortController() };
+    if (deadline === undefined || !Number.isFinite(deadline)) return;
+    const ms = Math.ceil(deadline - performance.now());
+    if (ms <= 0) return;
+    // The business adapter can still be finalizing the Home lease when this deadline expires.
+    const expiry = setTimeout(() => this.expireThought(r.key, job), ms).unref();
+    const observation: ThoughtObservation = { accepted: r.accepted, controller: new AbortController(), deadline, expiry };
     job.thought = observation;
-    void this.pollThought(r.key, observation).catch(() => this.endThought(r.key, false));
+    void this.pollThought(r.key, job, observation).catch(() => {
+      this.endThought(r.key, false);
+      this.wake(r.key);
+    });
   }
 
   endThought(key: string, keep: boolean) {
     const observation = this.jobs.get(key)?.thought;
     if (!observation) return;
+    clearTimeout(observation.expiry);
     observation.controller.abort();
     if (!keep) observation.visible = undefined;
+  }
+
+  private expireThought(key: string, job: Job) {
+    if (this.jobs.get(key) !== job || job.thought?.controller.signal.aborted) return;
+    if (job.sample?.state === 'running') job.sample = { ...job.sample, state: 'unavailable' };
+    this.endThought(key, false);
+    this.wake(key);
   }
 
   private mayObserve(r: OrcaLedgerRecord) {
     return this.thoughts?.enabled() && this.canPublish(r) && r.status === 'send_accepted' && !r.stopRequestedBy;
   }
 
-  private async pollThought(key: string, observation: ThoughtObservation) {
+  private async pollThought(key: string, job: Job, observation: ThoughtObservation) {
     const { signal } = observation.controller;
-    const read = () => this.thoughts!.read(observation.accepted, signal);
+    const read = () => this.thoughts!.read(observation.accepted, signal, observation.deadline);
     const current = async () => {
       const r = await this.ledger.get(key);
       return r && this.mayObserve(r) && isDeepStrictEqual(r.accepted, observation.accepted);
@@ -180,10 +199,12 @@ export class OrcaLiveCards {
     while (!signal.aborted) {
       if (!await current()) break;
       if (signal.aborted) return;
+      if (performance.now() >= observation.deadline) return this.expireThought(key, job);
       const sample = await read().catch(() => ({ kind: 'generic' } as const));
       if (signal.aborted) return;
       if (!await current()) break;
       if (signal.aborted) return;
+      if (performance.now() >= observation.deadline) return this.expireThought(key, job);
       if (sample.kind === 'fenced') break;
       if (sample.kind === 'own') {
         const old = observation.previous;

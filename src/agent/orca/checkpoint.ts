@@ -82,7 +82,8 @@ export type OrcaRunCheckpoint = (
       beforeSend(prepared: OrcaPrepared): Promise<void>;
       claimSend?(nonce: string): Promise<void>;
       onNotAdmitted?(): Promise<void>;
-      onAccepted(accepted: OrcaAccepted): Promise<void> }
+      // The optional monotonic deadline applies to the fresh display observer.
+      onAccepted(accepted: OrcaAccepted, observationDeadline?: number): Promise<void> }
   | { mode: 'resume'; dispatchToken: string; accepted: OrcaAccepted }
 ) & {
   // A display-only observation. The adapter never awaits this callback.
