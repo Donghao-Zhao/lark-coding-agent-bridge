@@ -24,9 +24,11 @@ export type OrcaThoughtSample =
   | OrcaThoughtSnapshot;
 
 export const ORCA_THOUGHT_HISTORY_LIMIT = 70;
-export const ORCA_THOUGHT_HISTORY_PAGES = 4;
+export const ORCA_THOUGHT_HISTORY_PAGES = 8;
 export const ORCA_THOUGHT_LIMIT = 32;
-export const ORCA_TRACE_LIMIT = ORCA_THOUGHT_HISTORY_LIMIT * ORCA_THOUGHT_HISTORY_PAGES;
+// Older history is needed for attribution, independently of how many
+// current-turn items can be displayed and persisted.
+export const ORCA_TRACE_LIMIT = 280;
 
 const generic = { kind: 'generic' } as const;
 const fenced = { kind: 'fenced' } as const;

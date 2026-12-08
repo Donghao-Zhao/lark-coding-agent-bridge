@@ -75,6 +75,18 @@ describe('versioned Orca Thought ownership', () => {
     expect(projectOrcaThoughtHistory(sample, a).kind).toBe('generic');
   });
 
+  it.each([[false, 32], [true, 280]] as const)('keeps the per-turn display cap (rich=%s, cap=%i)', (rich, cap) => {
+    const sample = thoughtHistory(a, 4, 'completed');
+    const row = sample.page.items.pop()!;
+    const items = Array.from({ length: cap + 1 }, (_, index) => ({ ...row, itemId: `current-${index}`, sequence: 17 + index }));
+    sample.page.liveCursor.sequence = items.at(-1)!.sequence;
+    sample.page.items.push(...items.slice(0, cap));
+    const accepted = projectOrcaThoughtHistory(sample, a, rich);
+    expect(accepted.kind === 'own' && accepted.items.length).toBe(cap);
+    sample.page.items.push(items[cap]!);
+    expect(projectOrcaThoughtHistory(sample, a, rich).kind).toBe('generic');
+  });
+
   it('keeps the plain completed label whenever the recorded time interval is unproven', () => {
     const sample = thoughtHistory(a, 4, 'completed');
     Object.assign(sample.page.items.at(-1)!.body, { completedAt: 899 });

@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as homeLock from '../../../src/agent/orca/home-lock';
+import { createOrcaThoughtReader } from '../../../src/agent/orca/thought-local';
 import { executionTrialCommands, toolTrialCommand, toolTrialFixture, toolTrialReceiptFile } from '../../../src/agent/orca/tool-trial';
 import { orcaCardToken, renderOrcaExecutionCard } from '../../../src/bot/orca-execution-card';
 import { startChannel, type BridgeChannel } from '../../../src/bot/channel';
@@ -265,8 +266,8 @@ function ownReactions(id: string) {
     ['OneSecond', 'Typing'].includes(r.reaction_type.emoji_type)).map(r => r.reaction_type.emoji_type);
 }
 
-async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Socket, direction: 'tail' | 'before') => Promise<unknown> | unknown,
-  version = '1.4.298', timeoutMs?: number, trialText?: string, onItem?: (id: string) => unknown) {
+async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Socket, direction: 'tail' | 'before', before?: number) => Promise<unknown> | unknown,
+  version = '1.4.298', timeoutMs?: number, trialText?: string, onItem?: (id: string) => unknown, observe = true) {
   vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', 'thought_answer');
   const path = await mkdtemp('/tmp/g98-');
   const endpoint = join(path, 'local.sock');
@@ -299,7 +300,7 @@ async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Sock
         expect(a.chat?.commandFingerprint).toBeTruthy();
         if (req.method === 'agentSession.history') {
           expect(req.params).toMatchObject({ sessionId: a.chat!.sessionId, limit: 70 });
-          if (req.params.direction === 'before') expect(req.params.cursor).toEqual({ epoch: a.chat!.epoch, sequence: 12 });
+          if (req.params.direction === 'before') expect(req.params.cursor).toEqual({ epoch: a.chat!.epoch, sequence: expect.any(Number) });
           else expect(req.params).toEqual({ sessionId: a.chat!.sessionId, direction: 'tail', limit: 70 });
           expect(req.expectedRuntimeSource).toEqual({ runtimeId, sourceId });
         } else if (req.method === 'agentSession.item' && onItem) {
@@ -307,7 +308,8 @@ async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Sock
           expect(req.expectedRuntimeSource).toEqual({ runtimeId, sourceId });
         } else expect(req.method).toBe('status.get');
         const result = req.method === 'status.get' ? { runtimeId, appVersion: version, hostDescriptor: { installationId: sourceId } }
-          : req.method === 'agentSession.item' ? await onItem!(req.params.itemId) : await onHistory(a, socket, req.params.direction);
+          : req.method === 'agentSession.item' ? await onItem!(req.params.itemId) :
+            await onHistory(a, socket, req.params.direction, req.params.cursor?.sequence);
         if (!socket.destroyed) socket.end(JSON.stringify({ id: req.id, ok: true, _meta: { runtimeId }, result }) + '\n');
       } catch (error) { errors.push(error); socket.destroy(); }
     });
@@ -317,7 +319,7 @@ async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Sock
   await chmod(endpoint, 0o600);
   await writeFile(join(path, 'orca-runtime.json'), JSON.stringify({ runtimeId, authToken, transports: [{ kind: 'unix', endpoint }] }), { mode: 0o600 });
   await hold('wait');
-  const h = await open(true, true, true, timeoutMs, trialText ? [owner] : undefined);
+  const h = await open(true, true, observe, timeoutMs, trialText ? [owner] : undefined);
   await h.inject(message(id, trialText ? { sender: owner, text: trialText } : undefined));
   const a = await accepted(id);
   await vi.waitFor(() => expect(waits(a.requestId)).toHaveLength(1), poll);
@@ -394,6 +396,140 @@ function executionHistory(a: OrcaAccepted, markerId: string, ended: boolean, lon
     liveCursor: { epoch: a.chat!.epoch, sequence: ended ? 80 : 30 } } };
   return { result, expandedItem: call(1, 19, 0, true), output };
 }
+
+function pagedExecutionHistory(a: OrcaAccepted, source: ReturnType<typeof executionHistory>, olderCount: number,
+  targetBytes: number, shared = false) {
+  const page = source.result.page;
+  const { epoch } = page;
+  const scope = (turnItemId: string) => ({ kind: 'turn', turnItemId });
+  const padding = 'x'.repeat(Math.floor((targetBytes - olderCount * 280) / Math.floor(olderCount / 3)));
+  const olderRows: Array<Record<string, unknown> & { itemId: string; sequence: number }> = [];
+  const sends: Array<(typeof page.submissions)[number] & { answeredInTurn: { turnItemId: string; via: string } }> = [];
+  for (let i = 0; i < olderCount; i += 3) {
+    const clientMessageId = `older-${i}`;
+    const opener = `orca:${clientMessageId}`;
+    const turnId = `codex:older-turn-${i}`;
+    olderRows.push({ itemId: opener, sequence: i + 1, revision: 1, turnScope: { kind: 'thread' },
+      body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: 'SYNTHETIC-OLDER-HISTORY' }] } });
+    sends.push({ ...page.submissions[0]!, clientMessageId, providerItemId: opener, submittedSequence: i + 1,
+      answeredInTurn: shared && i === 0 ? { turnItemId: page.latestTurn.itemId, via: 'steer' } : { turnItemId: turnId, via: 'start' } });
+    if (i + 1 < olderCount) olderRows.push({ itemId: turnId, sequence: i + 2, revision: 2,
+      body: { kind: 'status', turnLifecycle: { turnId, userItemId: opener, state: 'completed', outcome: 'success' } } });
+    if (i + 2 < olderCount) olderRows.push({ itemId: `codex:older-output-${i}`, sequence: i + 3, revision: 2, turnScope: scope(turnId),
+      body: { kind: 'message', role: 'assistant', blocks: [{ type: 'text', text: padding }] } });
+  }
+  const offset = (sequence: number) => sequence + olderCount;
+  const items = [...olderRows, ...page.items.map(row => ({ ...row, itemId: String(row.itemId), sequence: offset(Number(row.sequence)) }))];
+  sends.push(...page.submissions.map(send => ({ ...send, submittedSequence: offset(send.submittedSequence),
+    answeredInTurn: { turnItemId: page.latestTurn.itemId, via: 'start' } })));
+  return {
+    item: { ...source.expandedItem, sequence: offset(source.expandedItem.sequence) },
+    page(before?: number) {
+      const end = before === undefined ? items.length : items.findIndex(row => row.sequence === before);
+      expect(end).toBeGreaterThan(0);
+      const start = Math.max(0, end - 70);
+      const slice = items.slice(start, end);
+      const ids = new Set(slice.map(row => row.itemId));
+      const oldest = { epoch, sequence: slice[0]!.sequence };
+      return { ...source.result, page: { ...page, items: slice, direction: before === undefined ? 'tail' : 'before',
+        hasOlder: start > 0, hasNewer: before !== undefined, liveCursor: { epoch, sequence: offset(page.liveCursor.sequence) },
+        window: { oldest, newest: { epoch, sequence: slice.at(-1)!.sequence }, nextCursor: oldest },
+        submissions: sends.filter(send => ids.has(`orca:${send.clientMessageId}`)) } };
+    },
+  };
+}
+
+it.runIf(process.platform === 'darwin').each([[343, 5], [378, 6]])(
+  'shows the running command with %i older rows (%i pages), then reconciles the same reply', async (olderCount, pages) => {
+    const trial = await armTrial({ nativeTool: 'feishu-cn/fetch_doc', nativeDocId: 'TestingExistingDoc123456' }, 'long');
+    const id = 'om_large_history';
+    let ending = false;
+    let live!: ReturnType<typeof pagedExecutionHistory>;
+    let final!: ReturnType<typeof pagedExecutionHistory>;
+    const sampledPages: number[] = [];
+    let currentPages = 0;
+    let responseBytes = 0;
+    let liveBytes = 0;
+    await writeFile(marker('execution-native-name.json'), JSON.stringify('feishu/fetch-doc'));
+    const h = await openThought(id, (a, _socket, direction, before) => {
+      if (ending) {
+        if (!final) {
+          const source = executionHistory(a, trial.id, true, true, 'feishu/fetch-doc');
+          const long = source.result.page.items.find(row => row.itemId === source.expandedItem.itemId)!;
+          Object.assign(long.body as object, { durationMs: 11_892 });
+          source.expandedItem.body.durationMs = 11_892;
+          final = pagedExecutionHistory(a, source, olderCount, 600_000);
+        }
+        return final.page(before);
+      }
+      live ??= pagedExecutionHistory(a, executionHistory(a, trial.id, false, true, 'feishu/fetch-doc'), olderCount, 600_000);
+      if (direction === 'tail') { currentPages = 0; responseBytes = 0; }
+      const result = live.page(before);
+      currentPages++;
+      responseBytes += Buffer.byteLength(JSON.stringify(result));
+      if (!result.page.hasOlder) { sampledPages.push(currentPages); liveBytes = responseBytes; }
+      return result;
+    }, undefined, undefined, trial.text, itemId => {
+      expect(itemId).toBe(final.item.itemId);
+      return { item: final.item };
+    });
+    await overrideWait(h.a, { status: 'timed_out', stage: 'turn_running' });
+    await vi.waitFor(() => expect(fake.content(id)).toContain('命令 · shell · 运行中'), poll);
+    expect(sampledPages[0]).toBe(pages);
+    expect(liveBytes).toBeGreaterThanOrEqual(580_000);
+    expect(liveBytes).toBeLessThan(620_000);
+    expect(fake.visible(id)).not.toContain('SYNTHETIC-OLDER-HISTORY');
+    const running = (await row(id))!.dmLiveCard!;
+    expect(running.update?.trace?.rows.filter(r => 'tool' in r)).toEqual([expect.objectContaining({ tool: 'shell', state: 'running' })]);
+    ending = true;
+    await release('wait');
+    const deliveredRow = await delivered(id);
+    await vi.waitFor(() => expect(fake.visible(id)).toContain('9 条命令 · 1 次工具'), poll);
+    const shown = (await row(id))!.dmLiveCard!;
+    expect(shown).toMatchObject({ replyId: running.replyId, cardId: running.cardId });
+    const completed = shown.completedTrace ?? shown.update?.trace;
+    expect(completed).toMatchObject({ complete: true, rows: expect.arrayContaining([
+      expect.objectContaining({ tool: 'shell', state: 'completed', durationMs: 11_892 }),
+      expect.objectContaining({ tool: 'feishu/fetch-doc', state: 'completed' }),
+    ]) });
+    expect(deliveredRow.verifiedAnswer?.text).toBe('ACK-' + trial.text);
+    expect(executionElements(id).find(e => e.element_id === 'final_answer')?.text?.content).toBe(deliveredRow.verifiedAnswer?.text);
+    expect(sent()).toHaveLength(1);
+    expect(h.errors).toEqual([]);
+  }, 12_000);
+
+it.runIf(process.platform === 'darwin').each(['too many pages', 'too many bytes', 'socket deadline', 'older steer'] as const)(
+  'rejects an unproven live suffix with %s', async mode => {
+    const id = 'om_large_history_boundary';
+    const reads: number[] = [];
+    const stalled = gate();
+    const pageBytes: number[] = [];
+    let source!: ReturnType<typeof pagedExecutionHistory>;
+    const leavesOldest = mode === 'too many pages' ? 588 : 378;
+    const targetBytes = mode === 'too many bytes' ? 1_140_000 : 600_000;
+    const h = await openThought(id, async (a, _socket, _direction, before) => {
+      source ??= pagedExecutionHistory(a, executionHistory(a, '1'.repeat(32), false, true), leavesOldest, targetBytes, mode === 'older steer');
+      reads.push(before ?? 0);
+      const result = source.page(before);
+      if (mode === 'socket deadline' && reads.length === 5) await stalled.promise;
+      pageBytes.push(Buffer.byteLength(JSON.stringify(result)));
+      return result;
+    }, undefined, undefined, undefined, undefined, false);
+    const start = performance.now();
+    const sample = await createOrcaThoughtReader()(h.a, new AbortController().signal, start + 8_000, undefined, true);
+    const elapsed = performance.now() - start;
+    expect(sample.kind).toBe(mode === 'socket deadline' || mode === 'older steer' ? 'fenced' : 'generic');
+    expect(reads).toHaveLength(mode === 'too many pages' ? 8 : mode === 'older steer' ? 6 : 5);
+    expect(new Set(reads).size).toBe(reads.length);
+    if (mode === 'too many bytes') {
+      expect(Math.max(...pageBytes)).toBeLessThan(1024 * 1024);
+      expect(pageBytes.slice(0, -1).reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(1024 * 1024);
+      expect(pageBytes.reduce((sum, bytes) => sum + bytes, 0)).toBeGreaterThan(1024 * 1024);
+    }
+    if (mode === 'socket deadline') expect(elapsed).toBeLessThan(5_000);
+    stalled.release();
+    expect(h.errors).toEqual([]);
+  }, 12_000);
 
 it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer before a bounded trace reconciliation, then paginates the same card', async () => {
   const diagnostic = vi.spyOn(log, 'localInfo');
@@ -1359,12 +1495,13 @@ it.runIf(process.platform === 'darwin').each(['own', 'shared', 'moving'] as cons
   'joins a bounded older page before publishing %s Thought history', async mode => {
     const id = 'om_paged_thought';
     const olderRead = gate();
-    const h = await openThought(id, (a, _socket, direction) => {
+    const h = await openThought(id, (a, _socket, direction, before) => {
       const sample = thoughtHistory(a, 2, 'running');
       if (direction === 'tail') {
         sample.page.hasOlder = true;
         return sample;
       }
+      expect(before).toBe(12);
       olderRead.release();
       const epoch = a.chat!.epoch;
       sample.page.direction = 'before';
