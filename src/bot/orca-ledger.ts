@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof, matchesOrcaTerminal,
   type OrcaTerminal, type OrcaWaitDisplay } from '../agent/orca/checkpoint';
-import { validateOrcaText } from '../agent/orca/send';
+import { validateOrcaSession, validateOrcaText } from '../agent/orca/send';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
 import { renderOrcaFinalCard, type OrcaFinalCard } from './orca-reply';
@@ -186,7 +186,7 @@ export interface OrcaMessageLedger {
   resolveOutboundSent(key: string, feishuMessageId: string): Promise<OrcaLedgerRecord>;
   get(key: string): Promise<OrcaLedgerRecord | undefined>;
   listRecoverable(): Promise<OrcaLedgerRecord[]>;
-  listTypingWork(appId: string, allowed?: (source: OrcaLedgerSource) => boolean, dmFinalCard?: () => boolean,
+  listTypingWork(appId: string, allowed?: (source: OrcaLedgerSource, record: OrcaLedgerRecord) => boolean, dmFinalCard?: () => boolean,
     isRunning?: (record: OrcaLedgerRecord) => boolean): Promise<OrcaLedgerRecord[]>;
   withTypingOwner(key: string, work: () => Promise<void>): Promise<void>;
   updateTyping(key: string, expected: TypingPhase, fields: {
@@ -232,7 +232,7 @@ const maxRetryDelay = 24 * 60 * 60 * 1000;
 const safeReasons = new Set([
   ...outcomeKinds, 'target_busy', 'not_sent', 'resume_wait', 'reconcile', 'admission_unknown',
   'wait_timeout', 'reply_unknown', 'attempt_threw', 'invalid_outcome', 'missing_reply_id', 'unclassified',
-  'authorization_denied', 'stopped', 'answer_unverifiable',
+  'authorization_denied', 'stopped', 'answer_unverifiable', 'card_too_large', 'card_intent_missing',
 ]);
 const stopNotices = new Set<StopNotice>(['choose_source', 'not_admitted', 'admission_unknown',
   'answer_suppressed', 'reply_unknown', 'already_sent']);
@@ -267,6 +267,11 @@ function validSource(s: OrcaLedgerSource): boolean {
     (s.senderIdType === undefined || (s.senderIdType === 'open_id' && s.chatType === 'p2p' && id(s.senderId))) &&
     optionalId(s.threadId) && optionalId(s.topicRootId) && (!s.topicRootId || id(s.threadId)) &&
     optionalId(s.senderId) && ['topic', 'group', 'p2p'].includes(s.chatType);
+}
+
+export function hasOrcaDmSource(source: OrcaLedgerSource): boolean {
+  const raw = source.original ?? source.stopOrigin;
+  return source.chatType === 'p2p' && !!raw && /^ou_[A-Za-z0-9_-]+$/u.test(raw.senderOpenId) && validSource(source);
 }
 
 function sameStopSource(command: OrcaLedgerRecord, target: OrcaLedgerRecord): boolean {
@@ -403,7 +408,7 @@ function validateRecord(r: OrcaLedgerRecord): void {
   check(r.typing === undefined || validTyping(r.typing, r) && r.typing.emojiType === (r.dmDisplay ? 'Typing' : undefined));
   if (r.dmDisplay !== undefined) {
     const d = r.dmDisplay;
-    check(d && r.source.chatType === 'p2p' && (r.source.original || r.source.stopOrigin) && !r.stopCommand &&
+    check(d && hasOrcaDmSource(r.source) && !r.stopCommand &&
       validTyping(d.oneSecond, r) && d.oneSecond.emojiType === 'OneSecond');
     check(d.observation === undefined || matchesWaitDisplay(r.accepted, d.observation) &&
       (d.observation.state === 'running' || d.observation.state === 'human_wait'));
@@ -462,7 +467,7 @@ function validateRecord(r: OrcaLedgerRecord): void {
     const card = r.outboundCard;
     check(status === 'outbound_prepared' && r.dmDisplay && r.verifiedAnswer && card &&
       uuid(card.uuid) && card.uuid !== r.dispatchToken && typeof card.content === 'string' &&
-      card.content === renderOrcaFinalCard(r.verifiedAnswer.text));
+      card.content === renderOrcaFinalCard(r.verifiedAnswer.text, !!r.source.threadId));
   }
   if (r.outboundClaim !== undefined) {
     check(status === 'outbound_prepared' && r.outboundClaim && id(r.outboundClaim.token) && id(r.outboundClaim.ownerId));
@@ -471,7 +476,8 @@ function validateRecord(r: OrcaLedgerRecord): void {
     minRevision++;
   }
   if (r.sentReply !== undefined) {
-    check(status === 'outbound_prepared' && r.sentReply && id(r.sentReply.feishuMessageId));
+    check(status === 'outbound_prepared' && r.sentReply && id(r.sentReply.feishuMessageId) &&
+      Object.keys(r.sentReply).every(key => key === 'feishuMessageId' || key === 'sentAt'));
     confirmTime(r.sentReply.sentAt);
     status = 'outbound_sent';
     minRevision += 2; // Claim and completion; the claim token is cleared on success.
@@ -506,7 +512,7 @@ function validateRecord(r: OrcaLedgerRecord): void {
         !r.answerTerminal && !r.outboundClaim && !r.sentReply);
     } else check(r.answerTerminal === undefined && r.answerHomeSettled === undefined && r.bodylessHomeSettled === undefined);
     // A policy denial can be committed before a claim exists.
-    minRevision += f.phase === 'outbound' && f.reasonCode !== 'authorization_denied' ? 2 : 1;
+    minRevision += f.phase === 'outbound' && !['authorization_denied', 'card_too_large'].includes(f.reasonCode) ? 2 : 1;
   } else {
     check(r.status === status);
     if (r.lastOutcome) {
@@ -599,6 +605,44 @@ async function readEnvelope(file: string): Promise<Snapshot> {
 
 async function readSnapshot(file: string) {
   return (await readEnvelope(file)).records;
+}
+
+/** Read-only cutover check. Keep this on the same validator as dispatch and
+ * refuse a snapshot that is still being published. */
+export function inspectOrcaLedger(root: string, appId: string, session: string) {
+  return safe(async () => {
+    const home = validateOrcaSession(session);
+    const dir = join(orcaLedgerRootDir(root, appId), 'orca-ledger');
+    const file = join(dir, 'messages.json');
+    const checkCommitted = async () => {
+      const names = await readdir(dir).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return [];
+        throw err;
+      });
+      requireThat(!names.some(name => name.startsWith('.messages.json.tmp-')), 'invalid_snapshot');
+      return lstat(file).then(s => {
+        requireThat(s.isFile(), 'invalid_snapshot');
+        return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs];
+      }, (err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return undefined;
+        throw err;
+      });
+    };
+    const before = await checkCommitted();
+    const { version, records } = await readEnvelope(file);
+    requireThat(equal(before, await checkCommitted()), 'busy');
+    requireThat(records.every(r => r.appId === appId && (ended(r.status) && !r.outboundClaim ||
+      [home, session, undefined].includes(r.orcaSessionId))), 'invalid_snapshot');
+    return {
+      format: before ? version : null,
+      records: records.length,
+      checksum: before ? hash(JSON.stringify(records)) : null,
+      oneSecond_pending: records.filter(r => r.dmDisplay && r.dmDisplay.oneSecond.phase !== 'settled').length,
+      stage_typing_pending: records.filter(r => r.dmDisplay && r.typing && r.typing.phase !== 'settled').length,
+      card_pending: records.filter(r => r.outboundCard && !r.stopHomeSettled &&
+        ['outbound_prepared', 'outbound_claimed', 'uncertain'].includes(r.status)).length,
+    };
+  });
 }
 
 // Queue local contenders before taking the inter-process lock. Otherwise a normal burst
@@ -814,7 +858,7 @@ export function createOrcaMessageLedger(options: {
     async recordInbound(input, allowed) {
       requireThat(input && validSource(input.source) && id(input.scopeId) && optionalId(input.orcaSessionId) &&
         typeof input.inboundText === 'string' && (!input.dmFinalCard || !input.typing && input.orcaSessionId &&
-          input.source.chatType === 'p2p' && (input.source.original || input.source.stopOrigin)), 'invalid_input');
+          hasOrcaDmSource(input.source)), 'invalid_input');
       const { appId, messageId, chatId, replyToMessageId, threadId, topicRootId, chatType, senderId, senderIdType } = input.source;
       const original = input.source.original && { ...input.source.original };
       const stopOrigin = input.source.stopOrigin && { ...input.source.stopOrigin };
@@ -874,9 +918,11 @@ export function createOrcaMessageLedger(options: {
     prepareOutbound: (key, renderCard) => update(key, (r, at) => {
       if (r.stopRequestedBy || ['outbound_prepared', 'outbound_claimed', 'outbound_sent'].includes(r.status)) return r;
       requireThat(r.status === 'answer_verified', 'invalid_state');
-      const content = renderCard && r.dmDisplay && r.verifiedAnswer ? renderOrcaFinalCard(r.verifiedAnswer.text) : undefined;
-      return change(r, at, { status: 'outbound_prepared', outboundPreparedAt: at,
-        ...(content && { outboundCard: { uuid: randomUUID(), content } }) });
+      const prepared = change(r, at, { status: 'outbound_prepared', outboundPreparedAt: at });
+      if (!renderCard || !r.dmDisplay) return prepared;
+      const content = renderOrcaFinalCard(r.verifiedAnswer!.text, !!r.source.threadId);
+      return content ? { ...prepared, outboundCard: { uuid: randomUUID(), content } }
+        : finishAttempt(prepared, at, { kind: 'terminal', reasonCode: 'card_too_large' });
     }),
     withOutboundClaim: (key, ownerId, attempt, allowed) => withKeyLock<OrcaOutboundClaimResult>(ownerFile(key),
       async () => ({ kind: 'busy', record: needed(await get(key)) }), async () => {
@@ -1060,7 +1106,7 @@ export function createOrcaMessageLedger(options: {
         const disabled = r.dmDisplay && dmFinalCard?.() === false;
         const due = (t: OrcaTypingState | undefined) => {
           if (!t || t.phase === 'settled') return false;
-          if (!t.cleanup && (disabled || allowed?.(r.source) === false)) return true;
+          if (!t.cleanup && (disabled || allowed?.(r.source, r) === false)) return true;
           if (t.phase === 'present' && !t.cleanup) return false;
           return t.retryAt === undefined || t.retryAt <= now || t.phase === 'pending' && t.cleanup;
         };
@@ -1070,7 +1116,7 @@ export function createOrcaMessageLedger(options: {
         const t = r.typing;
         if (!t) return running && !r.dmDisplay.oneSecond.cleanup;
         if (t.phase === 'present' && !t.cleanup && !running) return true;
-        if (t.phase === 'pending' && !t.cleanup && !running && !disabled && allowed?.(r.source) !== false) return false;
+        if (t.phase === 'pending' && !t.cleanup && !running && !disabled && allowed?.(r.source, r) !== false) return false;
         return due(t);
       });
     }),

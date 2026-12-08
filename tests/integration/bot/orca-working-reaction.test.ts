@@ -116,9 +116,9 @@ afterEach(async context => {
   }
 });
 
-async function open(timeoutMs = 12000, allowedUsers = [allowed], mentionGroups = [listed], deferOrcaDispatch = false, dmFinalCard?: boolean) {
+async function open(timeoutMs = 12000, allowedUsers = [allowed], mentionGroups: string[] | null = [listed], deferOrcaDispatch = false, dmFinalCard?: boolean) {
   const cfg = createDefaultProfileConfig({
-    agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs, mentionGroups, dmFinalCard },
+    agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs, mentionGroups: mentionGroups ?? undefined, dmFinalCard },
     accounts: { app: { id: appId, tenant: 'feishu', secret: 'synthetic-gate6b' } },
     access: { allowedUsers, allowedChats: [], admins: [admin], requireMentionInGroup: true },
   });
@@ -135,7 +135,7 @@ async function open(timeoutMs = 12000, allowedUsers = [allowed], mentionGroups =
   bridge = await startChannel({ cfg, controls, appPaths: paths, agent: createRuntimeAgent(cfg, paths), deferOrcaDispatch,
     sessions: new SessionStore(paths.sessionsFile), workspaces: new WorkspaceStore(paths.workspacesFile) });
   expect(controls.ownerRefreshState).toBe('ok');
-  return { inject: transport.inject, cfg, connection: bridge };
+  return { inject: transport.inject, setMessageTransform: transport.setMessageTransform, cfg, connection: bridge };
 }
 
 function expectAdds(...ids: string[]) { expectedAdds.push(...ids.map((id): [string, string] => [id, 'Typing'])); }
@@ -265,6 +265,64 @@ describe('Orca DM final card', () => {
       expect(final.sentReply?.feishuMessageId).toBe('om_out_' + id);
     }
   }, 15_000); // Multiple real CLI children and both reaction cleanup scans run in this test.
+
+  it('requires raw App, human sender, chat and message identity even on an enabled non-strict profile', async () => {
+    const h = await open(15_000, [allowed], null, false, true);
+    const raw = message('om_disagrees_raw');
+    await h.inject(message('om_foreign_app'), 'cli_foreign_fixture');
+    h.setMessageTransform(m => ({ ...m, raw: undefined }));
+    await h.inject(message('om_no_raw'));
+    h.setMessageTransform(m => ({ ...m, raw: { ...m.raw!, sender: message('unused', { sender: other }).sender } }));
+    await h.inject(message('om_foreign_sender'));
+    h.setMessageTransform(m => ({ ...m, raw: { ...m.raw!, message: { ...message(m.messageId).message, chat_id: 'oc_foreign_fixture' } } }));
+    await h.inject(message('om_foreign_chat'));
+    h.setMessageTransform(m => ({ ...m, raw: { ...m.raw!, message: raw.message } }));
+    await h.inject(message('om_foreign_message'));
+    for (const id of ['om_foreign_app', 'om_no_raw', 'om_foreign_sender', 'om_foreign_chat', 'om_foreign_message']) {
+      expect(await row(id)).toBeUndefined();
+    }
+    expect(marks('om_foreign_app')).toEqual([]);
+    expect(service.events('cli-send')).toEqual([]);
+    checkBodies();
+  });
+
+  it('keeps legacy proof-bound recovery without granting new reactions or a card to old unproved or other-Home rows', async () => {
+    const chatId = 'oc_dm_' + allowed, orcaSessionId = session.slice('orca_session_id:'.length);
+    const shape = (id: string) => ({ appId, chatId, messageId: id, replyToMessageId: id, senderId: allowed, chatType: 'p2p' as const });
+    const legacy = await ledger.recordInbound({ source: shape('om_old_verified'), scopeId: chatId,
+      inboundText: 'tokA', orcaSessionId, typing: true });
+    const queued = await ledger.recordInbound({ source: shape('om_old_queued'), scopeId: chatId,
+      inboundText: 'tokB', orcaSessionId, typing: true });
+    const foreign = await ledger.recordInbound({ source: { ...shape('om_other_home'),
+      original: { appId, chatId, chatType: 'p2p', senderOpenId: allowed, senderType: 'user' } },
+      scopeId: chatId, inboundText: 'tokB', orcaSessionId: 'other-synthetic-home', dmFinalCard: true });
+    const prepared = syntheticOrcaPreparation(legacy.record.dispatchToken, session, 'tokA');
+    const requestId = randomUUID();
+    await ledger.prepareSend(legacy.record.key, prepared);
+    await ledger.recordSendAccepted(legacy.record.key, { ...prepared, requestId, orcaSessionId, delivery: 'admitted_submitted' });
+    await ledger.recordVerifiedAnswer(legacy.record.key, { text: 'ACK-A', requestId, orcaSessionId });
+    await open(15_000, [allowed], null, false, true);
+    await sent('om_old_verified');
+    await vi.waitFor(async () => {
+      expect((await ledger.get(queued.record.key))?.typing?.phase).toBe('settled');
+      expect((await ledger.get(foreign.record.key))?.dmDisplay?.oneSecond.phase).toBe('settled');
+    }, poll);
+    expect((await ledger.get(queued.record.key))?.status).toBe('received');
+    expect((await ledger.get(legacy.record.key))?.outboundCard).toBeUndefined();
+    checkBodies('om_old_verified'); checkSends();
+  });
+
+  it.each(['App', 'Home'] as const)('fences a former %s binding before Typing and final delivery', async binding => {
+    const h = await start('om_replaced_binding');
+    expectedAdds.push([h.id, 'OneSecond']);
+    if (binding === 'App') h.cfg.accounts.app.id = 'cli_new_binding';
+    else h.cfg.orca!.session = 'orca_session_id:new-synthetic-home';
+    await sample(h.accepted, 'turn_running');
+    await release('hold-wait');
+    await vi.waitFor(async () => expect((await row(h.id))?.terminalFailure?.reasonCode).toBe('authorization_denied'), poll);
+    await settled(h.id);
+    checkBodies(); checkSends('tokA');
+  });
 
   it('cleans a late OneSecond add after the fast answer and never asks for Typing', async () => {
     const id = 'om_fast_card';
@@ -507,7 +565,7 @@ describe('Orca DM final card', () => {
     expect(sentRequests()).toEqual([]);
   });
 
-  it('selects a single legacy post when the card exceeds its local budget', async () => {
+  it('delivers complete long non-ASCII verified text and tool summary in one card', async () => {
     scenario('long_answer');
     const id = 'om_oversize';
     expectedAdds.push([id, 'OneSecond']);
@@ -515,11 +573,31 @@ describe('Orca DM final card', () => {
     await h.inject(message(id));
     await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
     const r = (await row(id))!;
-    expect(r.outboundCard).toBeUndefined();
-    expect(replyRequest(id).map(r => r.data)).toEqual([{
-      msg_type: 'post', uuid: r.dispatchToken,
-      content: JSON.stringify({ zh_cn: { title: '', content: [[{ tag: 'md', text: '答'.repeat(4_001) }]] } }),
-    }]);
+    const [reply] = replyRequest(id);
+    expect(replyRequest(id)).toEqual([{ path: { message_id: id }, data: { msg_type: 'interactive', ...r.outboundCard } }]);
+    expect(JSON.parse(reply!.data.content).body.elements[0].text.content)
+      .toBe('答'.repeat(4_001) + '\n原句 🦀 "原样"\n\n工具 · shell 已完成（1 次）');
+    expect(Buffer.byteLength(JSON.stringify(reply!.data), 'utf8')).toBeLessThanOrEqual(30_000);
+  });
+
+  it('retains an over-limit verified answer without a post or card attempt, including after restart', async () => {
+    scenario('oversize_answer');
+    const id = 'om_over_wire_limit';
+    expectedAdds.push([id, 'OneSecond']);
+    const h = await stageOpen();
+    await h.inject(message(id));
+    await vi.waitFor(async () => expect((await row(id))?.terminalFailure).toMatchObject({ phase: 'outbound', reasonCode: 'card_too_large' }), poll);
+    const r = (await row(id))!;
+    expect(r.verifiedAnswer?.text).toBe('答'.repeat(10_001));
+    expect(r.sentReply).toBeUndefined();
+    expect(r.outboundClaim).toBeUndefined();
+    await settled(id);
+    await stop();
+    const next = await stageOpen();
+    await next.inject(message(id));
+    expect(replyRequest(id)).toEqual([]);
+    expect((await row(id))?.verifiedAnswer).toEqual(r.verifiedAnswer);
+    checkSends('tokA');
   });
 
   it.each([false, true])('preserves group post routing with the flag on (topic=%s)', async topic => {

@@ -14,7 +14,7 @@ import { claimNextOrcaAnswerRecoveryRequest, finishOrcaAnswerRecoveryRequest } f
 import { log } from '../core/logger';
 import type { ChatMode } from './chat-mode-cache';
 import type { OrcaLedgerRecord, OrcaLedgerSource, OrcaMessageLedger, StopNotice } from './orca-ledger';
-import { matchesWaitDisplay, orcaLedgerKey, stoppedBeforeAdmission } from './orca-ledger';
+import { hasOrcaDmSource, matchesWaitDisplay, orcaLedgerKey, stoppedBeforeAdmission } from './orca-ledger';
 import { replyToOrcaSource } from './orca-reply';
 import { isExactOrcaStop, orcaStopReplyTarget, orcaTopicRoot } from './orca-stop-source';
 import { OrcaTyping } from './orca-typing';
@@ -63,10 +63,19 @@ export class OrcaImDispatcher {
 
   constructor(private readonly opts: DispatcherOptions) {
     this.target = opts.session.slice('orca_session_id:'.length);
-    this.typing = new OrcaTyping(opts.ledger, opts.channel, opts.appId, opts.allowed, this.dmFinalCardEnabled);
+    this.typing = new OrcaTyping(opts.ledger, opts.channel, opts.appId, (source, r) => this.opts.allowed(source) &&
+      (!this.requiresDmSource(source) || hasOrcaDmSource(source) && r.orcaSessionId === this.target), this.dmFinalCardEnabled);
   }
 
   private readonly dmFinalCardEnabled = () => this.opts.dmFinalCard?.() === true;
+  private requiresDmSource(source: OrcaLedgerSource): boolean {
+    return this.dmFinalCardEnabled() && source.chatType === 'p2p';
+  }
+
+  private mayAdmit(source: OrcaLedgerSource): boolean {
+    if (this.requiresDmSource(source)) return hasOrcaDmSource(source) && this.opts.allowed(source);
+    return !this.requiresStrictCheck(source) || this.opts.allowed(source);
+  }
 
   async receive(msg: NormalizedMessage, scopeId: string, chatType: ChatMode,
     senderIdType?: OrcaLedgerSource['senderIdType'], original?: OrcaLedgerSource['original'],
@@ -83,6 +92,7 @@ export class OrcaImDispatcher {
       ...(stopOrigin ? { stopOrigin } : {}),
       ...(topicRootId ? { topicRootId } : {}),
     };
+    if (this.requiresDmSource(source) && (!hasOrcaDmSource(source) || !this.opts.allowed(source))) return;
     if (msg.content.trim() === '/stop') {
       if (isExactOrcaStop(msg, provenance) && this.allowedStop(source)) {
         const replyTarget = await orcaStopReplyTarget(this.opts.channel, msg, chatType);
@@ -99,11 +109,12 @@ export class OrcaImDispatcher {
       try {
         // Intake also checked policy. Re-check after any local intake retry
         // so a revoked sender cannot create a Stage 1 intent while queued here.
-        const stage = typing && source.chatType === 'p2p' && provenance && this.dmFinalCardEnabled();
-        if (stage && !this.opts.allowed(source)) return;
+        const checkedDm = this.requiresDmSource(source);
+        if (checkedDm && (!hasOrcaDmSource(source) || !this.opts.allowed(source))) return;
+        const stage = checkedDm && typing;
         const input = { source, scopeId, inboundText: msg.content, orcaSessionId: this.target,
           ...(stage ? { dmFinalCard: true as const } : typing ? { typing: true as const } : {}) };
-        const { record, duplicate } = await this.opts.ledger.recordInbound(input, stage ? this.opts.allowed : undefined);
+        const { record, duplicate } = await this.opts.ledger.recordInbound(input, checkedDm ? this.opts.allowed : undefined);
         if (!duplicate && (record.typing || record.dmDisplay)) this.typing.wake(record.key);
         this.enqueue(record);
         this.wake();
@@ -361,7 +372,8 @@ export class OrcaImDispatcher {
         const original = record?.source.original;
         const finishAccepted = record?.accepted?.session === this.opts.session && original &&
           (original.chatType === 'p2p' || original.mentionedOpenId !== undefined);
-        const allowed = record && this.opts.allowed(record.source);
+        const allowed = record && this.opts.allowed(record.source) &&
+          (record.status !== 'received' || !this.requiresDmSource(record.source) || hasOrcaDmSource(record.source));
         if (record?.typing && !record.dmDisplay && !allowed && !finishAccepted) {
           // Preserve the body's existing disposition. A storage failure here
           // leaves the key queued for the next drain, including after restart.
@@ -539,6 +551,9 @@ export class OrcaImDispatcher {
     const result = await ledger.withOutboundClaim(record.key, this.ownerId, async ({ record: owned }) => {
       if (this.stopSignal.signal.aborted) return { kind: 'proven_not_sent', reasonCode: 'not_sent' };
       if (!owned.verifiedAnswer) return { kind: 'terminal', reasonCode: 'terminal' };
+      if (owned.dmDisplay && this.dmFinalCardEnabled() && !owned.outboundCard) {
+        return { kind: 'terminal', reasonCode: 'card_intent_missing' };
+      }
       if (!this.opts.allowed(owned.source)) {
         return { kind: 'terminal', reasonCode: this.requiresStrictCheck(owned.source) ? 'authorization_denied' : 'terminal' };
       }
@@ -685,12 +700,13 @@ export class OrcaImDispatcher {
           record = claimed;
           // If the policy changed while the checkpoint was being written, the
           // adapter still has positive non-admission evidence and releases Home.
-          if (this.requiresStrictCheck(record.source) && !this.opts.allowed(record.source)) throw new Error('orca-send-unavailable');
+          if (!this.mayAdmit(record.source)) throw new Error('orca-send-unavailable');
         },
         claimSend: async (nonce) => {
           record = await ledger.claimSend(key, nonce);
-          if (record.stopRequestedBy || record.sendGate !== 'started' ||
-              this.requiresStrictCheck(record.source) && !this.opts.allowed(record.source)) throw new Error('orca-send-unavailable');
+          if (record.stopRequestedBy || record.sendGate !== 'started' || !this.mayAdmit(record.source)) {
+            throw new Error('orca-send-unavailable');
+          }
         },
         onNotAdmitted: async () => {
           // The adapter still owns this lease. Commit positive non-admission

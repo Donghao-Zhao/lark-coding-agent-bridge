@@ -211,13 +211,14 @@ export function offlineChannel(opts: LarkChannelOptions, service: FeishuService)
     },
   };
   const fallback = (op: string) => vi.fn(() => { service.log({ op }); throw Error('unexpected ' + op); });
+  let transformMessage: (msg: import('@larksuite/channel').NormalizedMessage) => import('@larksuite/channel').NormalizedMessage = msg => msg;
   const channel = {
     get botIdentity() { return sdk.botIdentity; }, getBotIdentity: () => sdk.getBotIdentity(),
     connect: () => sdk.connect(), disconnect: () => sdk.disconnect(),
     on(handlers: Partial<EventMap>) {
       return sdk.on({ ...handlers, message(msg) {
         service.log({ op: 'intake', id: msg.messageId });
-        const done = Promise.resolve(handlers.message!(msg));
+        const done = Promise.resolve(handlers.message!(transformMessage(msg)));
         delivered(msg.messageId, done);
         return done;
       }, reject(evt) {
@@ -257,5 +258,5 @@ export function offlineChannel(opts: LarkChannelOptions, service: FeishuService)
     await vi.waitFor(() => expect(deliveries.get(id)?.[index], 'SDK delivery of ' + id).toBeDefined());
     await deliveries.get(id)![index];
   }
-  return { channel, inject };
+  return { channel, inject, setMessageTransform: (transform: typeof transformMessage) => { transformMessage = transform; } };
 }

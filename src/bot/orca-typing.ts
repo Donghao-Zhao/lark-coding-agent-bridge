@@ -65,10 +65,11 @@ export class OrcaTyping {
   private stopped = false;
   private scanning = false;
   private readonly active = new Set<string>();
+  private readonly revisit = new Set<string>();
   private readonly running = new Map<string, OrcaWaitDisplay>();
 
   constructor(private readonly ledger: OrcaMessageLedger, private readonly channel: LarkChannel,
-    private readonly appId: string, private readonly allowed: (source: OrcaLedgerSource) => boolean,
+    private readonly appId: string, private readonly allowed: (source: OrcaLedgerSource, record: OrcaLedgerRecord) => boolean,
     private readonly dmFinalCard = () => false) {}
 
   /** One observation lifetime per adapter run, scoped to this connection. */
@@ -79,7 +80,7 @@ export class OrcaTyping {
       closed = true;
       if (sample && this.running.get(key) === sample) {
         this.running.delete(key);
-        this.wake(key);
+        this.wake(key, true);
       }
     };
     return { close, observe: (next: OrcaWaitDisplay) => {
@@ -91,7 +92,7 @@ export class OrcaTyping {
       if (!this.dmFinalCard()) return;
       sample = { ...next };
       this.running.set(key, sample);
-      this.wake(key);
+      this.wake(key, true);
     } };
   }
 
@@ -120,14 +121,22 @@ export class OrcaTyping {
   stop(): void {
     this.stopped = true;
     this.running.clear();
+    this.revisit.clear();
     clearInterval(this.timer);
   }
 
-  wake(key: string): void {
-    if (this.stopped || this.active.has(key)) return;
+  wake(key: string, afterActive = false): void {
+    if (this.stopped) return;
+    if (this.active.has(key)) {
+      if (afterActive) this.revisit.add(key);
+      return;
+    }
     this.active.add(key);
     void this.process(key).catch(() => log.warn('orca', 'typing-storage-unavailable'))
-      .finally(() => this.active.delete(key));
+      .finally(() => {
+        this.active.delete(key);
+        if (this.revisit.delete(key)) this.wake(key);
+      });
   }
 
   process(key: string): Promise<void> {
@@ -135,14 +144,19 @@ export class OrcaTyping {
       let row = await this.ledger.get(key);
       if (this.stopped || !row || row.appId !== this.appId) return;
       if (row.dmDisplay) row = await this.processReaction(row, 'OneSecond');
-      if (!this.stopped) await this.processReaction(row, 'Typing');
+      if (this.stopped) return;
+      const waiting = row.dmDisplay?.oneSecond.cleanup === false;
+      row = await this.processReaction(row, 'Typing');
+      // A Typing receipt or discovery can authorize OneSecond cleanup here.
+      // Finish it under this owner, including during one-shot reconciliation.
+      if (!this.stopped && waiting && row.dmDisplay?.oneSecond.cleanup) await this.processReaction(row, 'OneSecond');
     });
   }
 
   private async processReaction(row: OrcaLedgerRecord, emoji: OrcaReactionType): Promise<OrcaLedgerRecord> {
     const { key, sourceMessageId, dmDisplay } = row;
     const revoked = (source: OrcaLedgerSource) => !this.stopped &&
-      (!!dmDisplay && !this.dmFinalCard() || !this.allowed(source));
+      (!!dmDisplay && !this.dmFinalCard() || !this.allowed(source, row));
     const stageTyping = !!dmDisplay && emoji === 'Typing';
     const observation = stageTyping ? this.runningFor(row) : undefined;
     const allowed = (source: OrcaLedgerSource) => !this.stopped && !revoked(source) &&

@@ -291,14 +291,17 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   const channel = createLarkChannel(opts);
   const appId = cfg.accounts.app.id;
+  const orcaSession = controls.profileConfig.orca?.session;
+  const currentOrcaBinding = () => controls.profileConfig.accounts.app.id === appId &&
+    controls.profileConfig.orca?.session === orcaSession;
   const orca = isOrca ? new OrcaImDispatcher({
-    agent, channel, appId, session: controls.profileConfig.orca!.session,
+    agent, channel, appId, session: orcaSession!,
     ledger: createOrcaMessageLedger({ rootDir: orcaLedgerRootDir(deps.appPaths?.rootDir ?? dirname(controls.configPath), appId) }),
-    allowed: source => !!source.senderId && imAccess(controls, source, channel.botIdentity?.openId).ok,
+    allowed: source => currentOrcaBinding() && !!source.senderId && imAccess(controls, source, channel.botIdentity?.openId).ok,
     allowedStop: source => {
       const bot = channel.botIdentity?.openId;
       const origin = source.original ?? source.stopOrigin;
-      return origin?.appId === appId && origin.senderOpenId !== bot &&
+      return currentOrcaBinding() && origin?.appId === appId && origin.senderOpenId !== bot &&
         (source.chatType === 'p2p' || !!bot && origin.mentionedOpenId === bot) &&
         imAccess(controls, source, bot).ok;
     },
@@ -782,6 +785,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const botOpenId = channel.botIdentity?.openId;
   const provenance = deps.orca ? originalImSource(msg, botOpenId) : undefined;
   const trusted = provenance?.appId === deps.appId ? provenance : undefined;
+  if (deps.orca && controls.profileConfig.orca?.dmFinalCard === true && msg.chatType === 'p2p' && !trusted) return;
   const original = strict ? trusted : undefined;
   const accessDecision = imAccess(controls, {
     appId: deps.appId, chatType: msg.chatType, chatId: msg.chatId, senderId: msg.senderId, senderIdType, original,
