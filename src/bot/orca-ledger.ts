@@ -162,6 +162,7 @@ type Inbound = {
 };
 type Attempt = (lease: { token: string; record: Readonly<OrcaLedgerRecord> }) => Promise<OrcaOutboundAttempt>;
 type StageTypingClaim = { observation: OrcaWaitDisplay; allowed(source: OrcaLedgerSource): boolean };
+type StartReaction = (source: OrcaLedgerSource, record: OrcaLedgerRecord) => void;
 
 export interface OrcaMessageLedger {
   readonly filePath: string;
@@ -193,7 +194,8 @@ export interface OrcaMessageLedger {
     phase: TypingPhase; evidence: NonNullable<OrcaTypingState['evidence']>; reactionId?: string; backoff?: boolean;
   }, emoji?: OrcaReactionType, claim?: StageTypingClaim): Promise<OrcaLedgerRecord>;
   stopTyping(key: string, shouldStop: (source: OrcaLedgerSource) => boolean, typingOnly?: true): Promise<OrcaLedgerRecord>;
-  startStageTypingCreate(key: string, sample: OrcaWaitDisplay, start: (source: OrcaLedgerSource) => void): Promise<void>;
+  startStageTypingCreate(key: string, sample: OrcaWaitDisplay, start: StartReaction): Promise<void>;
+  startStageOneSecondCreate(key: string, start: StartReaction): Promise<void>;
   recordStop(input: Inbound, targetId: string | undefined, allowed: StopAccess): Promise<OrcaLedgerRecord | undefined>;
   listStopAcks(appId: string): Promise<OrcaLedgerRecord[]>;
   claimStopAck(key: string, allowed: StopAccess): Promise<{ record: OrcaLedgerRecord; notice?: StopNotice }>;
@@ -380,6 +382,11 @@ export function matchesWaitDisplay(a: OrcaAccepted | undefined, sample: OrcaWait
 function stageTypingAllowed(r: OrcaLedgerRecord, sample: OrcaWaitDisplay): boolean {
   return !!r.dmDisplay && !r.dmDisplay.oneSecond.cleanup && !r.typing?.cleanup &&
     r.status === 'send_accepted' && !r.stopRequestedBy && sample.state === 'running' && matchesWaitDisplay(r.accepted, sample);
+}
+
+function stageWaitingAllowed(r: OrcaLedgerRecord): boolean {
+  return !!r.dmDisplay && hasOrcaDmSource(r.source) && !r.stopRequestedBy && !r.stoppedTerminal &&
+    ['received', 'send_prepared', 'send_accepted'].includes(r.status);
 }
 
 function validTyping(t: OrcaTypingState, r: OrcaLedgerRecord): boolean {
@@ -785,6 +792,19 @@ export function createOrcaMessageLedger(options: {
   const update = (key: string, fn: Transition) => transact(key, (r, at) => fn(needed(r), at)).then(needed);
   const get = (key: string) => safe(async () => (await readSnapshot(filePath)).find(r => r.key === key));
 
+  function startStageReaction(key: string, emoji: OrcaReactionType, eligible: (r: OrcaLedgerRecord) => boolean, start: StartReaction) {
+    return safe(() => withSnapshotLock(filePath, async () => {
+      const r = needed((await readSnapshot(filePath)).find(record => record.key === key));
+      const reaction = orcaReaction(r, emoji);
+      if (reaction?.emojiType === emoji && reaction.phase === 'add_unknown' && !reaction.cleanup &&
+          reaction.evidence === 'create_started' && eligible(r)) {
+        // Order the synchronous SDK invocation against recordStop. The
+        // worker awaits the REST result outside this read-only transaction.
+        start(r.source, r);
+      }
+    }));
+  }
+
   async function readForRecovery() {
     const snapshot = await readEnvelope(filePath);
     if (snapshot.version !== 1 || !needsFormatFence(snapshot.records)) return snapshot.records;
@@ -1089,14 +1109,8 @@ export function createOrcaMessageLedger(options: {
       if (typingOnly) return !r.typing || r.typing.cleanup ? r : { ...r, typing: cleanupReaction(r.typing) };
       return cleanupReactions(r);
     }),
-    startStageTypingCreate: (key, sample, start) => safe(() => withSnapshotLock(filePath, async () => {
-      const r = needed((await readSnapshot(filePath)).find(record => record.key === key));
-      if (stageTypingAllowed(r, sample) && r.typing?.phase === 'add_unknown' && r.typing.evidence === 'create_started') {
-        // The synchronous invocation is ordered against recordStop. The
-        // worker awaits the REST result outside this read-only transaction.
-        start(r.source);
-      }
-    })),
+    startStageTypingCreate: (key, sample, start) => startStageReaction(key, 'Typing', r => stageTypingAllowed(r, sample), start),
+    startStageOneSecondCreate: (key, start) => startStageReaction(key, 'OneSecond', stageWaitingAllowed, start),
     listTypingWork: (appId, allowed, dmFinalCard, isRunning) => safe(async () => {
       const now = clock();
       return (await readSnapshot(filePath)).filter(r => {

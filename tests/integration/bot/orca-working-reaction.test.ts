@@ -197,14 +197,14 @@ describe('Orca DM final card', () => {
       return store;
     });
   };
-  const holdClaim = (id: string, point: 'before' | 'after') => {
+  const holdClaim = (id: string, point: 'before' | 'after', emoji: ledgerModule.OrcaReactionType = 'Typing') => {
     const held = barrier(), unpause = barrier(), ownerFinished = barrier();
     let paused = false;
     const key = orcaLedgerKey(appId, id);
     const mock = observe(store => {
       const claim = store.updateTyping, own = store.withTypingOwner;
       store.updateTyping = async (...args) => {
-        if (args[0] !== key || args[1] !== 'pending' || args[2].phase !== 'add_unknown' || args[3] !== 'Typing') return claim(...args);
+        if (args[0] !== key || args[1] !== 'pending' || args[2].phase !== 'add_unknown' || args[3] !== emoji) return claim(...args);
         paused = true;
         const pause = () => { held.release(); return unpause.promise; };
         if (point === 'before') await pause();
@@ -717,6 +717,129 @@ describe('Orca DM final card', () => {
       service.addGate.release();
       if (old && old !== bridge) await old.disconnect();
       gate?.mock.mockRestore();
+    }
+  }, 16_000);
+
+  it.each(['stop first', 'held receipt', 'lost receipt'] as const)('orders replacement /stop with OneSecond (%s) and keeps B independent', async order => {
+    const id = 'om_onesec_order_a', b = 'om_onesec_order_b', command = 'om_onesec_order_stop';
+    const stopFirst = order === 'stop first', acceptedFirst = order === 'lost receipt';
+    const gate = stopFirst ? holdClaim(id, 'after', 'OneSecond') : undefined;
+    let outgoing: BridgeChannel | undefined;
+    try {
+      await hold(acceptedFirst ? 'hold-wait' : 'hold-read');
+      if (!stopFirst) {
+        expectedAdds.push([id, 'OneSecond']);
+        service.addMode = 'hold-receipt';
+      }
+      if (acceptedFirst) {
+        const add = service.add.bind(service);
+        vi.spyOn(service, 'add').mockImplementation(async (transport, source, emoji) => {
+          const result = await add(transport, source, emoji);
+          if (source === id && emoji === 'OneSecond') throw new Error('synthetic lost receipt after server effect');
+          return result;
+        });
+      }
+      const first = await stageOpen();
+      outgoing = first.connection;
+      await first.inject(message(id));
+      if (gate) await gate.held.promise;
+      else await vi.waitFor(() => expect(marks(id)).toEqual(['OneSecond']), poll);
+      await vi.waitFor(() => expect(count(acceptedFirst ? 'cli-wait' : 'cli-read')).toBe(1), poll);
+      const beforeStop = (await row(id))!;
+      expect(beforeStop.dmDisplay?.oneSecond).toMatchObject({ phase: 'add_unknown', evidence: 'create_started' });
+      expect(!!beforeStop.accepted).toBe(acceptedFirst);
+      const next = await open(15_000, [allowed], [listed], true, true);
+      await next.inject(stopMessage(command, id));
+      expect((await row(id))?.stopRequestedBy).toBe(orcaLedgerKey(appId, command));
+      service.log({ op: 'stop-durable-before-onesec-resume', id });
+      if (gate) {
+        gate.unpause.release();
+        await gate.ownerFinished.promise;
+        expect((await row(id))?.dmDisplay?.oneSecond).toMatchObject({ phase: 'pending', evidence: 'create_not_sent', cleanup: true });
+      }
+      await outgoing.disconnect();
+      outgoing = undefined;
+      await release('hold-read');
+      await hold('hold-wait-tokB');
+      service.addMode = 'ok';
+      service.addGate.release();
+      expectedAdds.push([b, 'OneSecond']);
+      await next.inject(message(b, { text: 'tokB' }));
+      await vi.waitFor(() => expect(marks(b)).toEqual(['OneSecond']), poll);
+      await release('hold-wait');
+      await next.connection.activateOrcaDispatch!();
+      await vi.waitFor(async () => expect((await row(b))?.accepted?.requestId).toBeDefined(), poll);
+      if (acceptedFirst) {
+        expect((await row(id))?.stoppedTerminal?.requestId).toBe(beforeStop.accepted!.requestId);
+        expect((await row(b))?.accepted?.requestId).not.toBe(beforeStop.accepted!.requestId);
+      } else {
+        expect((await row(id))?.accepted).toBeUndefined();
+        expect((await row(id))?.terminalFailure?.reasonCode).toBe('stopped');
+      }
+      await release('hold-wait-tokB');
+      await vi.waitFor(async () => expect((await row(b))?.status).toBe('outbound_sent'), poll);
+      await settled(id); await settled(b);
+      const trace = service.events(undefined, id);
+      const post = trace.findIndex(e => e.op === 'add' && e.emoji === 'OneSecond');
+      if (stopFirst) expect(post).toBe(-1);
+      else {
+        expect(post).toBeGreaterThanOrEqual(0);
+        expect(post).toBeLessThan(trace.findIndex(e => e.op === 'stop-durable-before-onesec-resume'));
+        expect(count('delete', id)).toBe(1);
+      }
+      if (acceptedFirst) expect(trace.some(e => e.op === 'list' && e.emoji === 'OneSecond')).toBe(true);
+      const [reply] = replyRequest(b);
+      expect(reply?.path.message_id).toBe(b);
+      expect(reply?.data.msg_type).toBe('interactive');
+      expect(JSON.parse(reply!.data.content).body.elements[0].text.content).toBe('ACK-B');
+      checkBodies(command, b);
+      checkSends(...(acceptedFirst ? ['tokA', 'tokB'] : ['tokB']));
+    } finally {
+      gate?.unpause.release();
+      service.addGate.release();
+      await release('hold-read');
+      if (outgoing && outgoing !== bridge) await outgoing.disconnect();
+      vi.restoreAllMocks();
+    }
+  }, 16_000);
+
+  it.each(['wait terminal', 'durable answer', 'revoke', 'disable'] as const)('blocks first OneSecond after %s wins before the SDK gate', async winner => {
+    const id = 'om_onesec_gate_winner';
+    const { held, unpause, ownerFinished, mock } = holdClaim(id, 'after', 'OneSecond');
+    try {
+      await hold('hold-wait');
+      const h = await stageOpen();
+      await h.inject(message(id));
+      await held.promise;
+      await vi.waitFor(() => expect(count('cli-wait')).toBe(1), poll);
+      if (winner === 'revoke') h.cfg.access.allowedUsers = [];
+      else if (winner === 'disable') h.cfg.orca!.dmFinalCard = false;
+      else if (winner === 'wait terminal') {
+        await hold('hold-read');
+        await release('hold-wait');
+        await vi.waitFor(() => expect(count('cli-read')).toBe(2), poll);
+        expect((await row(id))?.status).toBe('send_accepted');
+      } else {
+        await release('hold-wait');
+        await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+      }
+      expect((await row(id))?.dmDisplay?.oneSecond.phase).toBe('add_unknown');
+      unpause.release();
+      await ownerFinished.promise;
+      expect(count('add', id)).toBe(0);
+      const reaction = (await row(id))?.dmDisplay?.oneSecond;
+      expect(reaction).toMatchObject(reaction?.phase === 'settled' ? { evidence: 'never_created' }
+        : { phase: 'pending', evidence: 'create_not_sent' });
+      await release('hold-read');
+      await release('hold-wait');
+      await vi.waitFor(async () => expect((await row(id))?.status).toBe(winner === 'revoke' ? 'failed_terminal' : 'outbound_sent'), poll);
+      await settled(id);
+      expect(replyRequest(id).map(r => r.data.msg_type)).toEqual(winner === 'revoke' ? [] : [winner === 'disable' ? 'post' : 'interactive']);
+      checkSends('tokA');
+    } finally {
+      unpause.release();
+      await release('hold-read');
+      mock.mockRestore();
     }
   }, 16_000);
 

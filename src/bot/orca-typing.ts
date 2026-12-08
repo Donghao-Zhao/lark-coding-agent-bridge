@@ -67,6 +67,8 @@ export class OrcaTyping {
   private readonly active = new Set<string>();
   private readonly revisit = new Set<string>();
   private readonly running = new Map<string, OrcaWaitDisplay>();
+  // A terminal wait can arrive while the final read and its checkpoint are pending.
+  private readonly observedTerminals = new Map<string, OrcaWaitDisplay>();
 
   constructor(private readonly ledger: OrcaMessageLedger, private readonly channel: LarkChannel,
     private readonly appId: string, private readonly allowed: (source: OrcaLedgerSource, record: OrcaLedgerRecord) => boolean,
@@ -86,6 +88,10 @@ export class OrcaTyping {
     return { close, observe: (next: OrcaWaitDisplay) => {
       if (closed || this.stopped) return;
       if (next.state !== 'running') {
+        if (next.state === 'terminal') {
+          this.observedTerminals.set(key, next);
+          if (!sample) this.wake(key, true);
+        }
         close();
         return;
       }
@@ -121,6 +127,7 @@ export class OrcaTyping {
   stop(): void {
     this.stopped = true;
     this.running.clear();
+    this.observedTerminals.clear();
     this.revisit.clear();
     clearInterval(this.timer);
   }
@@ -143,6 +150,7 @@ export class OrcaTyping {
     return this.ledger.withTypingOwner(key, async () => {
       let row = await this.ledger.get(key);
       if (this.stopped || !row || row.appId !== this.appId) return;
+      if (row.dmDisplay?.oneSecond.cleanup) this.observedTerminals.delete(key);
       if (row.dmDisplay) row = await this.processReaction(row, 'OneSecond');
       if (this.stopped) return;
       const waiting = row.dmDisplay?.oneSecond.cleanup === false;
@@ -155,12 +163,16 @@ export class OrcaTyping {
 
   private async processReaction(row: OrcaLedgerRecord, emoji: OrcaReactionType): Promise<OrcaLedgerRecord> {
     const { key, sourceMessageId, dmDisplay } = row;
-    const revoked = (source: OrcaLedgerSource) => !this.stopped &&
-      (!!dmDisplay && !this.dmFinalCard() || !this.allowed(source, row));
+    const revoked = (source: OrcaLedgerSource, latest = row) => !this.stopped &&
+      (!!dmDisplay && !this.dmFinalCard() || !this.allowed(source, latest));
     const stageTyping = !!dmDisplay && emoji === 'Typing';
     const observation = stageTyping ? this.runningFor(row) : undefined;
-    const allowed = (source: OrcaLedgerSource) => !this.stopped && !revoked(source) &&
-      (!stageTyping || !!observation && this.running.get(key) === observation);
+    const allowed = (source: OrcaLedgerSource, latest = row) => {
+      if (this.stopped || revoked(source, latest)) return false;
+      if (stageTyping) return !!observation && this.running.get(key) === observation;
+      const terminal = this.observedTerminals.get(key);
+      return !dmDisplay || !terminal || !matchesWaitDisplay(latest.accepted, terminal);
+    };
     const pending = orcaReaction(row, emoji);
     if (pending?.phase === 'settled' || !pending && !observation) return row;
     if (!pending?.cleanup && revoked(row.source)) row = await this.ledger.stopTyping(key, revoked);
@@ -179,11 +191,16 @@ export class OrcaTyping {
         observation && { observation, allowed });
       if (orcaReaction(row, emoji)?.phase !== 'add_unknown') return row;
       let request: ReturnType<typeof create> | undefined;
+      const start = (source: OrcaLedgerSource, latest: OrcaLedgerRecord) => {
+        if (latest.appId === this.appId && latest.sourceMessageId === sourceMessageId && allowed(source, latest)) {
+          request = create(api, latest.sourceMessageId, latest.appId, emoji);
+        }
+      };
       if (observation) {
-        await this.ledger.startStageTypingCreate(key, observation, source => {
-          if (allowed(source)) request = create(api, sourceMessageId, this.appId, emoji);
-        });
-      } else if (allowed(row.source)) request = create(api, sourceMessageId, this.appId, emoji);
+        await this.ledger.startStageTypingCreate(key, observation, start);
+      } else if (dmDisplay && emoji === 'OneSecond') {
+        await this.ledger.startStageOneSecondCreate(key, start);
+      } else if (!dmDisplay) start(row.source, row);
       if (!request) {
         // The owner knows REST was never invoked. Preserve any concurrent
         // cleanup request and require fresh observation for a future attempt.
