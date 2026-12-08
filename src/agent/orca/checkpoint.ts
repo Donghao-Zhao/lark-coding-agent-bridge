@@ -40,7 +40,7 @@ export interface OrcaWaitDisplay {
   requestId: string;
   orcaSessionId: string;
   runtimeId: string;
-  state: 'running' | 'human_wait' | 'terminal';
+  state: 'waiting' | 'running' | 'human_wait' | 'terminal' | 'unavailable';
 }
 
 export type OrcaTerminal = {

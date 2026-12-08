@@ -68,49 +68,52 @@ async function waitForTerminal(
   id: string, requestId: string, runtimeId: string, deadline: number, signal?: AbortSignal,
   onDisplay?: OrcaRunCheckpoint['onWaitDisplay'],
 ): Promise<OrcaTerminal> {
-  let reportedRunning = false;
+  let previousDisplay: OrcaWaitDisplay['state'] | undefined;
   const display = (state: OrcaWaitDisplay['state']) => {
-    if (!onDisplay) return;
+    if (!onDisplay || previousDisplay === state) return;
+    previousDisplay = state;
     try { void Promise.resolve(onDisplay({ requestId, orcaSessionId: id, runtimeId, state })).catch(() => {}); }
     catch { /* Display work cannot change the wait disposition. */ }
   };
-  for (;;) {
-    const budget = remaining(deadline);
-    const seconds = Math.min(12, Math.ceil(budget / 1000));
-    const wait = await observe(['wait', requestId, `--timeout=${seconds}`], Math.min(budget, seconds * 1000 + 10_000), signal);
-    const r = wait.result;
-    if (wait.runtimeId !== runtimeId || r.orcaSessionId !== id || r.requestId !== requestId) {
-      throw new Error('Orca wait target or request ID could not be verified.');
-    }
-    const waiting = wait.code === 2 && r.status === 'timed_out' &&
-      (r.stage === 'queued' || r.stage === 'submitted' || r.stage === 'turn_running') &&
-      r.turn === undefined && r.outcome === undefined;
-    if (r.blockedOn !== undefined) {
-      if (waiting && r.reason === undefined && r.stage === 'turn_running' &&
-          (r.blockedOn === 'permission' || r.blockedOn === 'question')) {
-        display('human_wait');
+  try {
+    for (;;) {
+      const budget = remaining(deadline);
+      const seconds = Math.min(12, Math.ceil(budget / 1000));
+      const wait = await observe(['wait', requestId, `--timeout=${seconds}`], Math.min(budget, seconds * 1000 + 10_000), signal);
+      const r = wait.result;
+      if (wait.runtimeId !== runtimeId || r.orcaSessionId !== id || r.requestId !== requestId) {
+        throw new Error('Orca wait target or request ID could not be verified.');
       }
-      throw new Error('Orca wait requires human input.');
-    }
-    if (wait.code === 0 && r.status === 'done' && r.stage === undefined && r.reason === undefined &&
-        (r.turn === 'own' || r.turn === 'shared') &&
-        (r.outcome === 'success' || r.outcome === 'failure' || r.outcome === 'cancellation')) {
-      display('terminal');
-      return { requestId, orcaSessionId: id, runtimeId, status: 'done', turn: r.turn, outcome: r.outcome };
-    }
-    if (wait.code === 1 && r.status === 'refused' && r.stage === undefined && r.turn === undefined && r.outcome === undefined &&
-        (r.reason === 'rejected_before_turn' || r.reason === 'send_refused')) {
-      display('terminal');
-      return { requestId, orcaSessionId: id, runtimeId, status: 'refused', reason: r.reason };
-    }
-    if (waiting) {
-      if (r.stage === 'turn_running' && r.reason === undefined && !reportedRunning) {
-        reportedRunning = true;
-        display('running');
+      const waiting = wait.code === 2 && r.status === 'timed_out' &&
+        (r.stage === 'queued' || r.stage === 'submitted' || r.stage === 'turn_running') &&
+        r.turn === undefined && r.outcome === undefined;
+      if (r.blockedOn !== undefined) {
+        if (waiting && r.reason === undefined && r.stage === 'turn_running' &&
+            (r.blockedOn === 'permission' || r.blockedOn === 'question')) {
+          display('human_wait');
+        }
+        throw new Error('Orca wait requires human input.');
       }
-      continue;
+      if (wait.code === 0 && r.status === 'done' && r.stage === undefined && r.reason === undefined &&
+          (r.turn === 'own' || r.turn === 'shared') &&
+          (r.outcome === 'success' || r.outcome === 'failure' || r.outcome === 'cancellation')) {
+        display('terminal');
+        return { requestId, orcaSessionId: id, runtimeId, status: 'done', turn: r.turn, outcome: r.outcome };
+      }
+      if (wait.code === 1 && r.status === 'refused' && r.stage === undefined && r.turn === undefined && r.outcome === undefined &&
+          (r.reason === 'rejected_before_turn' || r.reason === 'send_refused')) {
+        display('terminal');
+        return { requestId, orcaSessionId: id, runtimeId, status: 'refused', reason: r.reason };
+      }
+      if (waiting) {
+        display(r.reason !== undefined ? 'unavailable' : r.stage === 'turn_running' ? 'running' : 'waiting');
+        continue;
+      }
+      throw new Error('Orca wait did not establish a successful own turn.');
     }
-    throw new Error('Orca wait did not establish a successful own turn.');
+  } catch (error) {
+    display('unavailable');
+    throw error;
   }
 }
 

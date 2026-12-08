@@ -1,7 +1,7 @@
 import type { LarkChannel } from '@larksuite/channel';
 import type { OrcaWaitDisplay } from '../agent/orca/checkpoint';
 import { log } from '../core/logger';
-import { matchesWaitDisplay, orcaReaction, type OrcaLedgerRecord, type OrcaLedgerSource, type OrcaMessageLedger,
+import { matchesWaitDisplay, orcaReaction, stageWaitingAllowed, type OrcaLedgerRecord, type OrcaLedgerSource, type OrcaMessageLedger,
   type OrcaReactionType } from './orca-ledger';
 
 const validId = (value: unknown): value is string =>
@@ -66,9 +66,7 @@ export class OrcaTyping {
   private scanning = false;
   private readonly active = new Set<string>();
   private readonly revisit = new Set<string>();
-  private readonly running = new Map<string, OrcaWaitDisplay>();
-  // A terminal wait can arrive while the final read and its checkpoint are pending.
-  private readonly observedTerminals = new Map<string, OrcaWaitDisplay>();
+  private readonly waitSamples = new Map<string, OrcaWaitDisplay>();
 
   constructor(private readonly ledger: OrcaMessageLedger, private readonly channel: LarkChannel,
     private readonly appId: string, private readonly allowed: (source: OrcaLedgerSource, record: OrcaLedgerRecord) => boolean,
@@ -78,34 +76,40 @@ export class OrcaTyping {
   watch(key: string) {
     let sample: OrcaWaitDisplay | undefined;
     let closed = false;
-    const close = () => {
-      closed = true;
-      if (sample && this.running.get(key) === sample) {
-        this.running.delete(key);
+    const clear = () => {
+      if (sample && this.waitSamples.get(key) === sample) {
+        this.waitSamples.delete(key);
         this.wake(key, true);
       }
+      sample = undefined;
     };
+    const close = () => { closed = true; clear(); };
     return { close, observe: (next: OrcaWaitDisplay) => {
       if (closed || this.stopped) return;
-      if (next.state !== 'running') {
-        if (next.state === 'terminal') {
-          this.observedTerminals.set(key, next);
-          if (!sample) this.wake(key, true);
-        }
+      if (next.state === 'unavailable') {
+        clear();
+        return;
+      }
+      if (next.state !== 'running' && next.state !== 'waiting') {
         close();
         return;
       }
       if (!this.dmFinalCard()) return;
       sample = { ...next };
-      this.running.set(key, sample);
+      this.waitSamples.set(key, sample);
       this.wake(key, true);
     } };
   }
 
-  private runningFor = (row: OrcaLedgerRecord) => {
-    const sample = this.running.get(row.key);
+  private currentWait = (row: OrcaLedgerRecord) => {
+    const sample = this.waitSamples.get(row.key);
     if (sample && row.status === 'send_accepted' && !row.stopRequestedBy && matchesWaitDisplay(row.accepted, sample)) return sample;
   };
+
+  private runningFor(row: OrcaLedgerRecord) {
+    const sample = this.currentWait(row);
+    if (sample?.state === 'running') return sample;
+  }
 
   start(): void {
     if (this.timer || this.stopped) return;
@@ -113,7 +117,8 @@ export class OrcaTyping {
       if (this.scanning || this.stopped) return;
       this.scanning = true;
       try {
-        for (const r of await this.ledger.listTypingWork(this.appId, this.allowed, this.dmFinalCard, r => !!this.runningFor(r))) {
+        for (const r of await this.ledger.listTypingWork(this.appId, this.allowed, this.dmFinalCard,
+          r => !!this.runningFor(r), this.currentWait)) {
           this.wake(r.key);
         }
       } catch { log.warn('orca', 'typing-scan-failed'); }
@@ -126,8 +131,7 @@ export class OrcaTyping {
 
   stop(): void {
     this.stopped = true;
-    this.running.clear();
-    this.observedTerminals.clear();
+    this.waitSamples.clear();
     this.revisit.clear();
     clearInterval(this.timer);
   }
@@ -150,7 +154,6 @@ export class OrcaTyping {
     return this.ledger.withTypingOwner(key, async () => {
       let row = await this.ledger.get(key);
       if (this.stopped || !row || row.appId !== this.appId) return;
-      if (row.dmDisplay?.oneSecond.cleanup) this.observedTerminals.delete(key);
       if (row.dmDisplay) row = await this.processReaction(row, 'OneSecond');
       if (this.stopped) return;
       const waiting = row.dmDisplay?.oneSecond.cleanup === false;
@@ -169,9 +172,9 @@ export class OrcaTyping {
     const observation = stageTyping ? this.runningFor(row) : undefined;
     const allowed = (source: OrcaLedgerSource, latest = row) => {
       if (this.stopped || revoked(source, latest)) return false;
-      if (stageTyping) return !!observation && this.running.get(key) === observation;
-      const terminal = this.observedTerminals.get(key);
-      return !dmDisplay || !terminal || !matchesWaitDisplay(latest.accepted, terminal);
+      if (stageTyping) return !!observation && this.waitSamples.get(key) === observation;
+      // Once admitted, including after a handoff, stale pending is not authority.
+      return !dmDisplay || stageWaitingAllowed(latest, this.currentWait(latest));
     };
     const pending = orcaReaction(row, emoji);
     if (pending?.phase === 'settled' || !pending && !observation) return row;
@@ -199,7 +202,7 @@ export class OrcaTyping {
       if (observation) {
         await this.ledger.startStageTypingCreate(key, observation, start);
       } else if (dmDisplay && emoji === 'OneSecond') {
-        await this.ledger.startStageOneSecondCreate(key, start);
+        await this.ledger.startStageOneSecondCreate(key, start, this.currentWait);
       } else if (!dmDisplay) start(row.source, row);
       if (!request) {
         // The owner knows REST was never invoked. Preserve any concurrent

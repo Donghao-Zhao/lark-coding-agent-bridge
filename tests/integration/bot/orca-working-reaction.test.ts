@@ -197,13 +197,15 @@ describe('Orca DM final card', () => {
       return store;
     });
   };
-  const holdClaim = (id: string, point: 'before' | 'after', emoji: ledgerModule.OrcaReactionType = 'Typing') => {
+  const holdClaim = (id: string, point: 'before' | 'after', emoji: ledgerModule.OrcaReactionType = 'Typing',
+    beforeNoSend?: () => Promise<void>) => {
     const held = barrier(), unpause = barrier(), ownerFinished = barrier();
     let paused = false;
     const key = orcaLedgerKey(appId, id);
     const mock = observe(store => {
       const claim = store.updateTyping, own = store.withTypingOwner;
       store.updateTyping = async (...args) => {
+        if (args[0] === key && args[3] === emoji && args[2].evidence === 'create_not_sent') await beforeNoSend?.();
         if (args[0] !== key || args[1] !== 'pending' || args[2].phase !== 'add_unknown' || args[3] !== emoji) return claim(...args);
         paused = true;
         const pause = () => { held.release(); return unpause.promise; };
@@ -842,6 +844,144 @@ describe('Orca DM final card', () => {
       mock.mockRestore();
     }
   }, 16_000);
+
+  it.each(['before', 'after'] as const)('keeps old OneSecond inert on reconnect %s the no-send write', async point => {
+    const id = 'om_onesec_exact_done_restart', b = 'om_onesec_exact_done_next';
+    const aboutToRecordNoSend = barrier(), allowNoSend = barrier();
+    const gate = holdClaim(id, 'after', 'OneSecond', point === 'before' ? () => {
+      aboutToRecordNoSend.release();
+      return allowNoSend.promise;
+    } : undefined);
+    try {
+      await hold('hold-wait');
+      const first = await stageOpen();
+      await first.inject(message(id));
+      await gate.held.promise;
+      await vi.waitFor(() => expect(count('cli-wait')).toBe(1), poll);
+      const a = (await row(id))!.accepted!;
+      const originalLease = await readlink(leaseLink());
+      await hold('hold-read');
+      await release('hold-wait');
+      await vi.waitFor(() => expect(count('cli-read')).toBe(2), poll);
+      expect((await row(id))?.status).toBe('send_accepted');
+      service.log({ op: 'exact-done-consumed-before-onesec-reconnect', id });
+      gate.unpause.release();
+      if (point === 'after') {
+        await gate.ownerFinished.promise;
+        expect((await row(id))?.dmDisplay?.oneSecond.evidence).toBe('create_not_sent');
+      } else await aboutToRecordNoSend.promise;
+      await stop();
+      if (point === 'before') expect((await row(id))?.dmDisplay?.oneSecond.phase).toBe('add_unknown');
+      await hold('hold-wait');
+      gate.mock.mockRestore();
+      const scanned = barrier();
+      let selected = false;
+      const scanMock = observe(store => {
+        const scan = store.listTypingWork;
+        store.listTypingWork = async (...args) => {
+          const before = await row(id);
+          const rows = await scan(...args);
+          if (before?.dmDisplay?.oneSecond.phase === 'pending' && store.listTypingWork !== scan) {
+            store.listTypingWork = scan;
+            selected = rows.some(r => r.sourceMessageId === id);
+            scanned.release();
+          }
+          return rows;
+        };
+      });
+      let after;
+      try {
+        after = await stageOpen();
+        await vi.waitFor(() => expect(waitCalls(a.requestId)).toHaveLength(2), poll);
+        expect(await readlink(leaseLink())).toBe(originalLease);
+        allowNoSend.release();
+        await gate.ownerFinished.promise;
+        await scanned.promise;
+      } finally { scanMock.mockRestore(); }
+      expect(selected).toBe(false);
+      expect((await row(id))?.dmDisplay?.oneSecond).toMatchObject({ phase: 'pending', cleanup: false, evidence: 'create_not_sent' });
+      expect(count('add', id)).toBe(0);
+      expect(count('reply', id)).toBe(0);
+      service.log({ op: 'replacement-wait-held-no-onesec', id });
+      await hold('hold-wait-tokB');
+      expectedAdds.push([b, 'OneSecond']);
+      await after.inject(message(b, { text: 'tokB' }));
+      await vi.waitFor(() => expect(marks(b)).toEqual(['OneSecond']), poll);
+      expect((await row(b))?.status).toBe('received');
+      await release('hold-read');
+      await release('hold-wait');
+      await vi.waitFor(async () => expect((await row(b))?.status).toBe('send_accepted'), poll);
+      expect((await row(id))?.accepted?.requestId).toBe(a.requestId);
+      expect((await row(b))?.accepted?.requestId).not.toBe(a.requestId);
+      expect(await readlink(leaseLink())).not.toBe(originalLease);
+      await release('hold-wait-tokB');
+      await vi.waitFor(async () => expect((await row(b))?.status).toBe('outbound_sent'), poll);
+      for (const [source, answer] of [[id, 'ACK-A'], [b, 'ACK-B']] as const) {
+        const [reply] = replyRequest(source);
+        expect(reply?.path.message_id).toBe(source);
+        expect(reply?.data.msg_type).toBe('interactive');
+        expect(JSON.parse(reply!.data.content).body.elements[0].text.content).toBe(answer);
+      }
+      await settled(id); await settled(b);
+      checkBodies(id, b); checkSends('tokA', 'tokB');
+    } finally {
+      gate.unpause.release();
+      allowNoSend.release();
+      await release('hold-read');
+      gate.mock.mockRestore();
+    }
+  }, 18_000);
+
+  it.each(['queued', 'submitted', 'turn_running', 'blocked', 'missing identity', 'shared conflict', 'shared done'] as const)(
+    'uses only verified fresh wait evidence for an admitted OneSecond intent (%s)', async state => {
+      const id = 'om_onesec_resumed_sample';
+      const key = orcaLedgerKey(appId, id);
+      // Preserve the initial pending record, including its absent evidence,
+      // while acquiring a real synthetic acceptance and Home lease.
+      const mock = observe(store => {
+        const own = store.withTypingOwner;
+        store.withTypingOwner = (candidate, work) => candidate === key ? Promise.resolve() : own(candidate, work);
+      });
+      try {
+        await hold('hold-wait');
+        const old = await stageOpen();
+        await old.inject(message(id));
+        await vi.waitFor(() => expect(count('cli-wait')).toBe(1), poll);
+        const a = (await row(id))!.accepted!;
+        const lease = await readlink(leaseLink());
+        await stop();
+        mock.mockRestore();
+        const previous = (await row(id))!.dmDisplay!.oneSecond;
+        expect(previous).toMatchObject({ phase: 'pending', cleanup: false });
+        expect(previous.evidence).toBeUndefined();
+        await stageOpen();
+        await vi.waitFor(() => expect(waitCalls(a.requestId)).toHaveLength(2), poll);
+        expect(await readlink(leaseLink())).toBe(lease);
+        expect((await ledger.listTypingWork(appId)).some(r => r.key === key)).toBe(false);
+        expect(count('add', id)).toBe(0);
+        if (['queued', 'submitted', 'turn_running'].includes(state)) {
+          expectedAdds.push([id, 'OneSecond']);
+          if (state === 'turn_running') expectedAdds.push([id, 'Typing']);
+          await sample(a, state);
+          await vi.waitFor(() => expect(service.events('add', id).map(e => e.emoji))
+            .toEqual(state === 'turn_running' ? ['OneSecond', 'Typing'] : ['OneSecond']), poll);
+          await release('hold-wait');
+          await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+          checkBodies(id);
+        } else {
+          await overrideWait(a, state === 'shared done' ? 0 : 2, state === 'shared done'
+            ? { status: 'done', turn: 'shared', outcome: 'success' }
+            : { status: 'timed_out', stage: 'turn_running', ...(state === 'blocked' ? { blockedOn: 'permission' }
+              : state === 'missing identity' ? { requestId: undefined } : { turn: 'shared' }) });
+          await release('hold-wait');
+          await vi.waitFor(async () => expect((await row(id))?.uncertainty?.phase).toBe('answer'), poll);
+          expect(await readlink(leaseLink())).toBe(lease);
+          checkBodies();
+        }
+        await settled(id);
+        checkSends('tokA');
+      } finally { mock.mockRestore(); }
+    }, 16_000);
 
   it.each(['terminal', 'running'] as const)('waits for a new observation before using a v3 pending Typing on reconnect (%s)', async next => {
     const id = 'om_reconnect_pending';

@@ -188,14 +188,14 @@ export interface OrcaMessageLedger {
   get(key: string): Promise<OrcaLedgerRecord | undefined>;
   listRecoverable(): Promise<OrcaLedgerRecord[]>;
   listTypingWork(appId: string, allowed?: (source: OrcaLedgerSource, record: OrcaLedgerRecord) => boolean, dmFinalCard?: () => boolean,
-    isRunning?: (record: OrcaLedgerRecord) => boolean): Promise<OrcaLedgerRecord[]>;
+    isRunning?: (record: OrcaLedgerRecord) => boolean, currentWait?: (record: OrcaLedgerRecord) => OrcaWaitDisplay | undefined): Promise<OrcaLedgerRecord[]>;
   withTypingOwner(key: string, work: () => Promise<void>): Promise<void>;
   updateTyping(key: string, expected: TypingPhase, fields: {
     phase: TypingPhase; evidence: NonNullable<OrcaTypingState['evidence']>; reactionId?: string; backoff?: boolean;
   }, emoji?: OrcaReactionType, claim?: StageTypingClaim): Promise<OrcaLedgerRecord>;
   stopTyping(key: string, shouldStop: (source: OrcaLedgerSource) => boolean, typingOnly?: true): Promise<OrcaLedgerRecord>;
   startStageTypingCreate(key: string, sample: OrcaWaitDisplay, start: StartReaction): Promise<void>;
-  startStageOneSecondCreate(key: string, start: StartReaction): Promise<void>;
+  startStageOneSecondCreate(key: string, start: StartReaction, currentWait: (record: OrcaLedgerRecord) => OrcaWaitDisplay | undefined): Promise<void>;
   recordStop(input: Inbound, targetId: string | undefined, allowed: StopAccess): Promise<OrcaLedgerRecord | undefined>;
   listStopAcks(appId: string): Promise<OrcaLedgerRecord[]>;
   claimStopAck(key: string, allowed: StopAccess): Promise<{ record: OrcaLedgerRecord; notice?: StopNotice }>;
@@ -384,9 +384,12 @@ function stageTypingAllowed(r: OrcaLedgerRecord, sample: OrcaWaitDisplay): boole
     r.status === 'send_accepted' && !r.stopRequestedBy && sample.state === 'running' && matchesWaitDisplay(r.accepted, sample);
 }
 
-function stageWaitingAllowed(r: OrcaLedgerRecord): boolean {
-  return !!r.dmDisplay && hasOrcaDmSource(r.source) && !r.stopRequestedBy && !r.stoppedTerminal &&
-    ['received', 'send_prepared', 'send_accepted'].includes(r.status);
+export function stageWaitingAllowed(r: OrcaLedgerRecord, sample: OrcaWaitDisplay | undefined): boolean {
+  if (!r.dmDisplay || !hasOrcaDmSource(r.source) || r.stopRequestedBy || r.stoppedTerminal) return false;
+  if (!r.accepted) return r.status === 'received' || r.status === 'send_prepared' &&
+    (r.sendGate === 'prepared' || r.sendNotAdmitted === true);
+  return r.status === 'send_accepted' && !!sample && (sample.state === 'waiting' || sample.state === 'running') &&
+    matchesWaitDisplay(r.accepted, sample);
 }
 
 function validTyping(t: OrcaTypingState, r: OrcaLedgerRecord): boolean {
@@ -1110,8 +1113,9 @@ export function createOrcaMessageLedger(options: {
       return cleanupReactions(r);
     }),
     startStageTypingCreate: (key, sample, start) => startStageReaction(key, 'Typing', r => stageTypingAllowed(r, sample), start),
-    startStageOneSecondCreate: (key, start) => startStageReaction(key, 'OneSecond', stageWaitingAllowed, start),
-    listTypingWork: (appId, allowed, dmFinalCard, isRunning) => safe(async () => {
+    startStageOneSecondCreate: (key, start, currentWait) =>
+      startStageReaction(key, 'OneSecond', r => stageWaitingAllowed(r, currentWait(r)), start),
+    listTypingWork: (appId, allowed, dmFinalCard, isRunning, currentWait) => safe(async () => {
       const now = clock();
       return (await readSnapshot(filePath)).filter(r => {
         if (r.appId !== appId) return false;
@@ -1125,7 +1129,9 @@ export function createOrcaMessageLedger(options: {
           return t.retryAt === undefined || t.retryAt <= now || t.phase === 'pending' && t.cleanup;
         };
         if (!r.dmDisplay) return due(r.typing);
-        if (due(r.dmDisplay.oneSecond)) return true;
+        const waiting = r.dmDisplay.oneSecond;
+        if (due(waiting) && (waiting.phase !== 'pending' || waiting.cleanup || disabled ||
+            allowed?.(r.source, r) === false || stageWaitingAllowed(r, currentWait?.(r)))) return true;
         const running = isRunning?.(r) === true;
         const t = r.typing;
         if (!t) return running && !r.dmDisplay.oneSecond.cleanup;
