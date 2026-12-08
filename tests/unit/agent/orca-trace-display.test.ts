@@ -8,11 +8,40 @@ it.each([
   `curl -Ufixture:${canary} https://fixture.invalid`,
   `curl --proxy-user fixture:${canary} https://fixture.invalid`,
   `curl --oauth2-bearer="${canary}" https://fixture.invalid`,
+  `curl -sSu fixture:${canary} https://fixture.invalid`,
+  `curl -fsSUfixture:${canary} https://fixture.invalid`,
+  `curl -sS'u' fixture:${canary} https://fixture.invalid`,
 ])('removes credential-capable shell text from command, parameters and output projections', command => {
   const trace = orcaTraceTool({ name: 'shell', state: 'completed', input: { command }, output: { head: canary } }, false);
   expect(trace.command).toBe('[REDACTED]');
   expect(trace.output).toBe('[REDACTED]');
   expect(JSON.stringify(trace)).not.toContain(canary);
+});
+
+it.each([
+  { flags: ['-sSu', `fixture:${canary}`], visible: ['-sSu', '[REDACTED]'] },
+  { flags: [`-skSUfixture:${canary}`], visible: ['-skSU[REDACTED]'] },
+  { flags: [`-sSu=fixture:${canary}`], visible: ['-sSu=[REDACTED]'] },
+  { flags: ['-sSH', `Authorization: Bearer ${canary}`], visible: ['-sSH', '[REDACTED]'] },
+])('masks the credential position in grouped argv flags and withholds their output', ({ flags, visible }) => {
+  const url = 'https://fixture.invalid';
+  const trace = orcaTraceTool({ name: 'shell', state: 'completed', input: { argv: ['curl', ...flags, url] },
+    output: { head: canary } }, false);
+  expect(JSON.parse(trace.input!).argv).toEqual(['curl', ...visible, url]);
+  expect(trace.output).toBe('[REDACTED]');
+  expect(JSON.stringify(trace)).not.toContain(canary);
+});
+
+it.each(['-sS', '-sooutput.txt', '-fXGET'])('keeps ordinary options readable, including arguments with credential-flag letters', flags => {
+  const url = 'https://fixture.invalid';
+  const command = `curl ${flags} ${url}`;
+  const shell = orcaTraceTool({ name: 'shell', state: 'completed', input: { command }, output: { head: 'public result' } }, false);
+  const argv = orcaTraceTool({ name: 'shell', state: 'completed', input: { argv: ['curl', flags, url] },
+    output: { head: 'public result' } }, false);
+  expect(shell.command).toBe(command);
+  expect(JSON.parse(argv.input!).argv).toEqual(['curl', flags, url]);
+  expect(shell.output).toBe('public result');
+  expect(argv.output).toBe('public result');
 });
 
 it('keeps other argv values while masking both joined and separated credential options', () => {

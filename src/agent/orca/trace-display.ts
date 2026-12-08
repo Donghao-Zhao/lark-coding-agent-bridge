@@ -6,14 +6,39 @@ const sensitiveValue = new RegExp(`([-\\w]*${sensitive.source}[-\\w]*["']?\\s*(?
 const credentialFormat = /\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/gu;
 const privateKey = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gu;
 const headerValue = /(\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*)[^\r\n]+/giu;
-const shortCredentialOption = /^-[HuUEe]$/u;
-const credentialOption = /^--(?:auth|header|proxy-header|user|proxy-user|env|env-file)$/iu;
-const credentialFlag = (option: string) => shortCredentialOption.test(option) || credentialOption.test(option) ||
-  /^--?[\w-]+$/u.test(option) && sensitive.test(option);
+const shortCredentialOptions = new Set(['H', 'u', 'U', 'E', 'e']);
+const longCredentialOption = /^--(?:auth|header|proxy-header|user|proxy-user|env|env-file)$/iu;
+const singleDashCredentialAlias = new RegExp(`^-${sensitive.source}$`, 'iu');
+// Only valueless curl switches can precede another option in a short group.
+// For example, -sSu reads another option after sS, but -ooutput reads a value after o.
+const valuelessShortOptions = new Set([
+  '#', ':', '0', '1', '2', '3', '4', '6', 'a', 'B', 'f', 'G', 'g', 'I', 'i', 'j', 'k', 'L', 'l',
+  'M', 'N', 'n', 'O', 'p', 'q', 'R', 's', 'S', 'v', 'V', 'Z',
+]);
+const withoutControls = (text: string) => text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, '');
+
+function credentialOption(raw: string): { prefix: string; attached: boolean } | undefined {
+  const word = withoutControls(raw);
+  const [option, assigned] = word.split('=', 2);
+  if (option && (singleDashCredentialAlias.test(option) || /^--[\w-]+$/u.test(option) &&
+      (longCredentialOption.test(option) || sensitive.test(option)))) {
+    return assigned === undefined ? { prefix: option, attached: false } : { prefix: `${option}=`, attached: true };
+  }
+  if (!word.startsWith('-')) return;
+  for (let at = 1; at < word.length; at++) {
+    const flag = word[at]!;
+    if (shortCredentialOptions.has(flag)) {
+      const end = at + 1;
+      return { prefix: word.slice(0, word[end] === '=' ? end + 1 : end), attached: end < word.length };
+    }
+    if (!valuelessShortOptions.has(flag)) return;
+  }
+}
 
 function hasShellCredentialFlag(text: string) {
-  for (const [, option] of text.matchAll(/(?:^|[\s"'`;&|(<])(--[A-Za-z][\w-]*|-[HuUEe])/gu)) {
-    if (option && credentialFlag(option)) return true;
+  const shell = withoutControls(text).replace(/\\\r?\n/gu, '');
+  for (const [, option] of shell.matchAll(/(?:^|[\s"'`;&|(<])(-{1,2}(?:[A-Za-z\d#:]|\\[A-Za-z\d#:])(?:[^\s"'`;&|()<>]|"[A-Za-z\d#:_-]+"|'[A-Za-z\d#:_-]+')*)/gu)) {
+    if (option && credentialOption(option.replace(/\\([A-Za-z\d#:])|["']/gu, '$1'))) return true;
   }
   return false;
 }
@@ -21,7 +46,7 @@ function hasShellCredentialFlag(text: string) {
 export const ORCA_TRACE_TEXT_LIMIT = 32_768;
 
 export function redactOrcaTraceText(text: string): string {
-  const visible = text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, '');
+  const visible = withoutControls(text);
   // Free-form shell text can combine quoting, attached values and expansion.
   // Keep the provenance and tool status while withholding the sensitive text.
   if (hasShellCredentialFlag(visible)) return '[REDACTED]';
@@ -47,13 +72,10 @@ function redactInput(input: unknown, depth = 0): unknown {
   if (Array.isArray(input)) {
     let redactNext = false;
     return input.map(value => {
-      if (typeof value === 'string') {
-        const [option, assigned] = value.split('=', 2);
-        if (option && credentialFlag(option)) {
-          redactNext = assigned === undefined;
-          return redactNext ? option : `${option}=[REDACTED]`;
-        }
-        if (/^-[HuUEe]./u.test(value)) return `${value.slice(0, 2)}[REDACTED]`;
+      const option = typeof value === 'string' ? credentialOption(value) : undefined;
+      if (option) {
+        redactNext = !option.attached;
+        return option.attached ? `${option.prefix}[REDACTED]` : option.prefix;
       }
       if (redactNext) { redactNext = false; return '[REDACTED]'; }
       return redactInput(value, depth + 1);
@@ -75,6 +97,17 @@ function visibleText(value: unknown): string | undefined {
   return typeof value === 'string' ? redactOrcaTraceText(value) : JSON.stringify(redactInput(value), null, 2);
 }
 
+function hasCredentialArguments(input: unknown) {
+  // Top-level argument vectors describe the command. Other nested parameter
+  // values are sanitized as metadata without hiding an unrelated tool result.
+  const fields = isRecord(input) ? [input.argv, input.args, input.arguments] : [input];
+  return fields.some(field => {
+    const args = orcaToolInput(field);
+    return Array.isArray(args) ? args.some(value => typeof value === 'string' && credentialOption(value) !== undefined) :
+      typeof args === 'string' && hasShellCredentialFlag(args);
+  });
+}
+
 export function orcaTraceTool(body: Record<string, unknown>, shortened: boolean) {
   const input = orcaToolInput(body.input);
   const name = (body.name as string).trim().toLowerCase();
@@ -85,7 +118,7 @@ export function orcaTraceTool(body: Record<string, unknown>, shortened: boolean)
   const visibleInput = visibleText(input);
   const output = isRecord(body.output) && typeof body.output.head === 'string' ? body.output : undefined;
   const secretSource = /(?:^|[|;&]\s*|\s)(?:printenv|env\s*$|set\s*$)|\.(?:env|netrc|npmrc)\b|\bid_(?:rsa|ed25519)\b|\$\{?\w*(?:SECRET|TOKEN|PASSWORD|API_KEY)\w*\}?/iu;
-  const outputText = output && (secretSource.test(command ?? '') || hasShellCredentialFlag(command ?? ''))
+  const outputText = output && (secretSource.test(command ?? '') || hasShellCredentialFlag(command ?? '') || hasCredentialArguments(input))
     ? '[REDACTED]' : output && visibleText(orcaToolInput(output.head));
   const clipped = (value?: string) => value === undefined ? undefined : Array.from(value).length > ORCA_TRACE_TEXT_LIMIT;
   const cap = (value: string) => Array.from(value).slice(0, ORCA_TRACE_TEXT_LIMIT).join('');

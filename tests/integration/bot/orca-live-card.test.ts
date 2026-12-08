@@ -351,20 +351,27 @@ function executionHistory(a: OrcaAccepted, markerId: string, ended: boolean, lon
     ? { ...item, revision: ended ? 2 : 1, body: { ...lifecycle, kind: 'turn' } } : item);
   const commands = executionTrialCommands(markerId, long);
   const output = 'PUBLIC-LONG-OUTPUT\n'.repeat(1_200);
+  const credentialFixtures = new Map(long ? [
+    [2, { input: { command: 'curl -sSu fixture:SHELL-CLUSTER-SECRET https://fixture.invalid', description: 'public detail '.repeat(20) },
+      output: 'SHELL-CLUSTER-SECRET' }],
+    [3, { input: { argv: ['curl', '-sSUfixture:ARGV-CLUSTER-SECRET', 'https://fixture.invalid'], description: 'public detail '.repeat(20) },
+      output: 'ARGV-CLUSTER-SECRET' }],
+  ] : []);
   const call = (index: number, sequence: number, sequenceIndex = 0, expand = false) => ({
     itemId: `private-row-${index}`, sequence, sequenceIndex, revision: ended ? 3 : 1,
     turnScope: { kind: 'turn', turnItemId: base.page.latestTurn.itemId },
     body: { kind: 'tool-call', callId: `private-call-${index}`, name: commands[index] ? 'shell' : 'feishu-cn/fetch_doc',
       ...(!commands[index] && { mcpIdentity: { server: 'feishu-cn', tool: 'fetch_doc' } }),
       state: ended ? 'completed' : 'running',
-      input: { command: commands[index], description: 'synthetic flag '.repeat(index === 0 ? 50 : 1),
+      input: credentialFixtures.get(index)?.input ?? { command: commands[index], description: 'synthetic flag '.repeat(index === 0 ? 50 : 1),
         nested: { clientSecret: 'INPUT-SECRET', boundary: '<at id="all">sample</at>',
           argv: ['sample-tool', '--token', 'ARGV-SECRET', '-H', 'ARGV-HEADER-SECRET', '--api-key=ARGV-EQUALS-SECRET',
             '--oauth2-bearer', 'ARGV-OAUTH-SECRET'],
           shellArgs: ['curl -ufixture:SHELL-USER-SECRET https://fixture.invalid',
             'curl --proxy-user fixture:SHELL-PROXY-SECRET https://fixture.invalid'] } },
       ...(ended && { durationMs: index === 0 ? 1_200 : 10,
-        output: { head: long && index === 1 ? expand ? output : output.slice(0, 16_384) : 'token=OUTPUT-SECRET\nsynthetic output',
+        output: { head: long && index === 1 ? expand ? output : output.slice(0, 16_384) :
+          credentialFixtures.get(index)?.output ?? 'token=OUTPUT-SECRET\nsynthetic output',
           truncated: long && index === 1 && !expand } }) },
   });
   if (ended) items.push(call(1, 18)); // Missed while live and earlier than the visible stable ID.
@@ -449,6 +456,15 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   expect(detailAfter).toBeDefined();
   await h.click(replyId, chatId, owner, detailAfter);
   expect(fake.content(id)).toContain('PUBLIC-LONG-OUTPUT');
+  const redactedCalls = (await row(id))!.dmLiveCard!.completedTrace!.rows.filter(item => 'tool' in item && item.output === '[REDACTED]');
+  expect(redactedCalls).toHaveLength(2);
+  for (const call of redactedCalls) {
+    const selector = `call_${call.id}`;
+    const panel = executionElements(id).find(element => element.element_id === selector)!;
+    await h.click(replyId, chatId, owner, panel.elements!.find(element => element.tag === 'button')!.behaviors![0]!.value);
+    expect(executionElements(id).find(element => element.element_id === selector)?.expanded).toBe(true);
+    expect(fake.content(id)).not.toMatch(/(?:ARGV|SHELL)-CLUSTER-SECRET/u);
+  }
   expect(fake.updates.every(update => !/(?:ARGV|SHELL)-.*SECRET/u.test(update.content))).toBe(true);
   expect(Buffer.byteLength(fake.content(id)!)).toBeLessThan(30_000);
   expect(executionElements(id).find(e => e.element_id === 'final_answer')?.text?.content).toBe(answer);
