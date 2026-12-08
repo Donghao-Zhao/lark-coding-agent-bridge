@@ -8,7 +8,9 @@ import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof
   type OrcaTerminal, type OrcaWaitDisplay } from '../agent/orca/checkpoint';
 import { validateOrcaSession, validateOrcaText } from '../agent/orca/send';
 import { frame } from '../agent/orca/prepared';
-import { validOrcaToolTrialGrant, validOrcaToolTrialProfile, type OrcaToolTrialGrant } from '../agent/orca/tool-trial';
+import { isExecutionTrialGrant, orcaToolQuestion, validOrcaToolTrialGrant, validOrcaToolTrialProfile,
+  type OrcaExecutionTrialGrant, type OrcaToolTrialGrant, type OrcaTrialGrant } from '../agent/orca/tool-trial';
+import { orcaCardToken, orcaCardViewProof, validOrcaCardTrace, type OrcaCardGesture, type OrcaCardTrace } from './orca-execution-card';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
 import { renderLiveCard, terminalLiveFrame, validLiveCardProgress, validLiveCardThoughts, type LiveCardFrame, type LiveCardIntent, type LiveCardPayload,
@@ -98,6 +100,8 @@ export interface OrcaLedgerRecord {
   dispatchToken: string;
   inboundText: string;
   toolTrial?: OrcaToolTrialGrant & { claimed?: true };
+  executionTrial?: OrcaExecutionTrialGrant & { claimed?: true };
+  toolRequest?: { profile: string; claimed?: true };
   status: OrcaLedgerStatus;
   revision: number;
   createdAt: number;
@@ -131,8 +135,10 @@ export interface OrcaLedgerRecord {
   /** Exact own failure/refusal proof; it cannot authorize an answer body. */
   bodylessTerminal?: OrcaTerminal;
   bodylessHomeSettled?: true;
-  stopCommand?: { targetKey?: string; ack?: StopAck };
+  stopCommand?: { targetKey?: string; ack?: StopAck; cardReply?: string };
 }
+
+export const orcaRecordTrial = (r: OrcaLedgerRecord) => r.executionTrial ?? r.toolTrial;
 
 export type OrcaOutboundAttempt =
   | { kind: 'sent'; feishuMessageId: string }
@@ -165,7 +171,7 @@ export type OrcaAnswerTerminalResult =
 
 type Inbound = {
   source: OrcaLedgerSource; scopeId: string; inboundText: string; orcaSessionId?: string; typing?: true;
-  dmFinalCard?: true; dmLiveCard?: true; toolTrial?: OrcaToolTrialGrant;
+  dmFinalCard?: true; dmLiveCard?: true; toolTrial?: OrcaTrialGrant; toolRequest?: string;
 };
 type SelectLiveCardFrame = (record: OrcaLedgerRecord) => LiveCardFrame | LiveCardIntent | undefined;
 type LiveCardReceipt =
@@ -181,8 +187,8 @@ export interface OrcaMessageLedger {
   now(): number;
   recordInbound(input: Inbound, allowed?: (source: OrcaLedgerSource) => boolean): Promise<{ record: OrcaLedgerRecord; duplicate: boolean }>;
   prepareSend(key: string, prepared: OrcaPrepared, guarded?: boolean, currentToolTrialProfile?: () => string | undefined): Promise<OrcaLedgerRecord>;
-  claimSend(key: string, nonce: string, toolTrial?: OrcaToolTrialGrant, currentToolTrialProfile?: () => string | undefined): Promise<OrcaLedgerRecord>;
-  startToolTrialSend<T>(key: string, nonce: string, toolTrial: OrcaToolTrialGrant, start: (record: OrcaLedgerRecord) => { pending: Promise<T> } | undefined):
+  claimSend(key: string, nonce: string, toolTrial?: OrcaTrialGrant, currentToolTrialProfile?: () => string | undefined): Promise<OrcaLedgerRecord>;
+  startToolTrialSend<T>(key: string, nonce: string, toolTrial: OrcaTrialGrant | undefined, start: (record: OrcaLedgerRecord) => { pending: Promise<T> } | undefined):
     Promise<{ pending: Promise<T> } | undefined>;
   recordSendNotAdmitted(key: string, nonce: string): Promise<OrcaLedgerRecord>;
   recordSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
@@ -200,7 +206,10 @@ export interface OrcaMessageLedger {
   resolveVerifiedAnswer(key: string, answer: Answer): Promise<OrcaLedgerRecord>;
   resolveOutboundSent(key: string, feishuMessageId: string): Promise<OrcaLedgerRecord>;
   get(key: string): Promise<OrcaLedgerRecord | undefined>;
+  findLiveCard(appId: string, replyId: string): Promise<OrcaLedgerRecord | undefined>;
   prepareLiveCard(key: string, select: SelectLiveCardFrame, replacesUnconfirmedSequence?: number): Promise<OrcaLedgerRecord>;
+  reserveLiveCardView(key: string, select: (record: OrcaLedgerRecord) => boolean,
+    completedTrace?: OrcaCardTrace, gesture?: OrcaCardGesture): Promise<OrcaLedgerRecord | undefined>;
   startLiveCardCall<T>(key: string, start: (record: OrcaLedgerRecord) => { pending: Promise<T> } | undefined):
     Promise<{ pending: Promise<T> } | undefined>;
   recordLiveCardReceipt(key: string, receipt: LiveCardReceipt): Promise<OrcaLedgerRecord>;
@@ -214,7 +223,8 @@ export interface OrcaMessageLedger {
   stopTyping(key: string, shouldStop: (source: OrcaLedgerSource) => boolean, typingOnly?: true): Promise<OrcaLedgerRecord>;
   startStageTypingCreate(key: string, sample: OrcaWaitDisplay, start: StartReaction): Promise<void>;
   startStageOneSecondCreate(key: string, start: StartReaction, currentWait?: (record: OrcaLedgerRecord) => OrcaWaitDisplay | undefined): Promise<void>;
-  recordStop(input: Inbound, targetId: string | undefined, allowed: StopAccess): Promise<OrcaLedgerRecord | undefined>;
+  recordStop(input: Inbound, targetId: string | undefined, allowed: StopAccess,
+    card?: { replyId: string; token: string; allowed(record: OrcaLedgerRecord): boolean }): Promise<OrcaLedgerRecord | undefined>;
   listStopAcks(appId: string): Promise<OrcaLedgerRecord[]>;
   claimStopAck(key: string, allowed: StopAccess): Promise<{ record: OrcaLedgerRecord; notice?: StopNotice }>;
   finishStopAck(key: string, replyId?: string): Promise<OrcaLedgerRecord>;
@@ -441,9 +451,18 @@ function validLiveCard(r: OrcaLedgerRecord, live: OrcaLiveCardState): boolean {
   const displaysProgress = r.accepted?.chat && update && ['running', 'verifying', 'answer'].includes(update.frame);
   if (!(optionalId(cardId) && optionalId(replyId)) || cardId && !initial || replyId && !cardId ||
       initial !== undefined && !valid(initial) ||
+      live.viewSequence !== undefined && (!replyId || !integer(live.viewSequence) || live.viewSequence < 1) ||
+      live.seenViews !== undefined && (!live.viewSequence || !Array.isArray(live.seenViews) || live.seenViews.length > 64 ||
+        new Set(live.seenViews).size !== live.seenViews.length || live.seenViews.some(proof => !/^[a-f0-9]{24}$/u.test(proof))) ||
+      live.completedTrace !== undefined && (!r.sentReply || !r.accepted?.chat || !live.viewSequence ||
+        !validOrcaCardTrace(live.completedTrace) || live.completedTrace.rows.some(row => row.state === 'running')) ||
       update !== undefined && (!replyId || !initial || terminalLiveFrame(initial.frame) ||
         !valid(update) || update.thoughts !== undefined && (!displaysProgress || !validLiveCardThoughts(update.thoughts)) ||
         update.progress !== undefined && (!displaysProgress || update.thoughts !== undefined || !validLiveCardProgress(update.progress, update.frame)) ||
+        update.execution !== undefined && update.execution !== true ||
+        update.trace !== undefined && (!displaysProgress || !update.execution || update.progress !== undefined ||
+          update.thoughts !== undefined || !validOrcaCardTrace(update.trace) ||
+          update.frame !== 'running' && update.trace.rows.some(row => row.state === 'running')) ||
         update.uuid === initial.uuid || !integer(update.sequence) || update.sequence < 1 ||
         update.applied !== undefined && update.applied !== true)) return false;
   const answerShown = !!replyId && (initial?.frame === 'answer' || update?.frame === 'answer' && update.applied === true);
@@ -457,13 +476,23 @@ function validateRecord(r: OrcaLedgerRecord): void {
   check(r && r.version === 1 && validSource(r.source) && r.appId === r.source.appId &&
     r.sourceMessageId === r.source.messageId && r.key === orcaLedgerKey(r.appId, r.sourceMessageId));
   check(id(r.scopeId) && optionalId(r.orcaSessionId) && id(r.dispatchToken) && typeof r.inboundText === 'string');
-  if (r.toolTrial !== undefined) {
-    check(validOrcaToolTrialGrant(r.toolTrial, r.inboundText) &&
+  if (r.toolTrial !== undefined || r.executionTrial !== undefined) {
+    const trial = orcaRecordTrial(r);
+    const keys = ['id', 'grantSha256', 'profile', 'claimed', ...(r.executionTrial ? ['nativeTool', 'nativeDocId'] : [])];
+    check(trial && !(r.toolTrial && r.executionTrial) && validOrcaToolTrialGrant(trial, r.inboundText) &&
       r.dmDisplay && r.dmLiveCard && r.source.original && hasOrcaDmSource(r.source) && !r.stopCommand &&
-      Object.keys(r.toolTrial).every(key => key === 'id' || key === 'grantSha256' || key === 'profile' || key === 'claimed') &&
-      (r.toolTrial.claimed === undefined || r.toolTrial.claimed === true) &&
-      (r.sendGate !== 'started' || r.toolTrial.claimed === true) && (!r.accepted || r.toolTrial.claimed === true) &&
-      (!r.prepared || r.prepared.prompt === frame(r.inboundText, r.prepared.nonce, r.toolTrial.id)));
+      Object.keys(trial).every(key => keys.includes(key)) && (trial.claimed === undefined || trial.claimed === true) &&
+      (!r.executionTrial || validOrcaToolTrialProfile(trial.profile) && isExecutionTrialGrant(trial)) &&
+      (r.sendGate !== 'started' || trial.claimed === true) && (!r.accepted || trial.claimed === true) &&
+      (!r.prepared || r.prepared.prompt === frame(r.inboundText, r.prepared.nonce, trial.id, r.executionTrial)));
+  }
+  if (r.toolRequest !== undefined) {
+    check(r.toolRequest && !orcaRecordTrial(r) && r.dmDisplay && r.dmLiveCard && r.source.original && hasOrcaDmSource(r.source) &&
+      !r.stopCommand && orcaToolQuestion(r.inboundText) && validOrcaToolTrialProfile(r.toolRequest.profile) &&
+      Object.keys(r.toolRequest).every(key => key === 'profile' || key === 'claimed') &&
+      (r.toolRequest.claimed === undefined || r.toolRequest.claimed === true) &&
+      (r.sendGate !== 'started' || r.toolRequest.claimed) && (!r.accepted || r.toolRequest.claimed) &&
+      (!r.prepared || r.prepared.prompt === frame(r.inboundText, r.prepared.nonce, undefined, undefined, true)));
   }
   check(r.typing === undefined || validTyping(r.typing, r) && r.typing.emojiType === (r.dmDisplay ? 'Typing' : undefined));
   check(r.dmLiveCard === undefined || validLiveCard(r, r.dmLiveCard));
@@ -484,9 +513,10 @@ function validateRecord(r: OrcaLedgerRecord): void {
   check(r.stopHomeSettled === undefined || r.stopHomeSettled === true && r.stopRequestedBy && !r.outboundClaim &&
     (stoppedBeforeAdmission(r) || r.verifiedAnswer));
   if (r.stopCommand) {
-    const { targetKey, ack } = r.stopCommand;
+    const { targetKey, ack, cardReply } = r.stopCommand;
     check(r.status === 'received' && !r.typing && !r.stopRequestedBy && r.inboundText === '/stop' &&
       (r.source.original || r.source.stopOrigin) &&
+      (cardReply === undefined || !!targetKey && id(cardReply) && r.source.chatType === 'p2p') &&
       (targetKey === undefined || typeof targetKey === 'string'));
     check(ack === undefined || stopNotices.has(ack.notice) && ['claimed', 'sent', 'unknown', 'denied'].includes(ack.state) &&
       (ack.state === 'sent' ? id(ack.replyId) : ack.replyId === undefined));
@@ -601,9 +631,10 @@ function validateRecords(records: OrcaLedgerRecord[]): void {
     requireThat(!keys.has(record.key) && !tokens.has(record.dispatchToken), 'invalid_snapshot');
     keys.add(record.key);
     tokens.add(record.dispatchToken);
-    if (record.toolTrial) {
-      requireThat(!trials.has(record.toolTrial.id), 'invalid_snapshot');
-      trials.add(record.toolTrial.id);
+    const trial = orcaRecordTrial(record);
+    if (trial) {
+      requireThat(!trials.has(trial.id), 'invalid_snapshot');
+      trials.add(trial.id);
     }
     if (record.dmLiveCard?.cardId) {
       const card = record.appId + '\0' + record.dmLiveCard.cardId;
@@ -621,7 +652,8 @@ function validateRecords(records: OrcaLedgerRecord[]): void {
     }
     if (record.stopCommand?.targetKey !== undefined) {
       const target = byKey.get(record.stopCommand.targetKey);
-      requireThat(target?.stopRequestedBy && !target.stopCommand && sameStopSource(record, target), 'invalid_snapshot');
+      requireThat(target?.stopRequestedBy && !target.stopCommand && sameStopSource(record, target) &&
+        (record.stopCommand.cardReply === undefined || record.stopCommand.cardReply === target.dmLiveCard?.replyId), 'invalid_snapshot');
     }
     if (record.accepted) {
       const request = record.accepted.orcaSessionId + '\0' + record.accepted.requestId;
@@ -984,6 +1016,8 @@ export function createOrcaMessageLedger(options: {
         typeof input.inboundText === 'string' && (!(input.dmFinalCard || input.dmLiveCard) ||
           !input.typing && input.orcaSessionId && hasOrcaDmSource(input.source)) &&
         (input.toolTrial === undefined || validOrcaToolTrialGrant(input.toolTrial, input.inboundText) && validOrcaToolTrialProfile(input.toolTrial.profile) &&
+          input.dmFinalCard && input.dmLiveCard && input.source.original) &&
+        (input.toolRequest === undefined || !input.toolTrial && orcaToolQuestion(input.inboundText) && validOrcaToolTrialProfile(input.toolRequest) &&
           input.dmFinalCard && input.dmLiveCard && input.source.original), 'invalid_input');
       const { appId, messageId, chatId, replyToMessageId, threadId, topicRootId, chatType, senderId, senderIdType } = input.source;
       const original = input.source.original && { ...input.source.original };
@@ -1007,7 +1041,8 @@ export function createOrcaMessageLedger(options: {
         requireThat(!allowed || allowed(input.source), 'authorization_denied');
         // Select the first persisted source and dispatch token under the same
         // lock that serializes identical messages with different Feishu IDs.
-        requireThat(!input.toolTrial || !records.some(entry => entry.toolTrial?.id === input.toolTrial!.id), 'authorization_denied');
+        const trial = input.toolTrial;
+        requireThat(!trial || !records.some(entry => orcaRecordTrial(entry)?.id === trial.id), 'authorization_denied');
         return { version: 1, key, appId, sourceMessageId: messageId,
           source: { ...source, ...(senderIdType ? { senderIdType } : {}), ...(original ? { original } : {}),
             ...(stopOrigin ? { stopOrigin } : {}) }, scopeId: input.scopeId,
@@ -1016,7 +1051,10 @@ export function createOrcaMessageLedger(options: {
           ...(input.typing && { typing: pendingReaction(at) }),
           ...(input.dmFinalCard && { dmDisplay: { oneSecond: pendingReaction(at, 'OneSecond') } }),
           ...(input.dmLiveCard && { dmLiveCard: {} }),
-          ...(input.toolTrial && { toolTrial: { id: input.toolTrial.id, grantSha256: input.toolTrial.grantSha256, profile: input.toolTrial.profile } }) };
+          ...(input.toolRequest && { toolRequest: { profile: input.toolRequest } }),
+          ...(trial && (isExecutionTrialGrant(trial) ? { executionTrial: { id: trial.id, grantSha256: trial.grantSha256,
+            profile: trial.profile, nativeTool: trial.nativeTool, ...(trial.nativeDocId && { nativeDocId: trial.nativeDocId }) } } :
+            { toolTrial: { id: trial.id, grantSha256: trial.grantSha256, profile: trial.profile } })) };
       });
       return { record: needed(record), duplicate };
     },
@@ -1025,27 +1063,38 @@ export function createOrcaMessageLedger(options: {
       requireThat(r.status === 'received' && !r.stopCommand, 'invalid_state');
       requireThat(validPrepared(prepared) && equal(prepared, preparedPart(prepared)) &&
         prepared.dispatchToken === r.dispatchToken && (!r.orcaSessionId || matchesTarget(r.orcaSessionId, prepared)), 'conflict');
-      if (r.toolTrial) requireThat(!r.toolTrial.claimed && guarded && !!r.toolTrial.profile && r.toolTrial.profile === currentToolTrialProfile?.() &&
-        prepared.prompt === frame(r.inboundText, prepared.nonce, r.toolTrial.id), 'conflict');
+      const trial = orcaRecordTrial(r);
+      if (trial) requireThat(!trial.claimed && guarded && !!trial.profile && trial.profile === currentToolTrialProfile?.() &&
+        prepared.prompt === frame(r.inboundText, prepared.nonce, trial.id, r.executionTrial), 'conflict');
+      if (r.toolRequest) requireThat(!r.toolRequest.claimed && guarded && r.toolRequest.profile === currentToolTrialProfile?.() &&
+        prepared.prompt === frame(r.inboundText, prepared.nonce, undefined, undefined, true), 'conflict');
       return change(r, at, { status: 'send_prepared', prepared: JSON.parse(JSON.stringify(prepared)),
         sendPreparedAt: at, sendGate: guarded ? 'prepared' : undefined, lastOutcome: undefined, nextRetryAt: undefined,
         orcaSessionId: r.orcaSessionId ?? prepared.session });
     }),
     claimSend: (key, nonce, toolTrial, currentToolTrialProfile) => update(key, (r, at) => {
       if (r.stopRequestedBy) return r;
+      const trial = orcaRecordTrial(r);
       requireThat(r.status === 'send_prepared' && r.sendGate === 'prepared' && !r.sendNotAdmitted &&
-        r.prepared?.nonce === nonce && toolTrial?.id === r.toolTrial?.id &&
-        toolTrial?.grantSha256 === r.toolTrial?.grantSha256 && !r.toolTrial?.claimed, 'conflict');
-      if (r.toolTrial) requireThat(!!r.toolTrial.profile && r.toolTrial.profile === toolTrial?.profile &&
-        r.toolTrial.profile === currentToolTrialProfile?.(), 'conflict');
-      return change(r, at, { sendGate: 'started', ...(r.toolTrial && { toolTrial: { ...r.toolTrial, claimed: true } }) });
+        r.prepared?.nonce === nonce && toolTrial?.id === trial?.id &&
+        toolTrial?.grantSha256 === trial?.grantSha256 && !trial?.claimed, 'conflict');
+      if (trial) requireThat(!!trial.profile && trial.profile === toolTrial?.profile && trial.profile === currentToolTrialProfile?.() &&
+        (!r.executionTrial || toolTrial && isExecutionTrialGrant(toolTrial) && r.executionTrial.nativeTool === toolTrial.nativeTool &&
+          r.executionTrial.nativeDocId === toolTrial.nativeDocId), 'conflict');
+      if (r.toolRequest) requireThat(!r.toolRequest.claimed && r.toolRequest.profile === currentToolTrialProfile?.(), 'conflict');
+      return change(r, at, { sendGate: 'started', ...(r.toolTrial && { toolTrial: { ...r.toolTrial, claimed: true } }),
+        ...(r.executionTrial && { executionTrial: { ...r.executionTrial, claimed: true } }),
+        ...(r.toolRequest && { toolRequest: { ...r.toolRequest, claimed: true } }) });
     }),
     startToolTrialSend: (key, nonce, toolTrial, start) => safe(() => withSnapshotLock(filePath, async () => {
       const r = needed(await get(key));
+      const trial = orcaRecordTrial(r);
       if (r.status !== 'send_prepared' || r.sendGate !== 'started' || r.prepared?.nonce !== nonce ||
-          r.stopRequestedBy || r.sendNotAdmitted || r.accepted || !r.toolTrial?.claimed ||
-          r.toolTrial.id !== toolTrial.id || r.toolTrial.grantSha256 !== toolTrial.grantSha256 ||
-          !r.toolTrial.profile || r.toolTrial.profile !== toolTrial.profile) return;
+          r.stopRequestedBy || r.sendNotAdmitted || r.accepted) return;
+      if (toolTrial ? !trial?.claimed || trial.id !== toolTrial.id || trial.grantSha256 !== toolTrial.grantSha256 || !trial.profile ||
+          trial.profile !== toolTrial.profile || r.executionTrial && (!isExecutionTrialGrant(toolTrial) ||
+            r.executionTrial.nativeTool !== toolTrial.nativeTool || r.executionTrial.nativeDocId !== toolTrial.nativeDocId) :
+        !r.toolRequest?.claimed || !!trial) return;
       // Order stop and dispatch under the ledger lock. Do not await the RPC.
       return start(r);
     })),
@@ -1060,6 +1109,8 @@ export function createOrcaMessageLedger(options: {
     resolveSendAccepted: (key, a) => acceptance(key, a, true),
     recordVerifiedAnswer: (key, a) => answer(key, a, false),
     resolveVerifiedAnswer: (key, a) => answer(key, a, true),
+    findLiveCard: (appId, replyId) => safe(async () => (await readSnapshot(filePath)).find(r =>
+      r.appId === appId && r.dmLiveCard?.replyId === replyId && !!r.dmLiveCard.cardId)),
     prepareLiveCard: (key, select, replacesUnconfirmedSequence) => update(key, r => {
       const live = r.dmLiveCard;
       requireThat(live, 'invalid_state');
@@ -1068,9 +1119,10 @@ export function createOrcaMessageLedger(options: {
       if (last && terminalLiveFrame(last.frame) && (!live.update || live.update.applied)) return r;
       const intent = select(r);
       if (!intent) return r;
-      const { frame, thoughts, progress } = typeof intent === 'string' ? { frame: intent } : intent;
+      const { frame, thoughts, progress, trace, execution } = typeof intent === 'string' ? { frame: intent } : intent;
       const replaceUnconfirmed = live.update && !live.update.applied && live.update.sequence === replacesUnconfirmedSequence;
-      if (last?.frame === frame && equal(live.update?.thoughts, thoughts) && equal(live.update?.progress, progress) && !replaceUnconfirmed ||
+      if (last?.frame === frame && equal(live.update?.thoughts, thoughts) && equal(live.update?.progress, progress) &&
+          equal(live.update?.trace, trace) && (!live.update || live.update.execution === execution) && !replaceUnconfirmed ||
           (frame === 'answer' && r.stopRequestedBy)) return r;
       const content = renderLiveCard(frame, r.verifiedAnswer?.text);
       requireThat(content, 'invalid_state');
@@ -1080,8 +1132,20 @@ export function createOrcaMessageLedger(options: {
       // Keep the V5 base content readable by the prior build. Thought labels
       // are rendered from this bounded extension only when invoking CardKit.
       return { ...r, dmLiveCard: live.replyId
-        ? { ...live, update: { ...payload, ...(thoughts && { thoughts }), ...(progress && { progress }), sequence: (live.update?.sequence ?? 0) + 1 } }
+        ? { ...live, update: { ...payload, ...(thoughts && { thoughts }), ...(progress && { progress }),
+          ...(execution && { execution }), ...(trace && { trace }), sequence: Math.max(live.update?.sequence ?? 0, live.viewSequence ?? 0) + 1 } }
         : { ...live, initial: payload } };
+    }),
+    reserveLiveCardView: (key, select, completedTrace, gesture) => transact(key, prior => {
+      const r = needed(prior);
+      const live = r.dmLiveCard;
+      if (!live?.replyId || r.stopRequestedBy || live.update && !live.update.applied || !select(r) ||
+          completedTrace && (!r.sentReply || equal(completedTrace, live.completedTrace ?? live.update?.trace))) return;
+      const sequence = Math.max(live.update?.sequence ?? 0, live.viewSequence ?? 0);
+      if (gesture && (gesture.version > sequence || sequence - gesture.version > 64 ||
+          gesture.proof !== orcaCardViewProof(r.dispatchToken, gesture.view, gesture.version) || live.seenViews?.includes(gesture.proof))) return;
+      return { ...r, dmLiveCard: { ...live, viewSequence: sequence + 1, ...(completedTrace && { completedTrace }),
+        ...(gesture && { seenViews: [...(live.seenViews ?? []).slice(-63), gesture.proof] }) } };
     }),
     startLiveCardCall: (key, start) => safe(() => withSnapshotLock(filePath, async () => {
       const record = needed(await get(key));
@@ -1322,32 +1386,37 @@ export function createOrcaMessageLedger(options: {
         return due(t);
       });
     }),
-    recordStop: (input, targetId, allowed) => {
+    recordStop: (input, targetId, allowed, card) => {
       const { source, scopeId, orcaSessionId } = input;
       requireThat(validSource(source) && (source.original || source.stopOrigin) && id(scopeId) && id(orcaSessionId) &&
         input.inboundText === '/stop', 'invalid_input');
       const key = orcaLedgerKey(source.appId, source.messageId);
       return transact(key, async (prior, at, records) => {
         if (prior) {
-          return prior.stopCommand && prior.orcaSessionId === orcaSessionId && equal(prior.source, source)
+          return prior.stopCommand && prior.stopCommand.cardReply === card?.replyId &&
+            prior.orcaSessionId === orcaSessionId && equal(prior.source, source) && allowed(source)
             ? prior : undefined;
         }
         if (!allowed(source)) return;
         const command: OrcaLedgerRecord = { version: 1, key, appId: source.appId, sourceMessageId: source.messageId,
           source, scopeId, orcaSessionId, inboundText: '/stop', dispatchToken: mintToken(),
           status: 'received', revision: 1, createdAt: at, updatedAt: at, stopCommand: {} };
-        if (!targetId || targetId === source.messageId) return command;
+        if (!targetId || targetId === source.messageId) return card ? undefined : command;
         const targetKey = orcaLedgerKey(source.appId, targetId);
         const index = records.findIndex(r => r.key === targetKey);
         const target = records[index];
-        if (!target || target.stopCommand || /^\s*\/[\w-]+(?:\s|$)/u.test(target.inboundText) ||
-            !sameStopSource(command, target) || !allowed(target.source)) return command;
+        if (!target || target.stopCommand || !target.toolRequest && /^\s*\/[\w-]+(?:\s|$)/u.test(target.inboundText) ||
+            !sameStopSource(command, target) || !allowed(target.source)) return card ? undefined : command;
+        const validCard = () => !card || target.dmLiveCard?.replyId === card.replyId && !!target.dmLiveCard.cardId &&
+          card.token === orcaCardToken(target.dispatchToken, target.appId, target.sourceMessageId) && card.allowed(target);
+        if (!validCard()) return;
         if (target.dmDisplay && !target.stopRequestedBy) {
           await checkReactionStart(targetKey);
           if (!allowed(source)) return;
-          if (!allowed(target.source)) return command;
+          if (!allowed(target.source) || !validCard()) return card ? undefined : command;
         }
-        command.stopCommand = { targetKey };
+        if (card && target.sentReply) return; // Old buttons cannot affect a settled answer.
+        command.stopCommand = { targetKey, ...(card && { cardReply: card.replyId }) };
         if (target.stopRequestedBy) return command;
         // Keep the body revision intact while a send receipt or outbound HTTP
         // result is in flight. Only the still-unclaimed work can be cancelled.

@@ -1,13 +1,16 @@
 import type { LarkChannel } from '@larksuite/channel';
+import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { OrcaAccepted, OrcaWaitDisplay } from '../agent/orca/checkpoint';
-import { canReadOrcaThought, followsOrcaProgress, type OrcaProgressItem, type OrcaThoughtSample, type OrcaThoughtSnapshot }
+import { canReadOrcaThought, followsOrcaProgress, safeOrcaToolName, type OrcaProgressDisplay, type OrcaProgressItem,
+  type OrcaThoughtSample, type OrcaThoughtSnapshot }
   from '../agent/orca/thought-history';
 import { log } from '../core/logger';
 import { hasOrcaDmSource, matchesWaitDisplay, type OrcaLedgerRecord, type OrcaMessageLedger } from './orca-ledger';
 import { renderLiveCard, terminalLiveFrame, type LiveCardFrame, type LiveCardIntent, type LiveCardUpdate } from './orca-live-card-frames';
+import { cardTrace, orcaCardToken, renderOrcaExecutionCard, type OrcaCardGesture, type OrcaCardTrace, type OrcaCardView } from './orca-execution-card';
 
 export interface OrcaCardTransport {
   create(content: string): Promise<string>;
@@ -54,7 +57,8 @@ export function orcaCardTransport(channel: LarkChannel): OrcaCardTransport {
 type StartedProgress = { epoch: number; sequence: number; inFlight: boolean };
 type ThoughtReader = {
   enabled(): boolean;
-  read(accepted: OrcaAccepted, signal: AbortSignal, deadline: number, previous?: OrcaThoughtSnapshot): Promise<OrcaThoughtSample>;
+  read(accepted: OrcaAccepted, signal: AbortSignal, deadline: number, previous?: OrcaThoughtSnapshot,
+    rich?: boolean, reconcile?: boolean): Promise<OrcaThoughtSample>;
 };
 type ThoughtObservation = {
   accepted: OrcaAccepted;
@@ -64,6 +68,10 @@ type ThoughtObservation = {
   previous?: OrcaThoughtSnapshot;
   visible?: OrcaProgressItem[];
   retainCompleted?: true;
+  rich: boolean;
+  reconciliation?: AbortController;
+  reconciling?: true;
+  finalTrusted?: true;
 };
 
 type Job = {
@@ -111,7 +119,8 @@ export class OrcaLiveCards {
 
   constructor(private readonly ledger: OrcaMessageLedger, private readonly transport: OrcaCardTransport,
     private readonly allowed: (record: OrcaLedgerRecord) => boolean,
-    private readonly thoughts?: ThoughtReader) {}
+    private readonly thoughts?: ThoughtReader,
+    private readonly executionEligible?: (record: OrcaLedgerRecord) => boolean) {}
 
   schedule(key: string) {
     if (this.stopped || this.jobs.has(key)) return;
@@ -146,7 +155,7 @@ export class OrcaLiveCards {
       const job = this.jobs.get(key);
       if (!job || !this.connected || epoch !== this.connectionEpoch) return;
       job.sample = sample;
-      if (sample.state === 'terminal') this.endThought(key, true);
+      if (sample.state === 'terminal') this.reconcileThought(key, job);
       this.wake(key);
     };
   }
@@ -167,7 +176,8 @@ export class OrcaLiveCards {
     if (ms <= 0) return;
     // The business adapter can still be finalizing the Home lease when this deadline expires.
     const expiry = setTimeout(() => this.expireThought(r.key, job), ms).unref();
-    const observation: ThoughtObservation = { accepted: r.accepted, controller: new AbortController(), deadline, expiry };
+    const observation: ThoughtObservation = { accepted: r.accepted, controller: new AbortController(), deadline, expiry,
+      rich: this.executionEligible?.(r) === true };
     job.thought = observation;
     void this.pollThought(r.key, job, observation).catch(() => {
       this.endThought(r.key, false);
@@ -181,9 +191,51 @@ export class OrcaLiveCards {
     clearTimeout(observation.expiry);
     observation.controller.abort();
     if (!keep) {
+      observation.reconciliation?.abort();
       observation.visible = undefined;
       observation.retainCompleted = undefined;
+      observation.finalTrusted = undefined;
     }
+  }
+
+  private consistent(old: OrcaThoughtSnapshot | undefined, next: OrcaThoughtSnapshot) {
+    return !old || old.turnId === next.turnId && old.openerId === next.openerId && next.head >= old.head &&
+      (old.provider === undefined || old.provider === next.provider) && (!old.ended || next.ended) &&
+      old.items.every(earlier => followsOrcaProgress(earlier, next.items.find(item => item.itemId === earlier.itemId)));
+  }
+
+  private reconcileThought(key: string, job: Job) {
+    const observation = job.thought;
+    this.endThought(key, true);
+    if (!observation?.rich || observation.reconciliation || observation.finalTrusted || !this.thoughts) return;
+    const controller = observation.reconciliation = new AbortController();
+    const deadline = Math.min(observation.deadline, performance.now() + 1_500);
+    observation.reconciling = true;
+    const reconcile = async () => {
+      const current = async () => {
+        const r = await this.ledger.get(key);
+        return r && this.jobs.get(key) === job && !controller.signal.aborted && this.canPublish(r) &&
+          !r.stopRequestedBy && this.executionEligible?.(r) && isDeepStrictEqual(r.accepted, observation.accepted);
+      };
+      if (performance.now() >= deadline || !await current()) return;
+      const next = await Promise.race([
+        this.thoughts!.read(observation.accepted, controller.signal, deadline - 40, observation.previous, true, true),
+        delay(Math.max(1, Math.ceil(deadline - performance.now())), { kind: 'generic' } as const, { signal: controller.signal, ref: false }),
+      ]);
+      if (!await current()) return;
+      if (next.kind === 'fenced' || next.kind === 'own' && !this.consistent(observation.previous, next)) {
+        this.endThought(key, false);
+      } else if (next.kind === 'own' && next.ended) {
+        observation.previous = next;
+        observation.finalTrusted = true;
+        observation.retainCompleted = true;
+      } else return;
+    };
+    void reconcile().catch(() => {}).finally(() => {
+      controller.abort();
+      observation.reconciling = undefined;
+      this.wake(key);
+    });
   }
 
   private expireThought(key: string, job: Job) {
@@ -200,10 +252,11 @@ export class OrcaLiveCards {
   private async pollThought(key: string, job: Job, observation: ThoughtObservation) {
     const { signal } = observation.controller;
     const read = () => this.thoughts!.read(observation.accepted, signal, observation.deadline,
-      observation.retainCompleted ? observation.previous : undefined);
+      observation.retainCompleted ? observation.previous : undefined, observation.rich);
     const current = async () => {
       const r = await this.ledger.get(key);
-      return r && this.mayObserve(r) && isDeepStrictEqual(r.accepted, observation.accepted);
+      return r && this.mayObserve(r) && (!observation.rich || this.executionEligible?.(r)) &&
+        isDeepStrictEqual(r.accepted, observation.accepted);
     };
     while (!signal.aborted) {
       if (!await current()) break;
@@ -217,12 +270,9 @@ export class OrcaLiveCards {
       if (sample.kind === 'fenced') break;
       if (sample.kind === 'own') {
         const old = observation.previous;
-        if (old && (old.turnId !== sample.turnId || old.openerId !== sample.openerId || sample.head < old.head ||
-            old.provider !== undefined && old.provider !== sample.provider)) break;
-        const missingOrConflicting = old?.items.some(earlier => !followsOrcaProgress(earlier,
-          sample.items.find(item => item.itemId === earlier.itemId)));
-        if (missingOrConflicting) break;
-        observation.previous = sample;
+        if (!this.consistent(old, sample)) break;
+        observation.previous = old && old.head === sample.head && old.ended === sample.ended && isDeepStrictEqual(old.items, sample.items)
+          ? old : sample;
         observation.visible = sample.items;
         observation.retainCompleted = sample.items.some(item => item.state !== 'running') ? true : undefined;
         this.wake(key);
@@ -262,6 +312,15 @@ export class OrcaLiveCards {
     while (job.dirty && this.connected && !this.stopped) {
       job.dirty = false;
       if (await this.step(key, job) === 'done') {
+        const observation = job.thought;
+        if (observation?.reconciling) return;
+        if (observation?.finalTrusted && observation.previous) {
+          const r = await this.ledger.get(key);
+          if (r?.sentReply) {
+            const trace = cardTrace(observation.previous, true, true, r.dispatchToken);
+            await this.showView(r, { page: 0 }, current => isDeepStrictEqual(current.accepted, observation.accepted), trace);
+          }
+        }
         this.endThought(key, false);
         this.jobs.delete(key);
         return;
@@ -273,27 +332,60 @@ export class OrcaLiveCards {
     return this.connected && !this.stopped && !!r.dmLiveCard && hasOrcaDmSource(r.source) && this.allowed(r);
   }
 
+  async showView(record: OrcaLedgerRecord, view: OrcaCardView, current: (record: OrcaLedgerRecord) => boolean,
+    completedTrace?: OrcaCardTrace, gesture?: OrcaCardGesture) {
+    const epoch = this.connectionEpoch;
+    const eligible = (r: OrcaLedgerRecord) => epoch === this.connectionEpoch && this.canPublish(r) &&
+      this.executionEligible?.(r) === true && current(r) && !r.stopRequestedBy;
+    const render = (r: OrcaLedgerRecord) => {
+      const live = r.dmLiveCard;
+      const update = live?.update;
+      if (!live?.cardId || update && (!update.applied || !update.execution) || !live.initial) return;
+      return renderOrcaExecutionCard(update?.frame ?? live.initial.frame, r.verifiedAnswer?.text, completedTrace ?? live.completedTrace ?? update?.trace,
+        orcaCardToken(r.dispatchToken, r.appId, r.sourceMessageId), view, Math.max(live.viewSequence ?? 0, update?.sequence ?? 0), r.dispatchToken);
+    };
+    const reserved = await this.ledger.reserveLiveCardView(record.key, r => eligible(r) && !!render(r), completedTrace, gesture);
+    if (!reserved) return false;
+    const sequence = reserved.dmLiveCard!.viewSequence!;
+    const started = await this.ledger.startLiveCardCall(record.key, r => {
+      if (!eligible(r) || r.dmLiveCard?.viewSequence !== sequence || (r.dmLiveCard.update?.sequence ?? 0) >= sequence) return;
+      const content = render(r);
+      if (content) return invoke(() => this.transport.update(r.dmLiveCard!.cardId!, content, sequence, randomUUID()));
+    });
+    return started !== undefined && (await started.pending).confirmed;
+  }
+
   private async step(key: string, job: Job): Promise<'done' | void> {
     const epoch = this.connectionEpoch;
     const select = (r: OrcaLedgerRecord): LiveCardIntent | undefined => {
       if (epoch !== this.connectionEpoch || !this.canPublish(r)) return;
+      const execution = this.executionEligible?.(r) === true ? { execution: true as const } : {};
       if (!r.dmLiveCard?.replyId) {
         if (r.stopRequestedBy) return;
         // Create can finish after a reconnect. The frozen entity must be
         // safe to mount even when the current wait sample has expired.
-        return { frame: r.verifiedAnswer && job.answerReady ? 'answer' : 'received' };
+        return { frame: r.verifiedAnswer && job.answerReady ? 'answer' : 'received', ...execution };
       }
       const frame = selectFrame(r, job);
       if (job.progress?.epoch === epoch && job.progress.inFlight && !terminalLiveFrame(frame)) return;
       const observation = job.thought;
       const canDisplay = observation && this.thoughts?.enabled() && isDeepStrictEqual(r.accepted, observation.accepted);
+      if (execution.execution) {
+        const snapshot = canDisplay && observation.rich && (frame === 'running' && observation.visible ||
+          (frame === 'answer' || frame === 'verifying') && (observation.retainCompleted || observation.finalTrusted))
+          ? observation.previous : undefined;
+        return { frame, ...execution, ...(r.accepted?.chat && ['running', 'verifying', 'answer'].includes(frame) && {
+          trace: cardTrace(snapshot, frame !== 'running', frame !== 'running' && observation?.finalTrusted === true, r.dispatchToken),
+        }) };
+      }
       const items = !canDisplay ? undefined : frame === 'running' ? observation.visible :
         (frame === 'verifying' || frame === 'answer') && observation.retainCompleted
           ? observation.previous?.items.filter(item => item.state !== 'running') : undefined;
       if (!items?.length) return { frame };
       const timing = ({ durationMs }: OrcaProgressItem) => durationMs === undefined ? {} : { durationMs };
-      if (items.some(item => 'tool' in item)) return { frame, progress: items.map(item =>
-        'tool' in item ? { tool: item.tool, state: item.state, ...timing(item) } : { state: item.state, ...timing(item) }) };
+      if (items.some(item => 'tool' in item)) return { frame, progress: items.flatMap<OrcaProgressDisplay>(item =>
+        'tool' in item ? safeOrcaToolName(item.tool) ? [{ tool: item.tool, state: item.state, ...timing(item) }] : [] :
+          [{ state: item.state, ...timing(item) }]) };
       return { frame, thoughts: items.flatMap(item => 'tool' in item ? [] : [{ state: item.state, ...timing(item) }]) };
     };
     // The current connection can fence an unconfirmed write from a previous
@@ -308,9 +400,13 @@ export class OrcaLiveCards {
     // Use the latest frame up to the first create invocation. After it
     // starts, its payload remains frozen and the visible reply reuses its ID.
     if (!cardId) {
-      const started = await this.ledger.startLiveCardCall(key, latest =>
-        select(latest)?.frame === initial.frame && latest.dmLiveCard?.initial?.uuid === initial.uuid &&
-        !latest.dmLiveCard.cardId ? invoke(() => this.transport.create(initial.content)) : undefined);
+      const started = await this.ledger.startLiveCardCall(key, latest => {
+        const intent = select(latest);
+        if (intent?.frame !== initial.frame || latest.dmLiveCard?.initial?.uuid !== initial.uuid || latest.dmLiveCard.cardId) return;
+        const content = intent.execution ? renderOrcaExecutionCard(initial.frame, latest.verifiedAnswer?.text, undefined,
+          orcaCardToken(latest.dispatchToken, latest.appId, latest.sourceMessageId)) : initial.content;
+        if (content) return invoke(() => this.transport.create(content));
+      });
       if (!started) { job.dirty = true; return; }
       const result = await started.pending;
       if (!result.confirmed) {
@@ -355,10 +451,15 @@ export class OrcaLiveCards {
       const intent = select(latest);
       if (latest.dmLiveCard?.update?.uuid !== update.uuid || latest.dmLiveCard.update.applied ||
           intent?.frame !== update.frame || !isDeepStrictEqual(intent.thoughts, update.thoughts) ||
-          !isDeepStrictEqual(intent.progress, update.progress)) return;
+          !isDeepStrictEqual(intent.progress, update.progress) || !isDeepStrictEqual(intent.trace, update.trace) ||
+          intent.execution !== update.execution) return;
       const progress = update.progress ?? update.thoughts;
-      const content = progress ? renderLiveCard(update.frame, latest.verifiedAnswer?.text, progress)! : update.content;
-      return invoke(() => this.transport.update(cardId, content, update.sequence, update.uuid));
+      const token = orcaCardToken(latest.dispatchToken, latest.appId, latest.sourceMessageId);
+      const content = update.execution ? renderOrcaExecutionCard(update.frame, latest.verifiedAnswer?.text, update.trace, token,
+        undefined, update.sequence, latest.dispatchToken) ?? renderOrcaExecutionCard(update.frame, latest.verifiedAnswer?.text, undefined, token,
+        undefined, update.sequence, latest.dispatchToken) :
+        progress ? renderLiveCard(update.frame, latest.verifiedAnswer?.text, progress) : update.content;
+      if (content) return invoke(() => this.transport.update(cardId, content, update.sequence, update.uuid));
     });
     if (!started) { job.dirty = true; return; }
     const final = terminalLiveFrame(update.frame);

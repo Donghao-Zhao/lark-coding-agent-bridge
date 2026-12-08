@@ -1,8 +1,9 @@
 import { ORCA_THOUGHT_LIMIT, safeOrcaToolName, validOrcaToolDuration,
   type OrcaProgressDisplay, type OrcaThoughtDisplay, type OrcaToolDisplay } from '../agent/orca/thought-history';
 import { isRecord } from '../agent/orca/prepared';
+import type { OrcaCardTrace } from './orca-execution-card';
 
-const labels = {
+export const liveCardLabels = {
   received: '已收到，准备处理',
   accepted: 'Orca 已受理',
   queued: '已排队',
@@ -16,9 +17,9 @@ const labels = {
   failed: '未能取得可发送的答案',
 } as const;
 
-export type LiveCardFrame = keyof typeof labels | 'answer';
+export type LiveCardFrame = keyof typeof liveCardLabels | 'answer';
 export type LiveCardPayload = { frame: LiveCardFrame; content: string; uuid: string };
-type LiveCardProgress = { thoughts?: OrcaThoughtDisplay[]; progress?: OrcaProgressDisplay[] };
+type LiveCardProgress = { thoughts?: OrcaThoughtDisplay[]; progress?: OrcaProgressDisplay[]; trace?: OrcaCardTrace; execution?: true };
 export type LiveCardUpdate = LiveCardPayload & LiveCardProgress & { sequence: number; applied?: true };
 export type LiveCardIntent = LiveCardProgress & { frame: LiveCardFrame };
 export interface OrcaLiveCardState {
@@ -26,10 +27,13 @@ export interface OrcaLiveCardState {
   cardId?: string;
   replyId?: string;
   update?: LiveCardUpdate;
+  viewSequence?: number;
+  seenViews?: string[];
+  completedTrace?: OrcaCardTrace;
 }
 
 export function renderLiveCard(frame: LiveCardFrame, answer?: string, progress: OrcaProgressDisplay[] = []): string | undefined {
-  const content = frame === 'answer' ? answer : Object.hasOwn(labels, frame) ? labels[frame] : undefined;
+  const content = frame === 'answer' ? answer : Object.hasOwn(liveCardLabels, frame) ? liveCardLabels[frame] : undefined;
   if (!content?.trim()) return;
   return JSON.stringify({
     schema: '2.0',

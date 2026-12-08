@@ -1,4 +1,5 @@
 import type { OrcaSendAccepted } from './send';
+import type { OrcaTrialNative } from './tool-trial';
 
 export {
   inspectPreparedOrcaHome, recoverBodylessOrcaTerminal, recoverOrcaHomeAcceptance, recoverStoppedOrcaTerminal,
@@ -92,6 +93,8 @@ export type OrcaRunCheckpoint = (
 ) & {
   /** One source-bound tooling admission or the exact marker of a stored acceptance. */
   toolTrialId?: string;
+  toolTrialNative?: OrcaTrialNative;
+  toolOptIn?: true;
   // A display-only observation. The adapter never awaits this callback.
   onWaitDisplay?(sample: OrcaWaitDisplay): void | Promise<void>;
   onVerified(answer: OrcaVerified): Promise<void>;

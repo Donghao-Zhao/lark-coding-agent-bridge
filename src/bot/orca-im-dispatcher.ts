@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
+import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import type { AgentAdapter, AgentEvent } from '../agent/types';
 import {
   hasOwnSuccessfulTurn, inspectPreparedOrcaHome, isBodylessTerminalProof, isExclusiveTerminalProof, recoverBodylessOrcaTerminal,
@@ -10,17 +10,19 @@ import {
 } from '../agent/orca/checkpoint';
 import { acquireOrcaHome } from '../agent/orca/home-lock';
 import { createOrcaThoughtReader } from '../agent/orca/thought-local';
-import { frame, validPrepared } from '../agent/orca/prepared';
-import { approvedOrcaToolTrial } from '../agent/orca/tool-trial';
+import { frame, isRecord, validPrepared } from '../agent/orca/prepared';
+import { approvedOrcaToolTrial, executionTrialFromText, isExecutionTrialGrant, isOrcaToolRequest, orcaToolQuestion,
+  validOrcaToolTrialProfile } from '../agent/orca/tool-trial';
 import { claimNextOrcaAnswerRecoveryRequest, finishOrcaAnswerRecoveryRequest } from './orca-recovery-control';
 import { log } from '../core/logger';
 import type { ChatMode } from './chat-mode-cache';
 import type { OrcaLedgerRecord, OrcaLedgerSource, OrcaMessageLedger, StopNotice } from './orca-ledger';
-import { hasOrcaDmSource, matchesWaitDisplay, orcaLedgerKey, stoppedBeforeAdmission } from './orca-ledger';
+import { hasOrcaDmSource, matchesWaitDisplay, orcaLedgerKey, orcaRecordTrial, stoppedBeforeAdmission } from './orca-ledger';
 import { replyToOrcaSource } from './orca-reply';
 import { orcaCardTransport, OrcaLiveCards } from './orca-live-card';
 import { isExactOrcaStop, orcaStopReplyTarget, orcaTopicRoot } from './orca-stop-source';
 import { OrcaTyping } from './orca-typing';
+import { orcaCardToken, readOrcaCardAction } from './orca-execution-card';
 
 const slashCommand = /^\s*\/[\w-]+(?:\s|$)/u;
 const stopNotices: Record<StopNotice, string> = {
@@ -75,14 +77,23 @@ export class OrcaImDispatcher {
       (!this.requiresDmSource(source) || hasOrcaDmSource(source) && r.orcaSessionId === this.target), this.dmFinalCardEnabled);
     this.liveCards = new OrcaLiveCards(opts.ledger, orcaCardTransport(opts.channel), r =>
       this.dmLiveCardEnabled() && r.appId === opts.appId && r.orcaSessionId === this.target && opts.allowed(r.source) &&
-      (!r.toolTrial || this.ownsToolTrial(r) && opts.toolTrialOwner?.(r.source) === true),
-    { enabled: () => opts.dmLiveThought?.() === true, read: createOrcaThoughtReader() });
+      (!(orcaRecordTrial(r) || r.toolRequest) || this.ownsToolRequest(r) && opts.toolTrialOwner?.(r.source) === true),
+    { enabled: () => opts.dmLiveThought?.() === true, read: createOrcaThoughtReader() }, this.executionEligible);
   }
 
   private readonly dmFinalCardEnabled = () => this.opts.dmFinalCard?.() === true;
   private readonly dmLiveCardEnabled = () => this.opts.dmLiveCard?.() === true;
-  private ownsToolTrial(record: OrcaLedgerRecord) {
-    return !!record.toolTrial?.profile && record.toolTrial.profile === this.opts.toolTrialProfile?.();
+  private readonly executionEligible = (record: OrcaLedgerRecord) => this.dmLiveCardEnabled() &&
+    this.opts.dmLiveThought?.() === true && !record.toolTrial &&
+    (!(record.executionTrial || record.toolRequest) || this.ownsToolRequest(record)) &&
+    this.opts.toolTrialOwner?.(record.source) === true;
+  private ownsToolRequest(record: OrcaLedgerRecord) {
+    const request = orcaRecordTrial(record) ?? record.toolRequest;
+    return !!request?.profile && request.profile === this.opts.toolTrialProfile?.();
+  }
+  private toolSourceAllowed(source: OrcaLedgerSource) {
+    return !!source.original && hasOrcaDmSource(source) && this.mayAdmit(source) && this.dmLiveCardEnabled() &&
+      this.dmFinalCardEnabled() && this.opts.dmLiveThought?.() === true && this.opts.toolTrialOwner?.(source) === true;
   }
   private requiresDmSource(source: OrcaLedgerSource): boolean {
     return source.chatType === 'p2p' && (this.dmFinalCardEnabled() || this.dmLiveCardEnabled());
@@ -122,7 +133,10 @@ export class OrcaImDispatcher {
       return;
     }
     const direct = original?.mentionedOpenId !== undefined || msg.mentionedBot && !msg.mentionAll;
-    const typing = !slashCommand.test(msg.content) && (msg.chatType === 'p2p' || direct);
+    const explicitTools = isOrcaToolRequest(msg.content);
+    const toolProfile = explicitTools ? this.opts.toolTrialProfile?.() : undefined;
+    if (explicitTools && (!orcaToolQuestion(msg.content) || !validOrcaToolTrialProfile(toolProfile) || !this.toolSourceAllowed(source))) return;
+    const typing = (explicitTools || !slashCommand.test(msg.content)) && (msg.chatType === 'p2p' || direct);
     // SDK 0.6.0 releases its delivery lock even when the handler throws.
     // Retain this exact authorized input through bounded local storage retries.
     for (const pause of [0, 75, 250, 750]) {
@@ -135,14 +149,17 @@ export class OrcaImDispatcher {
         const stage = checkedDm && typing;
         const live = stage && this.dmLiveCardEnabled();
         const reactions = stage && this.dmFinalCardEnabled();
-        const toolTrial = live && reactions && this.opts.dmLiveThought?.() === true && this.opts.toolTrialOwner?.(source)
+        const toolTrial = live && reactions && this.toolSourceAllowed(source)
           ? approvedOrcaToolTrial(this.opts.ledger.filePath, source, this.opts.session, msg.content, this.opts.toolTrialProfile?.()) : undefined;
+        if (!toolTrial && executionTrialFromText(msg.content.trim()) || toolProfile && !this.toolSourceAllowed(source)) return;
         const input = { source, scopeId, inboundText: msg.content, orcaSessionId: this.target,
           ...(toolTrial && { toolTrial }),
+          ...(toolProfile && { toolRequest: toolProfile }),
           ...(live && { dmLiveCard: true as const }),
           ...(reactions ? { dmFinalCard: true as const } : typing && !live ? { typing: true as const } : {}) };
         const { record, duplicate } = await this.opts.ledger.recordInbound(input, checkedDm ? latest => this.opts.allowed(latest) &&
-          (!toolTrial || toolTrial.profile === this.opts.toolTrialProfile?.()) : undefined);
+          (!(toolTrial || toolProfile) || (toolTrial?.profile ?? toolProfile) === this.opts.toolTrialProfile?.() &&
+            this.toolSourceAllowed(latest)) : undefined);
         if (!duplicate && record.dmLiveCard) this.liveCards.schedule(record.key);
         if (!duplicate && (record.typing || record.dmDisplay)) this.typing.wake(record.key);
         this.enqueue(record);
@@ -171,13 +188,46 @@ export class OrcaImDispatcher {
 
   private readonly allowedStop = (source: OrcaLedgerSource) => this.opts.allowedStop?.(source) === true;
 
-  private async receiveStop(source: OrcaLedgerSource, scopeId: string, replyTarget?: string) {
+  async cardAction(evt: CardActionEvent) {
+    if (this.stopSignal.signal.aborted || evt.action.tag !== 'button' || !isRecord(evt.raw) || evt.raw.app_id !== this.opts.appId) return;
+    const action = readOrcaCardAction(evt.action.value);
+    if (!action) return;
+    const toast = (content: string) => ({ toast: { type: 'info', content } });
+    const current = (record: OrcaLedgerRecord) => !this.stopSignal.signal.aborted && this.executionEligible(record) &&
+      record.appId === this.opts.appId && record.orcaSessionId === this.target && hasOrcaDmSource(record.source) &&
+      record.source.chatId === evt.chatId && record.source.original?.senderOpenId === evt.operator.openId &&
+      record.dmLiveCard?.replyId === evt.messageId && !!record.dmLiveCard.cardId && this.opts.allowed(record.source) &&
+      action.token === orcaCardToken(record.dispatchToken, record.appId, record.sourceMessageId);
+    const run = async () => {
+      const record = await this.opts.ledger.findLiveCard(this.opts.appId, evt.messageId);
+      if (!record || !current(record)) return toast('当前无法操作这张卡片。');
+      if ('view' in action) return await this.liveCards.showView(record, action.view, current, undefined, action)
+        ? undefined : toast('执行记录正在刷新，请稍后再试。');
+      if (!this.allowedStop(record.source)) return toast('当前无法操作这张卡片。');
+      if (record.sentReply) return toast(stopNotices.already_sent);
+      const messageId = 'orca_card_stop_' + createHash('sha256').update(record.key).digest('hex');
+      const source = { ...record.source, messageId, replyToMessageId: messageId };
+      const command = await this.receiveStop(source, record.scopeId, record.sourceMessageId,
+        { replyId: evt.messageId, token: action.token, allowed: current });
+      return command ? toast('已记录停答请求。') : toast('卡片状态已变化，请查看原回复。');
+    };
+    // The SDK callback has a three-second window. Durable stop and ordered
+    // card writes continue independently after the callback deadline.
+    const controller = new AbortController();
+    try {
+      return await Promise.race([run().catch(() => toast('当前无法确认卡片操作。')),
+        delay(1_500, undefined, { signal: controller.signal, ref: false })]);
+    } finally { controller.abort(); }
+  }
+
+  private async receiveStop(source: OrcaLedgerSource, scopeId: string, replyTarget?: string,
+    card?: Parameters<OrcaMessageLedger['recordStop']>[3]) {
     for (const pause of [0, 75, 250, 750]) {
       if (pause) await delay(pause);
       try {
         const command = await this.opts.ledger.recordStop({
           source, scopeId, inboundText: '/stop', orcaSessionId: this.target,
-        }, replyTarget, this.allowedStop);
+        }, replyTarget, this.allowedStop, card);
         if (!command?.stopCommand) return;
         if (command.stopCommand.targetKey) {
           this.liveCards.endThought(command.stopCommand.targetKey, false);
@@ -189,7 +239,7 @@ export class OrcaImDispatcher {
         }
         if (!command.stopCommand.ack) this.acks.add(command.key);
         this.wakeAcks();
-        return;
+        return command;
       } catch (err) {
         if (!(err instanceof Error) || !['orca_ledger_storage', 'orca_ledger_busy'].includes(err.message)) throw err;
       }
@@ -275,7 +325,7 @@ export class OrcaImDispatcher {
     this.keys.clear();
     // The accepted request owns the transcript boundary. Resume it before
     // allowing even a previously received message to extend that transcript.
-    for (let record of records.filter(r => r.accepted && (!r.toolTrial || this.ownsToolTrial(r)))) {
+    for (let record of records.filter(r => r.accepted && (!(orcaRecordTrial(r) || r.toolRequest) || this.ownsToolRequest(r)))) {
       if (record.accepted && record.stoppedTerminal && isBodylessTerminalProof(record.accepted, record.stoppedTerminal)) {
         const upgraded = await this.opts.ledger.recordBodylessTerminal(record.key, record.revision, record.stoppedTerminal);
         if (upgraded.applied) record = upgraded.record;
@@ -351,8 +401,11 @@ export class OrcaImDispatcher {
           const target = targetKey ? await this.opts.ledger.get(targetKey) : undefined;
           if (!this.stopSignal.signal.aborted && this.allowedStop(record.source) &&
               (!targetKey || target && this.allowedStop(target.source))) {
-            receipt = await replyToOrcaSource(this.opts.channel, record.source, stopNotices[notice], record.dispatchToken)
+            if (!record.stopCommand?.cardReply || target && this.executionEligible(target)) {
+              receipt = await replyToOrcaSource(this.opts.channel, record.stopCommand?.cardReply ? target!.source : record.source,
+                stopNotices[notice], record.dispatchToken)
               .catch(() => undefined);
+            }
           }
           // Once claimed, a lost receipt or a crash can never emit this ack again.
           await this.opts.ledger.finishStopAck(key, receipt);
@@ -471,7 +524,7 @@ export class OrcaImDispatcher {
 
   private async process(record: OrcaLedgerRecord, mayObserve = true): Promise<'defer' | void> {
     const { ledger } = this.opts;
-    if (record.toolTrial && !this.ownsToolTrial(record)) return;
+    if ((orcaRecordTrial(record) || record.toolRequest) && !this.ownsToolRequest(record)) return;
     if (record.stopHomeSettled) return;
     if (stoppedBeforeAdmission(record) && record.prepared) {
       const released = await releaseUnstartedOrcaHome(record.prepared);
@@ -533,7 +586,7 @@ export class OrcaImDispatcher {
       case 'received':
       case 'send_accepted': {
         if (record.status === 'received' && Math.max(record.nextRetryAt ?? 0, this.retries.get(record.key)?.at ?? 0) > Date.now()) return 'defer';
-        if (record.status === 'received' && slashCommand.test(record.inboundText)) {
+        if (record.status === 'received' && !record.toolRequest && slashCommand.test(record.inboundText)) {
           // A command cannot control this Home. One winner may return a
           // static notice; redelivery must never execute it or repeat it.
           const denied = await ledger.recordRunOutcome(record.key, record.revision,
@@ -672,16 +725,22 @@ export class OrcaImDispatcher {
     const { agent, ledger } = this.opts;
     const { key, dispatchToken } = initial;
     const signal = this.stopSignal.signal;
-    if (signal.aborted || initial.toolTrial && !this.ownsToolTrial(initial)) return;
-    const toolTrial = initial.toolTrial;
+    const toolTrial = orcaRecordTrial(initial);
+    const toolRequest = initial.toolRequest;
+    if (signal.aborted || (toolTrial || toolRequest) && !this.ownsToolRequest(initial)) return;
     const toolTrialId = toolTrial?.id;
+    const toolTrialNative = initial.executionTrial;
+    const toolOptIn = toolRequest && true as const;
+    const toolRequestAllowed = (source: OrcaLedgerSource) => toolRequest?.profile === this.opts.toolTrialProfile?.() && this.toolSourceAllowed(source);
     const trialStillAuthorized = (source = initial.source) => {
-      if (!toolTrial || !this.opts.toolTrialOwner?.(source) || !this.mayAdmit(source) || !this.dmLiveCardEnabled() || !this.dmFinalCardEnabled() ||
-          this.opts.dmLiveThought?.() !== true) return;
+      if (!toolTrial || !this.toolSourceAllowed(source)) return;
       const grant = approvedOrcaToolTrial(ledger.filePath, source, this.opts.session, initial.inboundText, this.opts.toolTrialProfile?.());
-      if (grant?.id === toolTrial.id && grant.grantSha256 === toolTrial.grantSha256 && grant.profile === toolTrial.profile) return grant;
+      if (grant?.id === toolTrial.id && grant.grantSha256 === toolTrial.grantSha256 && grant.profile === toolTrial.profile &&
+          (!toolTrialNative || isExecutionTrialGrant(grant) && grant.nativeTool === toolTrialNative.nativeTool &&
+            grant.nativeDocId === toolTrialNative.nativeDocId)) return grant;
     };
-    if (toolTrial && !initial.accepted && (toolTrial.claimed || !trialStillAuthorized())) {
+    if (!initial.accepted && (toolTrial && (toolTrial.claimed || !trialStillAuthorized()) ||
+        toolRequest && (toolRequest.claimed || !toolRequestAllowed(initial.source)))) {
       await ledger.recordRunOutcome(key, initial.revision, { kind: 'terminal', phase: 'send', reasonCode: 'authorization_denied' });
       return;
     }
@@ -745,9 +804,11 @@ export class OrcaImDispatcher {
     let terminal: Extract<AgentEvent, { type: 'done' | 'error' }> | undefined;
     const run = agent.run({
       runId: dispatchToken, prompt: record.inboundText, signal,
-      orcaCheckpoint: record.accepted ? { mode: 'resume', dispatchToken, accepted: record.accepted, toolTrialId, onWaitDisplay, onVerified, onTerminal,
+      orcaCheckpoint: record.accepted ? { mode: 'resume', dispatchToken, accepted: record.accepted, toolTrialId, toolTrialNative,
+        toolOptIn, onWaitDisplay, onVerified, onTerminal,
         onAnswerUnverifiable, onBodylessTerminal } : {
-        mode: 'new', dispatchToken, toolTrialId, onWaitDisplay, onVerified, onTerminal, onAnswerUnverifiable, onBodylessTerminal,
+        mode: 'new', dispatchToken, toolTrialId, toolTrialNative, toolOptIn, onWaitDisplay, onVerified, onTerminal,
+        onAnswerUnverifiable, onBodylessTerminal,
         beforeSend: async (prepared) => {
           if (signal.aborted || record.status !== 'received') throw new Error('orca-send-unavailable');
           const claimed = await ledger.prepareSend(key, prepared, true, this.opts.toolTrialProfile);
@@ -761,15 +822,17 @@ export class OrcaImDispatcher {
         },
         claimSend: async (nonce) => {
           const grant = toolTrial ? trialStillAuthorized() : undefined;
-          if (toolTrial && (signal.aborted || !grant || !this.mayAdmit(record.source))) throw new Error('orca-trial-unavailable');
+          if ((toolTrial || toolRequest) && (signal.aborted || (toolTrial ? !grant : !toolRequestAllowed(record.source)))) {
+            throw new Error('orca-tools-unavailable');
+          }
           record = await ledger.claimSend(key, nonce, grant, this.opts.toolTrialProfile);
           if (record.stopRequestedBy || record.sendGate !== 'started' || !this.mayAdmit(record.source) ||
-              toolTrial && !this.opts.toolTrialOwner?.(record.source)) {
+              (toolTrial || toolRequest) && !this.toolSourceAllowed(record.source)) {
             throw new Error('orca-send-unavailable');
           }
         },
-        startToolTrialSend: toolTrial && ((nonce, start) => ledger.startToolTrialSend(key, nonce, toolTrial, latest => {
-          if (signal.aborted || !trialStillAuthorized(latest.source)) return;
+        startToolTrialSend: (toolTrial || toolRequest) && ((nonce, start) => ledger.startToolTrialSend(key, nonce, toolTrial, latest => {
+          if (signal.aborted || (toolTrial ? !trialStillAuthorized(latest.source) : !toolRequestAllowed(latest.source))) return;
           return start();
         })),
         onNotAdmitted: async () => {

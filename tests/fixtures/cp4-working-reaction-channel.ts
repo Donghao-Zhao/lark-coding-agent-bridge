@@ -258,5 +258,10 @@ export function offlineChannel(opts: LarkChannelOptions, service: FeishuService)
     await vi.waitFor(() => expect(deliveries.get(id)?.[index], 'SDK delivery of ' + id).toBeDefined());
     await deliveries.get(id)![index];
   }
-  return { channel, inject, setMessageTransform: (transform: typeof transformMessage) => { transformMessage = transform; } };
+  function injectCard(messageId: string, chatId: string, operatorOpenId: string, value: unknown, eventAppId = appId) {
+    const header = { event_type: 'card.action.trigger', event_id: 'ev_' + randomUUID(), app_id: eventAppId };
+    return dispatcher.invoke({ schema: '2.0', header, event: { context: { open_message_id: messageId, open_chat_id: chatId },
+      operator: { open_id: operatorOpenId }, action: { tag: 'button', value } } }, { needCheck: false });
+  }
+  return { channel, inject, injectCard, setMessageTransform: (transform: typeof transformMessage) => { transformMessage = transform; } };
 }

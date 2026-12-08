@@ -1,24 +1,26 @@
 import type { OrcaPrepared } from './checkpoint';
 import { isRequestId } from './send';
-import { toolTrialCommand, toolTrialIdFromText } from './tool-trial';
+import { executionTrialCommands, executionTrialFromText, orcaToolQuestion, toolTrialCommand, toolTrialFixture, toolTrialIdFromText,
+  validTrialNative, type OrcaTrialNative } from './tool-trial';
 
 export const readLimit = 100;
 // Reserve the whole suffix before sending so a count-limited read can retain
 // every baseline entry. Only the one-tool trial expects a third entry.
-export const orcaBaselineReadLimit = (toolTrial: boolean) => readLimit - (toolTrial ? 3 : 2);
+export const orcaBaselineReadLimit = (toolTrial: boolean, executionCalls = 0) =>
+  readLimit - (executionCalls ? 2 + 2 * executionCalls : toolTrial ? 3 : 2);
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 type Entry = Record<string, unknown>;
 
-const toolNamePattern = /^[a-z][a-z0-9_-]{0,31}$/u;
-const maxToolEntries = 24;
+const toolNamePattern = /^[a-z][a-z0-9_-]{0,47}(?:\/[a-z][a-z0-9_-]{0,47})?$/iu;
+export const maxToolEntries = 24;
 const maxDistinctTools = 8;
 const maxToolSummaryLength = 512;
 
-export function validCompletedTool(value: unknown): value is Entry & { kind: 'tool'; name: string; state: 'completed' } {
+export function validCompletedTool(value: unknown, allowShortened = false, allowFailed = false): value is Entry & { kind: 'tool'; name: string } {
   return isRecord(value) && value.kind === 'tool' && typeof value.name === 'string' &&
-    value.name.length <= 32 && toolNamePattern.test(value.name) && value.state === 'completed' &&
-    Object.keys(value).length === 3 && Object.keys(value).every(key => ['kind', 'name', 'state'].includes(key));
+    toolNamePattern.test(value.name) && (value.state === 'completed' || allowFailed && value.state === 'failed') &&
+    Object.keys(value).every(key => ['kind', 'name', 'state'].includes(key) || allowShortened && key === 'shortened' && value.shortened === true);
 }
 
 export function validEntry(value: unknown): value is Entry {
@@ -47,7 +49,7 @@ function escapeMarkdownToolName(name: string) {
 
 export function toolSummary(entries: readonly unknown[]): string | undefined {
   if (!entries.length) return;
-  if (entries.length > maxToolEntries || !entries.every(validCompletedTool)) {
+  if (entries.length > maxToolEntries || !entries.every(entry => validCompletedTool(entry))) {
     throw new Error('Orca tool interval is invalid or exceeds its safe summary bound.');
   }
   const counts = new Map<string, number>();
@@ -77,7 +79,32 @@ function framePrefix(nonce: string, trial?: string) {
   ].join('\n');
 }
 
-export function frame(text: string, nonce: string, trial?: string) {
+export function frame(text: string, nonce: string, trial?: string, native?: OrcaTrialNative, toolOptIn?: true) {
+  if (toolOptIn) {
+    const question = orcaToolQuestion(text);
+    if (!question || trial || native) throw new Error('Invalid Orca tool request.');
+    return framePrefix(nonce) + 'The owner explicitly enabled the existing Home tools for this request. ' +
+      'This is an exception to the default no-tool instruction. Follow the current tool permissions and approvals.\n' + question + questionEnd;
+  }
+  if (native) {
+    const { nativeTool, nativeDocId } = native;
+    const execution = executionTrialFromText(text);
+    if (!execution || execution.id !== trial || !validTrialNative(nativeTool, nativeDocId)) throw new Error('Invalid Orca execution sample.');
+    const nativeCall = nativeTool === 'Read' ? `Call the native Read tool once on ${toolTrialFixture(execution.id)}.` :
+      nativeTool === 'feishu-cn/fetch_doc' ? `Call the native Feishu MCP fetch_doc once with doc_id ${nativeDocId}, limit 200, need_url false and skip_task_detail true.` :
+        `Call the native ${nativeTool} tool once with empty arguments.`;
+    // Keep the original envelope grammar readable by the rollback version.
+    // The only exception to the default text is inside this fixed question.
+    return framePrefix(nonce) + [text, `Authorized execution sample (${nativeTool}).`,
+      'The explicitly authorized sample below is the exception to the default no-tool instruction. Use current tool approvals and do not bypass them.',
+      'Use each of these commands once, in its own foreground shell call, in order:',
+      ...executionTrialCommands(execution.id, execution.long),
+      'Wait for each call (yield_time_ms at least 15000 if available) and do not combine commands or send commentary.',
+      nativeCall + ' Do not substitute a command for this tool.',
+      'Use only the tools and commands above. After all calls succeed, reply with ACK- followed by the question marker on the first line of this question.',
+      'Keep the result and paths out of the final reply.',
+    ].join('\n') + questionEnd;
+  }
   if (trial && trial !== toolTrialIdFromText(text)) throw new Error('Invalid Orca trial marker.');
   return framePrefix(nonce, trial) + text + questionEnd;
 }

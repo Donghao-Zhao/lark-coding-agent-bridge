@@ -7,7 +7,9 @@ import { OrcaSendNotAdmitted, isRequestId, sendOrcaText, validChatReceipt, valid
 import { acquireOrcaHome, recoverStoppedOrcaTerminal } from './home-lock';
 import { hasOwnSuccessfulTurn, isBodylessTerminalProof, OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
   type OrcaTerminal, type OrcaWaitDisplay } from './checkpoint';
-import { frame, isRecord, orcaBaselineReadLimit, readLimit, toolSummary, validPrepared, validEntry, validCompletedTool } from './prepared';
+import { frame, isRecord, maxToolEntries, orcaBaselineReadLimit, readLimit, toolSummary, validPrepared, validEntry, validCompletedTool } from './prepared';
+import { executionTrialCommands, executionTrialFromText, orcaToolQuestion, trialNativeToolMatches, validTrialNative,
+  type OrcaTrialNative } from './tool-trial';
 
 const localTarget = ['--environment=local', '--json'];
 const ordinaryWaitSeconds = 12;
@@ -163,18 +165,28 @@ function completeMessage(entry: Entry | undefined, role: string): entry is Entry
 
 function verifiedAnswer(
   before: OrcaPrepared['baseline'], after: Awaited<ReturnType<typeof readChat>>,
-  prompt: string, start: string, end: string, trialText?: string,
+  prompt: string, start: string, end: string, trialText?: string, trialNative?: OrcaTrialNative, toolOptIn?: true,
 ) {
-  const prefix = after.entries.slice(0, before.entries.length);
-  const suffix = after.entries.slice(before.entries.length);
+  const toolRequest = !!trialNative || !!toolOptIn;
+  const placements = toolRequest ? after.entries.flatMap((entry, index) => completeMessage(entry, 'user') && entry.text === prompt ? [index] : []) : [];
+  const boundary = toolRequest && placements.length === 1 ? placements[0]! : before.entries.length;
+  const older = boundary - before.entries.length;
+  const prefix = after.entries.slice(older, boundary);
+  const suffix = after.entries.slice(boundary);
   const user = suffix[0];
   const assistant = suffix.at(-1);
-  const tools = suffix.slice(1, -1);
+  const interior = suffix.slice(1, -1);
+  const approvals = toolRequest ? interior.filter(entry => entry.kind === 'approval' && entry.pending === false &&
+    typeof entry.text === 'string' && Object.keys(entry).every(key => ['kind', 'pending', 'text'].includes(key))) : [];
+  const tools = interior.filter(entry => !approvals.includes(entry));
   // Both reads end at newest. With an omitted prefix, require the ENTIRE baseline to survive.
   // A new byte limit that evicts even one old entry fails closed.
-  if (!isDeepStrictEqual(before.entries, prefix) || before.limited !== after.limited ||
+  const shortenedTool = toolRequest && !before.limited && after.limited && tools.some(entry => entry.shortened === true);
+  if (toolRequest && (placements.length !== 1 || older < 0 || older > 0 && !before.limited ||
+      tools.length > maxToolEntries || approvals.length > maxToolEntries) ||
+      !isDeepStrictEqual(before.entries, prefix) || before.limited !== after.limited && !shortenedTool ||
       suffix.length < 2 || !completeMessage(user, 'user') || user.text !== prompt ||
-      !tools.every(validCompletedTool) || !completeMessage(assistant, 'assistant')) {
+      !tools.every(entry => validCompletedTool(entry, toolRequest, !!toolOptIn)) || !completeMessage(assistant, 'assistant')) {
     throw new Error('Orca read window changed or lost the exact user and complete final answer.');
   }
   const reply = assistant.text;
@@ -183,15 +195,27 @@ function verifiedAnswer(
   const answer = reply.slice(start.length + 1, -(end.length + 1));
   if (answer.trim().length === 0) throw new Error('Orca reply frame contains no answer.');
   if (/\[\/?bridge-reply\b/i.test(answer)) throw new Error('Multiple or nested Orca reply frames.');
+  if (trialText && trialNative) {
+    const mode = executionTrialFromText(trialText);
+    const calls = mode && executionTrialCommands(mode.id, mode.long).length;
+    const matches = tools.filter(entry => trialNativeToolMatches(trialNative.nativeTool, entry.name));
+    if (!calls || answer !== 'ACK-' + trialText || tools.length !== calls + 1 || approvals.length > tools.length || matches.length !== 1 ||
+        tools.some(entry => entry !== matches[0] && !/^(?:shell|bash|exec_command|read|list|search)$/iu.test(entry.name))) {
+      throw new Error('The Orca execution sample did not verify its complete command and tool interval.');
+    }
+    return answer;
+  }
   if (trialText && (answer !== 'ACK-' + trialText || tools.length !== 1 ||
       (tools[0]?.name !== 'read' && tools[0]?.name !== 'shell'))) throw new Error('The Orca trial did not produce its exact read-only sample result.');
+  if (toolOptIn) return answer;
   const summary = toolSummary(tools);
   return summary ? answer + '\n\n' + summary : answer;
 }
 
-function validateResume(a: OrcaAccepted, token: string, session: string, id: string, text: string, trial?: string) {
+function validateResume(a: OrcaAccepted, token: string, session: string, id: string, text: string, trial?: string,
+  trialNative?: OrcaTrialNative, toolOptIn?: true) {
   if (!validPrepared(a) || a.dispatchToken !== token || a.session !== session ||
-      a.orcaSessionId !== id || !isRequestId(a.requestId) || a.prompt !== frame(text, a.nonce, trial) ||
+      a.orcaSessionId !== id || !isRequestId(a.requestId) || a.prompt !== frame(text, a.nonce, trial, trialNative, toolOptIn) ||
       (a.delivery !== 'admitted_submitted' && a.delivery !== 'admitted_queued') ||
       (a.chat !== undefined && !validChatReceipt(a.chat, a.prompt))) {
     throw new OrcaAskError('Incomplete or contradictory Orca acceptance evidence.', 'reconcile');
@@ -203,19 +227,29 @@ export async function askOrcaText(
   checkpoint?: OrcaRunCheckpoint, signal?: AbortSignal,
 ) {
   const id = validateOrcaText(session, text);
+  const nativeTool = checkpoint?.toolTrialNative;
+  const toolOptIn = checkpoint?.toolOptIn;
+  if (toolOptIn !== undefined && (toolOptIn !== true || !orcaToolQuestion(text) || checkpoint?.toolTrialId || nativeTool)) {
+    throw new Error('Invalid Orca tool request checkpoint.');
+  }
+  const execution = nativeTool ? executionTrialFromText(text) : undefined;
+  if (nativeTool !== undefined && (!validTrialNative(nativeTool.nativeTool, nativeTool.nativeDocId) || !execution || execution.id !== checkpoint?.toolTrialId)) {
+    throw new Error('Invalid Orca execution sample checkpoint.');
+  }
+  const executionCalls = execution ? executionTrialCommands(execution.id, execution.long).length + 1 : toolOptIn ? maxToolEntries : 0;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
     throw new Error('Expected a positive Orca ask timeout in milliseconds (at most 2147483647).');
   }
   if (checkpoint !== undefined && (!checkpoint || typeof checkpoint.dispatchToken !== 'string' ||
       !checkpoint.dispatchToken.trim() || typeof checkpoint.onVerified !== 'function' || (checkpoint.mode !== 'resume' && !(checkpoint.mode === 'new' &&
       typeof checkpoint.beforeSend === 'function' && typeof checkpoint.onAccepted === 'function' &&
-      (checkpoint.toolTrialId === undefined || typeof checkpoint.claimSend === 'function' &&
+      (checkpoint.toolTrialId === undefined && !toolOptIn || typeof checkpoint.claimSend === 'function' &&
         typeof checkpoint.startToolTrialSend === 'function'))))) {
     throw new OrcaAskError('Invalid Orca checkpoint context.', 'reconcile');
   }
   const deadline = performance.now() + timeoutMs;
   const resumed = checkpoint?.mode === 'resume' ? structuredClone(checkpoint.accepted) : undefined;
-  if (checkpoint?.mode === 'resume') validateResume(resumed!, checkpoint.dispatchToken, session, id, text, checkpoint.toolTrialId);
+  if (checkpoint?.mode === 'resume') validateResume(resumed!, checkpoint.dispatchToken, session, id, text, checkpoint.toolTrialId, nativeTool, toolOptIn);
   const nonce = resumed?.nonce ?? randomUUID();
   if (signal?.aborted) throw new OrcaAskError('Local Orca run stopped.', resumed ? 'resume_wait' : 'not_sent', 'interrupted');
   const lock = await acquireOrcaHome(id, nonce, resumed, checkpoint?.mode === 'new' && !!checkpoint.claimSend);
@@ -276,12 +310,12 @@ export async function askOrcaText(
   }
   try {
     if (!accepted) {
-      const before = await readChat(session, id, orcaBaselineReadLimit(checkpoint?.toolTrialId !== undefined), remaining(deadline), signal);
+      const before = await readChat(session, id, orcaBaselineReadLimit(checkpoint?.toolTrialId !== undefined, executionCalls), remaining(deadline), signal);
       if (text.includes(nonce) || JSON.stringify(before.entries).includes(nonce)) {
         throw new Error('Orca reply marker already present before send.');
       }
       const prepared: OrcaPrepared = { version: 1, dispatchToken: checkpoint?.dispatchToken ?? nonce,
-        session, nonce, prompt: frame(text, nonce, checkpoint?.toolTrialId), runtimeId: before.runtimeId,
+        session, nonce, prompt: frame(text, nonce, checkpoint?.toolTrialId, nativeTool, toolOptIn), runtimeId: before.runtimeId,
         baseline: { entries: before.entries, limited: before.limited } };
       if (checkpoint?.mode === 'new') {
         try { await checkpoint.beforeSend(structuredClone(prepared)); }
@@ -306,7 +340,7 @@ export async function askOrcaText(
         void pending.catch(() => {});
         return { pending };
       };
-      const sending = checkpoint?.mode === 'new' && checkpoint.toolTrialId !== undefined
+      const sending = checkpoint?.mode === 'new' && (checkpoint.toolTrialId !== undefined || toolOptIn)
         ? await checkpoint.startToolTrialSend!(nonce, start) : start();
       if (!sending) throw new Error('Orca trial authorization ended before the send.');
       const { receipt } = await sending.pending;
@@ -339,7 +373,7 @@ export async function askOrcaText(
       try {
         const after = await readChat(session, id, readLimit, remaining(deadline), signal, accepted.runtimeId);
         answer = verifiedAnswer(accepted.baseline, after, accepted.prompt, '[bridge-reply ' + nonce + ']',
-          '[/bridge-reply ' + nonce + ']', checkpoint?.toolTrialId ? text : undefined);
+          '[/bridge-reply ' + nonce + ']', checkpoint?.toolTrialId ? text : undefined, nativeTool, toolOptIn);
         verificationError = undefined;
         break;
       } catch (err) {
