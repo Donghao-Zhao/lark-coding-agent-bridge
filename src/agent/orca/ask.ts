@@ -10,6 +10,9 @@ import { hasOwnSuccessfulTurn, isBodylessTerminalProof, OrcaAskError, type OrcaA
 import { frame, isRecord, readLimit, toolSummary, validPrepared, validEntry, validCompletedTool } from './prepared';
 
 const localTarget = ['--environment=local', '--json'];
+const ordinaryWaitSeconds = 12;
+const firstRunningSampleSeconds = 1;
+const runningRefreshSeconds = 3;
 
 async function observe(args: string[], timeoutMs: number, signal?: AbortSignal) {
   return new Promise<{ code: number; runtimeId: string; result: Record<string, unknown> }>((resolve, reject) => {
@@ -78,7 +81,10 @@ async function waitForTerminal(
   try {
     for (;;) {
       const budget = remaining(deadline);
-      const seconds = Math.min(12, Math.ceil(budget / 1000));
+      // The CLI only reports a nonterminal stage when the wait slice expires.
+      // Sample promptly until this request is observed running, then use
+      // fewer calls while still checking for human blocking and termination.
+      const seconds = Math.min(waitSliceSeconds(!!onDisplay, previousDisplay), Math.ceil(budget / 1000));
       const wait = await observe(['wait', requestId, `--timeout=${seconds}`], Math.min(budget, seconds * 1000 + 10_000), signal);
       const r = wait.result;
       if (wait.runtimeId !== runtimeId || r.orcaSessionId !== id || r.requestId !== requestId) {
@@ -115,6 +121,11 @@ async function waitForTerminal(
     display('unavailable');
     throw error;
   }
+}
+
+function waitSliceSeconds(display: boolean, last: OrcaWaitDisplay['state'] | undefined): number {
+  if (!display) return ordinaryWaitSeconds;
+  return last === 'running' ? runningRefreshSeconds : firstRunningSampleSeconds;
 }
 
 function completeMessage(entry: Entry | undefined, role: string): entry is Entry & { text: string } {

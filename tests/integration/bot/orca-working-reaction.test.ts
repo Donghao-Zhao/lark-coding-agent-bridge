@@ -52,7 +52,8 @@ function marker(name: string) { return join(tmp.profile, name); }
 function hold(name: string) { return writeFile(marker(name), ''); }
 function release(name: string) { return rm(marker(name), { force: true }); }
 function calls() {
-  return readLines<{ verb: string; timedOut?: boolean; invalid?: boolean; prompt?: string; session?: string; requestId?: string }>(marker('calls.jsonl'));
+  return readLines<{ verb: string; timedOut?: boolean; invalid?: boolean; prompt?: string; session?: string; requestId?: string;
+    stage?: string; timeoutSeconds?: number; sourceClockMs?: number }>(marker('calls.jsonl'));
 }
 function row(id: string) { return ledger.get(orcaLedgerKey(appId, id)); }
 function scenario(name: string) { vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', name); }
@@ -183,6 +184,11 @@ describe('Orca DM final card', () => {
     await release('hold-wait');
     await vi.waitFor(() => expect(waitCalls(accepted.requestId)).toHaveLength(n + 1), poll);
   };
+
+  const timedWindow = (completedAt: number, holdAt: string[] = []) => {
+    scenario('display_window');
+    return writeFile(marker('display-window.json'), JSON.stringify({ submittedAt: 1_500, runningAt: 2_500, completedAt, holdAt }));
+  };
   const replyRequest = (id: string) => service.events('reply', id).map(e => e.request!);
   const settled = (id: string) => vi.waitFor(async () => {
     const r = (await row(id))!;
@@ -267,6 +273,55 @@ describe('Orca DM final card', () => {
       expect(final.sentReply?.feishuMessageId).toBe('om_out_' + id);
     }
   }, 15_000); // Multiple real CLI children and both reaction cleanup scans run in this test.
+
+  it('samples the medium run inside the old 12 second blind window without upgrading queued messages', async () => {
+    const a = 'om_window_a', b = 'om_window_b';
+    await timedWindow(8_500, ['queued', 'turn_running']);
+    const h = await stageOpen();
+    expectedAdds.push([a, 'OneSecond'], [a, 'Typing'], [b, 'OneSecond']);
+    await hold('hold-read');
+    await h.inject(message(a));
+    await vi.waitFor(() => expect(marks(a)).toEqual(['OneSecond']), poll);
+    await release('hold-read');
+    await vi.waitFor(() => expect(calls().filter(c => c.verb === 'wait').map(c => c.stage)).toEqual(['queued']), poll);
+    const aRequest = (await row(a))!.accepted!.requestId;
+    await h.inject(message(b, { text: 'tokB' }));
+    await vi.waitFor(() => expect(marks(b)).toEqual(['OneSecond']), poll);
+    expect((await row(b))?.status).toBe('received');
+    expect((await row(a))?.typing).toBeUndefined();
+    await release('hold-wait-tokA');
+    await vi.waitFor(() => expect(marks(a)).toEqual(['Typing']), poll);
+    expect(count('reply', a)).toBe(0);
+    expect(marks(b)).toEqual(['OneSecond']);
+    expect((await row(b))?.accepted).toBeUndefined();
+    await timedWindow(8_500);
+    await release('hold-wait-tokA');
+    await vi.waitFor(async () => expect((await row(b))?.status).toBe('outbound_sent'), poll);
+    const waits = calls().filter(c => c.verb === 'wait' && c.requestId === aRequest);
+    expect(waits.map(c => [c.timeoutSeconds, c.stage ?? 'done', c.sourceClockMs])).toEqual([
+      [1, 'queued', 1000], [1, 'submitted', 2000], [1, 'turn_running', 3000], [3, 'turn_running', 6000], [3, 'done', 8500],
+    ]);
+    for (const id of [a, b]) expect(replyRequest(id)[0]?.data.msg_type).toBe('interactive');
+    await Promise.all([settled(a), settled(b)]);
+    checkBodies(a, b); checkSends('tokA', 'tokB');
+  });
+
+  it.each([true, false])('short turn uses one terminal wait and the expected final reply with display=%s', async display => {
+    const id = 'om_wait_window_short';
+    await timedWindow(450);
+    const h = await open(15_000, [allowed], [listed], false, display);
+    await hold('hold-read');
+    expectedAdds.push([id, display ? 'OneSecond' : 'Typing']);
+    await h.inject(message(id));
+    await vi.waitFor(() => expect(count('add-receipt', id)).toBe(1), poll);
+    await release('hold-read');
+    await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+    expect(calls().filter(c => c.verb === 'wait')).toEqual([
+      expect.objectContaining({ timeoutSeconds: display ? 1 : 12, timedOut: false, sourceClockMs: 450 }),
+    ]);
+    expect(replyRequest(id).map(r => r.data.msg_type)).toEqual([display ? 'interactive' : 'post']);
+    checkBodies(id); checkSends('tokA');
+  });
 
   it('requires raw App, human sender, chat and message identity even on an enabled non-strict profile', async () => {
     const h = await open(15_000, [allowed], null, false, true);

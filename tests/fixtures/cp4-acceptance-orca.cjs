@@ -72,9 +72,24 @@ async function main() {
     const { prompt } = receipt;
     const previousWaits = fs.readFileSync(file('calls.jsonl'), 'utf8').trimEnd().split('\n')
       .map(line => JSON.parse(line)).filter(call => call.verb === 'wait' && call.requestId === requestId);
+    if (scenario === 'display_window' && prompt.includes('tokA')) {
+      // Advance the synthetic host clock by each requested wait slice. The
+      // stage at its deadline is the only intermediate RPC result.
+      const window = read('display-window.json');
+      const startedAt = previousWaits.at(-1)?.sourceClockMs ?? 0;
+      const timeoutSeconds = Number(flag('timeout'));
+      const until = startedAt + timeoutSeconds * 1000;
+      if (until < window.completedAt) {
+        const stage = until < window.submittedAt ? 'queued' : until < window.runningAt ? 'submitted' : 'turn_running';
+        record({ requestId, timedOut: true, stage, timeoutSeconds, sourceClockMs: until });
+        if (window.holdAt.includes(stage)) fs.writeFileSync(file('hold-wait-tokA'), '');
+        return ok({ requestId, orcaSessionId, status: 'timed_out', stage }, 2);
+      }
+      record({ requestId, timedOut: false, timeoutSeconds, sourceClockMs: window.completedAt });
+    }
     const timedOut = (scenario === 'timeout_twice' && previousWaits.length < 2)
       || (scenario === 'timeout_until_resume' && !fs.existsSync(file('resume')));
-    record({ requestId, timedOut });
+    if (!recorded) record({ requestId, timedOut });
     if (settings.waitDelayMs) await delay(settings.waitDelayMs);
     if (timedOut) return ok({ requestId, orcaSessionId, status: 'timed_out', stage: 'turn_running' }, 2);
     const entries = read('history.json');
