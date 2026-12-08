@@ -233,7 +233,7 @@ describe('Orca DM final card', () => {
       ]);
       expect(final.sentReply?.feishuMessageId).toBe('om_out_' + id);
     }
-  });
+  }, 15_000); // Multiple real CLI children and both reaction cleanup scans run in this test.
 
   it('cleans a late OneSecond add after the fast answer and never asks for Typing', async () => {
     const id = 'om_fast_card';
