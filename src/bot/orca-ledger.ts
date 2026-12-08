@@ -431,7 +431,7 @@ function validLiveCard(r: OrcaLedgerRecord, live: OrcaLiveCardState): boolean {
   const valid = (p: LiveCardPayload) => !!p && uuid(p.uuid) && p.uuid !== r.dispatchToken &&
     typeof p.content === 'string' && p.content === renderLiveCard(p.frame, text);
   if (!live || !hasOrcaDmSource(r.source) || !r.orcaSessionId || r.dmDisplay || r.typing || r.stopCommand ||
-      r.outboundCard || r.outboundClaim || (r.outboundPreparedAt !== undefined) !== !!r.sentReply) return false;
+      r.outboundCard || r.outboundClaim || r.outboundPreparedAt !== undefined) return false;
   const { initial, cardId, replyId, update } = live;
   if (!(optionalId(cardId) && optionalId(replyId)) || cardId && !initial || replyId && !cardId ||
       initial !== undefined && !valid(initial) ||
@@ -521,11 +521,11 @@ function validateRecord(r: OrcaLedgerRecord): void {
     minRevision++;
   }
   if (r.sentReply !== undefined) {
-    check(status === 'outbound_prepared' && r.sentReply && id(r.sentReply.feishuMessageId) &&
+    check(status === (r.dmLiveCard ? 'answer_verified' : 'outbound_prepared') && r.sentReply && id(r.sentReply.feishuMessageId) &&
       Object.keys(r.sentReply).every(key => key === 'feishuMessageId' || key === 'sentAt'));
     confirmTime(r.sentReply.sentAt);
     status = 'outbound_sent';
-    minRevision += 2; // Claim and completion; the claim token is cleared on success.
+    minRevision += r.dmLiveCard ? 1 : 2; // Live delivery uses its frozen intents. Legacy delivery clears its claim.
   }
   if (r.lastOutcome !== undefined) {
     check(validFailure(r.lastOutcome, r.createdAt, r.updatedAt) && outcomeKinds.has(r.lastOutcome.kind));
@@ -1065,8 +1065,8 @@ export function createOrcaMessageLedger(options: {
       }
       if (!answerShown) return { ...r, dmLiveCard: next };
       requireThat(r.status === 'answer_verified', 'invalid_state');
-      return change(r, at, { dmLiveCard: next, status: 'outbound_sent', outboundPreparedAt: at,
-        sentReply: { feishuMessageId: next.replyId!, sentAt: at }, revision: r.revision + 3 });
+      return change(r, at, { dmLiveCard: next, status: 'outbound_sent',
+        sentReply: { feishuMessageId: next.replyId!, sentAt: at } });
     }),
     prepareOutbound: (key, renderCard) => update(key, (r, at) => {
       requireThat(!r.dmLiveCard, 'invalid_state');

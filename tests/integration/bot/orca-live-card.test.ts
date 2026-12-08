@@ -194,6 +194,7 @@ async function delivered(id: string) {
   await vi.waitFor(async () => expect((await row(id))?.sentReply?.feishuMessageId).toBe('om_visible_' + id), poll);
   const outcome = (await row(id))!;
   expect(outcome.status).toBe('outbound_sent');
+  expect(outcome.outboundPreparedAt).toBeUndefined();
   expect(fake.mounted.get(id)).toHaveLength(1);
   expect(service.events('reply', id)).toHaveLength(0);
   return outcome;
