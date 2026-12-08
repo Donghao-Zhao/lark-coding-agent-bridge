@@ -1,5 +1,5 @@
 import type { LarkChannel } from '@larksuite/channel';
-import { existsSync } from 'node:fs';
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { appendFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -15,6 +15,7 @@ process.chdir(dirname(process.env.CP4_FAKE_ORCA_DIR));
 const ledger = createOrcaMessageLedger({ rootDir: root });
 const read = ledger.get;
 const key = orcaLedgerKey(appId, 'om_a');
+const stageReaction = mode === 'stage-reaction-after-effect';
 function die(): never {
   process.kill(process.pid, 'SIGKILL');
   throw Error('expected process death');
@@ -34,6 +35,19 @@ const channel = { rawClient: { im: { v1: { message: {
     const log = join(process.env.CP4_FAKE_ORCA_DIR!, 'audit.jsonl');
     await appendFile(log, [JSON.stringify({ op: 'reply', id, request }),
       JSON.stringify({ op: 'reply-effect-without-receipt', id })].join('\n') + '\n');
+    die();
+  },
+}, messageReaction: {
+  async create({ path, data }: { path: { message_id: string }; data: { reaction_type: { emoji_type: string } } }) {
+    const id = path.message_id, emoji = data.reaction_type.emoji_type;
+    if (!stageReaction || id !== 'om_a' || emoji !== 'OneSecond') throw Error('unexpected child reaction');
+    const rid = 'applied-before-client-death';
+    const dir = process.env.CP4_FAKE_ORCA_DIR!;
+    const trace = [{ op: 'add', id, emoji }, { op: 'admission', id, persisted: true },
+      { op: 'applied', id, emoji, rid, operator: { operator_type: 'app', operator_id: appId } }];
+    appendFileSync(join(dir, 'audit.jsonl'), trace.map(event => JSON.stringify(event)).join('\n') + '\n');
+    writeFileSync(join(dir, 'stage-reaction-owner'), JSON.stringify({ pid: process.pid, rid }));
+    process.kill(process.pid, 'SIGSTOP');
     die();
   },
 } } } } } as unknown as LarkChannel;
@@ -105,7 +119,7 @@ if (mode === 'prepared') {
   ledger.prepareSend = async (...args) => { await prepare(...args); die(); };
 }
 const dispatcher = new OrcaImDispatcher({ channel, agent, appId, session, ledger, allowed: () => true,
-  dmFinalCard: () => mode === 'final-card-after-effect' });
+  dmFinalCard: () => mode === 'final-card-after-effect' || stageReaction });
 await dispatcher.start();
 for (;;) {
   const a = await read(key);

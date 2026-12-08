@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof, matchesOrcaTerminal,
   type OrcaTerminal, type OrcaWaitDisplay } from '../agent/orca/checkpoint';
@@ -195,7 +196,7 @@ export interface OrcaMessageLedger {
   }, emoji?: OrcaReactionType, claim?: StageTypingClaim): Promise<OrcaLedgerRecord>;
   stopTyping(key: string, shouldStop: (source: OrcaLedgerSource) => boolean, typingOnly?: true): Promise<OrcaLedgerRecord>;
   startStageTypingCreate(key: string, sample: OrcaWaitDisplay, start: StartReaction): Promise<void>;
-  startStageOneSecondCreate(key: string, start: StartReaction, currentWait: (record: OrcaLedgerRecord) => OrcaWaitDisplay | undefined): Promise<void>;
+  startStageOneSecondCreate(key: string, start: StartReaction, currentWait?: (record: OrcaLedgerRecord) => OrcaWaitDisplay | undefined): Promise<void>;
   recordStop(input: Inbound, targetId: string | undefined, allowed: StopAccess): Promise<OrcaLedgerRecord | undefined>;
   listStopAcks(appId: string): Promise<OrcaLedgerRecord[]>;
   claimStopAck(key: string, allowed: StopAccess): Promise<{ record: OrcaLedgerRecord; notice?: StopNotice }>;
@@ -207,6 +208,9 @@ export interface OrcaMessageLedger {
 type StopAccess = (source: OrcaLedgerSource) => boolean;
 
 class LedgerError extends Error {}
+class ReactionStartBusy extends LedgerError {
+  constructor() { super('orca_ledger_busy'); }
+}
 type Code = 'invalid_input' | 'conflict' | 'invalid_state' | 'unknown_key' | 'invalid_snapshot' | 'storage' | 'busy' | 'authorization_denied';
 function requireThat(condition: unknown, code: Code): asserts condition {
   if (!condition) throw new LedgerError('orca_ledger_' + code);
@@ -761,6 +765,7 @@ export function createOrcaMessageLedger(options: {
   const directory = resolve(options.rootDir, 'orca-ledger');
   const filePath = join(directory, 'messages.json');
   const ownerFile = (key: string) => join(directory, 'outbound-' + hash(key) + '.lock');
+  const reactionStartFile = (key: string) => join(directory, 'reaction-start-' + hash(key) + '.lock');
   const clock = options.clock ?? Date.now;
   const mintToken = options.createDispatchToken ?? randomUUID;
 
@@ -770,14 +775,26 @@ export function createOrcaMessageLedger(options: {
     await chmod(directory, 0o700);
   }
 
+  // Call under the snapshot lock, which also orders owner registration and
+  // release. A live or unconfirmed owner fences writes to this one source.
+  async function checkReactionStart(key: string) {
+    const path = reactionStartFile(key);
+    const owner = await readOwner(path);
+    if (owner) {
+      if (ownerMayBeAlive(owner.pid)) throw new ReactionStartBusy();
+      await unlink(path);
+    }
+  }
+
   function transact(key: string, apply: (record: OrcaLedgerRecord | undefined, at: number,
     records: OrcaLedgerRecord[]) => OrcaLedgerRecord | undefined | Promise<OrcaLedgerRecord | undefined>) {
     return safe(async () => {
       await privateDirectory();
-      return withSnapshotLock(filePath, async () => {
+      const attempt = () => withSnapshotLock(filePath, async () => {
         const { version, records } = await readEnvelope(filePath);
         const index = records.findIndex(record => record.key === key);
         const prior = records[index];
+        if (prior?.dmDisplay) await checkReactionStart(key);
         const now = clock();
         requireThat(integer(now), 'invalid_input');
         const record = await apply(prior, Math.max(now, prior?.updatedAt ?? 0), records);
@@ -789,6 +806,16 @@ export function createOrcaMessageLedger(options: {
         await writeSnapshot(filePath, format, records);
         return record;
       });
+      // Let short SDK entries finish without rescheduling the whole body run.
+      // A live owner never makes these retries wait inside the snapshot lock.
+      for (const pause of [5, 15, 40, 100, 200]) {
+        try { return await attempt(); }
+        catch (error) {
+          if (!(error instanceof ReactionStartBusy)) throw error;
+          await delay(pause);
+        }
+      }
+      return attempt();
     });
   }
 
@@ -796,16 +823,16 @@ export function createOrcaMessageLedger(options: {
   const get = (key: string) => safe(async () => (await readSnapshot(filePath)).find(r => r.key === key));
 
   function startStageReaction(key: string, emoji: OrcaReactionType, eligible: (r: OrcaLedgerRecord) => boolean, start: StartReaction) {
-    return safe(() => withSnapshotLock(filePath, async () => {
-      const r = needed((await readSnapshot(filePath)).find(record => record.key === key));
+    return withKeyLock(reactionStartFile(key), busyError, async () => {
+      const r = needed(await get(key));
       const reaction = orcaReaction(r, emoji);
       if (reaction?.emojiType === emoji && reaction.phase === 'add_unknown' && !reaction.cleanup &&
           reaction.evidence === 'create_started' && eligible(r)) {
-        // Order the synchronous SDK invocation against recordStop. The
-        // worker awaits the REST result outside this read-only transaction.
+        // Source writes are fenced by this owner. The snapshot lock is already
+        // released, so dying inside the SDK cannot strand other ledger work.
         start(r.source, r);
       }
-    }));
+    });
   }
 
   async function readForRecovery() {
@@ -1114,7 +1141,7 @@ export function createOrcaMessageLedger(options: {
     }),
     startStageTypingCreate: (key, sample, start) => startStageReaction(key, 'Typing', r => stageTypingAllowed(r, sample), start),
     startStageOneSecondCreate: (key, start, currentWait) =>
-      startStageReaction(key, 'OneSecond', r => stageWaitingAllowed(r, currentWait(r)), start),
+      startStageReaction(key, 'OneSecond', r => stageWaitingAllowed(r, currentWait?.(r)), start),
     listTypingWork: (appId, allowed, dmFinalCard, isRunning, currentWait) => safe(async () => {
       const now = clock();
       return (await readSnapshot(filePath)).filter(r => {
@@ -1145,7 +1172,7 @@ export function createOrcaMessageLedger(options: {
       requireThat(validSource(source) && (source.original || source.stopOrigin) && id(scopeId) && id(orcaSessionId) &&
         input.inboundText === '/stop', 'invalid_input');
       const key = orcaLedgerKey(source.appId, source.messageId);
-      return transact(key, (prior, at, records) => {
+      return transact(key, async (prior, at, records) => {
         if (prior) {
           return prior.stopCommand && prior.orcaSessionId === orcaSessionId && equal(prior.source, source)
             ? prior : undefined;
@@ -1160,6 +1187,11 @@ export function createOrcaMessageLedger(options: {
         const target = records[index];
         if (!target || target.stopCommand || /^\s*\/[\w-]+(?:\s|$)/u.test(target.inboundText) ||
             !sameStopSource(command, target) || !allowed(target.source)) return command;
+        if (target.dmDisplay && !target.stopRequestedBy) {
+          await checkReactionStart(targetKey);
+          if (!allowed(source)) return;
+          if (!allowed(target.source)) return command;
+        }
         command.stopCommand = { targetKey };
         if (target.stopRequestedBy) return command;
         // Keep the body revision intact while a send receipt or outbound HTTP

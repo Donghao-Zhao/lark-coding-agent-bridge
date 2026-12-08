@@ -983,6 +983,101 @@ describe('Orca DM final card', () => {
       } finally { mock.mockRestore(); }
     }, 16_000);
 
+  it.skipIf(process.platform === 'win32')('isolates a paused reaction SDK and immediately recovers the original accepted request after SIGKILL', async () => {
+    const id = 'om_a', b = 'om_after_dead_stage_owner', command = 'om_stop_dead_stage_owner';
+    const key = orcaLedgerKey(appId, id);
+    const startFile = join(dirname(ledger.filePath), 'reaction-start-' + createHash('sha256').update(key).digest('hex') + '.lock');
+    const foreign = service.seed(id, 'OneSecond');
+    const mock = observe(store => {
+      const own = store.withTypingOwner;
+      store.withTypingOwner = (candidate, work) => candidate === key ? Promise.resolve() : own(candidate, work);
+    });
+    let exited: ReturnType<typeof crashWorker> | undefined;
+    let childPid: number | undefined;
+    try {
+      await hold('hold-wait');
+      const first = await stageOpen();
+      await first.inject(message(id));
+      await vi.waitFor(() => expect(count('cli-wait')).toBe(1), poll);
+      const a = (await row(id))!;
+      const accepted = a.accepted!;
+      const lease = await readlink(leaseLink());
+      await stop();
+      mock.mockRestore();
+      expectedAdds.push([id, 'OneSecond'], [b, 'OneSecond']);
+      await overrideWait(accepted, 2, { status: 'timed_out', stage: 'queued' }, { holdAfter: true });
+      exited = crashWorker('stage-reaction-after-effect');
+      await vi.waitFor(() => expect(waitCalls(accepted.requestId)).toHaveLength(2), poll);
+      await release('hold-wait');
+      let reactionId: string | undefined;
+      await vi.waitFor(async () => {
+        const owner = JSON.parse(await readFile(marker('stage-reaction-owner'), 'utf8'));
+        childPid = owner.pid;
+        reactionId = owner.rid;
+      }, poll);
+      expect(process.kill(childPid!, 0)).toBe(true);
+      await expect(readFile(ledger.filePath + '.lock.lock')).rejects.toMatchObject({ code: 'ENOENT' });
+      const startOwner = await readFile(startFile, 'utf8');
+      expect(JSON.parse(startOwner)).toMatchObject({ pid: childPid, token: expect.any(String) });
+      const before = await row(id);
+      expect(before?.accepted).toEqual(accepted);
+      expect(before?.dmDisplay?.oneSecond).toMatchObject({ phase: 'add_unknown', evidence: 'create_started' });
+      expect(before?.dmDisplay?.oneSecond.reactionId).toBeUndefined();
+      expect(await readlink(leaseLink())).toBe(lease);
+      expect(service.visible(id).some(r => r.reaction_id === reactionId)).toBe(true);
+
+      const stopSource = { ...a.source, messageId: command, replyToMessageId: command };
+      const stopInput = { source: stopSource, scopeId: a.scopeId, orcaSessionId: a.orcaSessionId, inboundText: '/stop' };
+      await expect(ledger.recordStop(stopInput, id, () => true)).rejects.toThrow('orca_ledger_busy');
+      await expect(ledger.stopTyping(key, () => true)).rejects.toThrow('orca_ledger_busy');
+      expect(await readFile(startFile, 'utf8')).toBe(startOwner);
+      expect(await row(id)).toEqual(before);
+      expect(await row(command)).toBeUndefined();
+      const after = await open(15_000, [allowed], [listed], true, true);
+      await after.inject(message(b, { text: 'tokB' }));
+      await vi.waitFor(() => expect(marks(b)).toEqual(['OneSecond']), poll);
+      expect((await row(b))?.status).toBe('received');
+      checkSends('tokA');
+
+      process.kill(childPid!, 'SIGKILL');
+      expect(await exited).toMatchObject({ signal: 'SIGKILL', killed: false });
+      childPid = undefined;
+      const deathConfirmed = Date.now();
+      await after.inject(stopMessage(command, id));
+      const stopMs = Date.now() - deathConfirmed;
+      await expect(readFile(startFile)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect((await row(id))?.accepted).toEqual(accepted);
+      await hold('hold-wait-tokB');
+      await release('hold-wait');
+      await after.connection.activateOrcaDispatch!();
+      await vi.waitFor(async () => {
+        expect((await row(id))?.stoppedTerminal?.requestId).toBe(accepted.requestId);
+        expect((await row(b))?.status).toBe('send_accepted');
+      }, poll);
+      expect((await row(b))?.accepted?.requestId).not.toBe(accepted.requestId);
+      expect(await readlink(leaseLink())).not.toBe(lease);
+      await release('hold-wait-tokB');
+      await vi.waitFor(async () => expect((await row(b))?.status).toBe('outbound_sent'), poll);
+      await settled(id); await settled(b);
+      const elapsedMs = Date.now() - deathConfirmed;
+      expect(elapsedMs).toBeLessThan(12_000);
+      console.info('STAGE-REACTION-RECOVERY ' + JSON.stringify({ stopMs, elapsedMs, reactionId,
+        accepted: accepted.requestId, replacement: (await row(b))?.accepted?.requestId }));
+      expect(service.events('delete', id).map(e => e.rid)).toEqual([reactionId]);
+      expect(service.visible(id)).toEqual(foreign);
+      const [reply] = replyRequest(b);
+      expect(reply?.path.message_id).toBe(b);
+      expect(reply?.data.msg_type).toBe('interactive');
+      expect(JSON.parse(reply!.data.content).body.elements[0].text.content).toBe('ACK-B');
+      checkBodies(command, b); checkSends('tokA', 'tokB');
+    } finally {
+      if (childPid) { try { process.kill(childPid, 'SIGKILL'); } catch { /* Already exited. */ } }
+      await release('hold-wait');
+      await exited;
+      mock.mockRestore();
+    }
+  }, 20_000);
+
   it.each(['terminal', 'running'] as const)('waits for a new observation before using a v3 pending Typing on reconnect (%s)', async next => {
     const id = 'om_reconnect_pending';
     expectedAdds.push([id, 'OneSecond']);
