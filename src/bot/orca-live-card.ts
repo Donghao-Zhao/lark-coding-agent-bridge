@@ -3,7 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { OrcaAccepted, OrcaWaitDisplay } from '../agent/orca/checkpoint';
-import { canReadOrcaThought, type OrcaThought, type OrcaThoughtSample } from '../agent/orca/thought-history';
+import { canReadOrcaThought, type OrcaThought, type OrcaThoughtSample, type OrcaThoughtSnapshot } from '../agent/orca/thought-history';
 import { log } from '../core/logger';
 import { hasOrcaDmSource, matchesWaitDisplay, type OrcaLedgerRecord, type OrcaMessageLedger } from './orca-ledger';
 import { renderLiveCard, terminalLiveFrame, type LiveCardFrame, type LiveCardIntent, type LiveCardUpdate } from './orca-live-card-frames';
@@ -51,14 +51,18 @@ export function orcaCardTransport(channel: LarkChannel): OrcaCardTransport {
 }
 
 type StartedProgress = { epoch: number; sequence: number; inFlight: boolean };
-type ThoughtReader = { enabled(): boolean; read(accepted: OrcaAccepted, signal: AbortSignal, deadline: number): Promise<OrcaThoughtSample> };
+type ThoughtReader = {
+  enabled(): boolean;
+  read(accepted: OrcaAccepted, signal: AbortSignal, deadline: number, previous?: OrcaThoughtSnapshot): Promise<OrcaThoughtSample>;
+};
 type ThoughtObservation = {
   accepted: OrcaAccepted;
   controller: AbortController;
   deadline: number;
   expiry: NodeJS.Timeout;
-  previous?: Extract<OrcaThoughtSample, { kind: 'own' }>;
+  previous?: OrcaThoughtSnapshot;
   visible?: OrcaThought[];
+  retainCompleted?: true;
 };
 
 type Job = {
@@ -175,7 +179,10 @@ export class OrcaLiveCards {
     if (!observation) return;
     clearTimeout(observation.expiry);
     observation.controller.abort();
-    if (!keep) observation.visible = undefined;
+    if (!keep) {
+      observation.visible = undefined;
+      observation.retainCompleted = undefined;
+    }
   }
 
   private expireThought(key: string, job: Job) {
@@ -191,7 +198,8 @@ export class OrcaLiveCards {
 
   private async pollThought(key: string, job: Job, observation: ThoughtObservation) {
     const { signal } = observation.controller;
-    const read = () => this.thoughts!.read(observation.accepted, signal, observation.deadline);
+    const read = () => this.thoughts!.read(observation.accepted, signal, observation.deadline,
+      observation.retainCompleted ? observation.previous : undefined);
     const current = async () => {
       const r = await this.ledger.get(key);
       return r && this.mayObserve(r) && isDeepStrictEqual(r.accepted, observation.accepted);
@@ -208,21 +216,27 @@ export class OrcaLiveCards {
       if (sample.kind === 'fenced') break;
       if (sample.kind === 'own') {
         const old = observation.previous;
-        if (old && (old.turnId !== sample.turnId || old.provider !== undefined && old.provider !== sample.provider)) break;
-        if (!old || sample.head >= old.head) {
-          const missingOrConflicting = old?.thoughts.some(earlier => {
-            const next = sample.thoughts.find(item => item.itemId === earlier.itemId);
-            return !next || next.sequence !== earlier.sequence || next.revision < earlier.revision ||
-              next.revision === earlier.revision && !isDeepStrictEqual(next, earlier) || earlier.state === 'completed' && next.state === 'running';
-          });
-          observation.visible = missingOrConflicting ? undefined : sample.thoughts;
-          if (!missingOrConflicting) observation.previous = sample;
-          this.wake(key);
-          if (sample.ended && !missingOrConflicting) return;
-        }
-      } else if (observation.visible) {
-        observation.visible = undefined;
+        if (old && (old.turnId !== sample.turnId || old.openerId !== sample.openerId || sample.head < old.head ||
+            old.provider !== undefined && old.provider !== sample.provider)) break;
+        const missingOrConflicting = old?.thoughts.some(earlier => {
+          const next = sample.thoughts.find(item => item.itemId === earlier.itemId);
+          return !next || next.sequence !== earlier.sequence || next.revision < earlier.revision ||
+            next.revision === earlier.revision && !isDeepStrictEqual(next, earlier) || earlier.state === 'completed' && next.state === 'running';
+        });
+        if (missingOrConflicting) break;
+        observation.previous = sample;
+        observation.visible = sample.thoughts;
+        observation.retainCompleted = sample.thoughts.some(item => item.state === 'completed') ? true : undefined;
         this.wake(key);
+        if (sample.ended) return;
+      } else {
+        // Suspend live display on any unreadable sample. Only a transport or
+        // pagination gap with no contradictory evidence can keep a completion.
+        if (sample.kind !== 'transient') observation.retainCompleted = undefined;
+        if (observation.visible) {
+          observation.visible = undefined;
+          this.wake(key);
+        }
       }
       await delay(1_000, undefined, { signal, ref: false }).catch(() => {});
     }
@@ -274,10 +288,11 @@ export class OrcaLiveCards {
       const frame = selectFrame(r, job);
       if (job.progress?.epoch === epoch && job.progress.inFlight && !terminalLiveFrame(frame)) return;
       const observation = job.thought;
-      const admitted = job.sample?.state === 'running' || job.sample?.state === 'terminal';
-      const canDisplay = observation && this.thoughts?.enabled() && isDeepStrictEqual(r.accepted, observation.accepted) &&
-        (frame === 'answer' || admitted && (frame === 'running' || frame === 'verifying'));
-      const thoughts = canDisplay && observation.visible?.map(({ state, durationMs }) =>
+      const canDisplay = observation && this.thoughts?.enabled() && isDeepStrictEqual(r.accepted, observation.accepted);
+      const items = !canDisplay ? undefined : frame === 'running' ? observation.visible :
+        (frame === 'verifying' || frame === 'answer') && observation.retainCompleted
+          ? observation.previous?.thoughts.filter(item => item.state === 'completed') : undefined;
+      const thoughts = items?.map(({ state, durationMs }) =>
         ({ state, ...(durationMs === undefined ? {} : { durationMs }) }));
       return { frame, ...(thoughts && thoughts.length > 0 && { thoughts }) };
     };

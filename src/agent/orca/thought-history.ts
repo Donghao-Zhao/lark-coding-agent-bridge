@@ -4,10 +4,14 @@ import { validChatReceipt } from './send';
 
 export type OrcaThoughtDisplay = { state: 'running' | 'completed'; durationMs?: number };
 export type OrcaThought = OrcaThoughtDisplay & { itemId: string; sequence: number; revision: number };
+export type OrcaThoughtSnapshot = {
+  kind: 'own'; turnId: string; openerId: string; head: number; provider?: string; ended: boolean; thoughts: OrcaThought[];
+};
 export type OrcaThoughtSample =
   | { kind: 'generic' }
+  | { kind: 'transient' }
   | { kind: 'fenced' }
-  | { kind: 'own'; turnId: string; head: number; provider?: string; ended: boolean; thoughts: OrcaThought[] };
+  | OrcaThoughtSnapshot;
 
 export const ORCA_THOUGHT_HISTORY_LIMIT = 70;
 export const ORCA_THOUGHT_HISTORY_PAGES = 4;
@@ -45,6 +49,10 @@ const scope = (row: Row) => isRecord(row.turnScope) ? row.turnScope : undefined;
 const turn = (row: Row) => !root(row) ? undefined : row.body.kind === 'turn' ? row.body :
   row.body.kind === 'status' && isRecord(row.body.turnLifecycle) ? row.body.turnLifecycle : undefined;
 
+function displayableTurn(body: Record<string, unknown> | undefined): body is Record<string, unknown> {
+  return !!body && body.steered !== true && (body.state === 'running' || body.state === 'completed' && body.outcome === 'success');
+}
+
 function openedTurn(rows: Row[], sends: Send[], send: Send, byProviderId: boolean) {
   const opener = submissionItemId(send);
   const provider = send.providerItemId;
@@ -76,6 +84,45 @@ export function canReadOrcaThought({ chat, prompt }: OrcaAccepted) {
       typeof chat.commandFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(chat.commandFingerprint)) return false;
   try { return validChatReceipt(chat, prompt); }
   catch { return false; }
+}
+
+/** A partial page never establishes ownership. Use it only to rule out retaining an earlier proof. */
+export function supportsThoughtAcrossGap(page: Record<string, unknown>, accepted: OrcaAccepted, previous: OrcaThoughtSnapshot,
+  head: number, provider: string | undefined, first: number, last: number): boolean {
+  const latest = page.latestTurn;
+  if (head < previous.head || provider !== previous.provider || !isRecord(latest) || latest.itemId !== previous.turnId ||
+      !isRecord(latest.turn) || !displayableTurn(latest.turn) || latest.turn.userItemId !== previous.openerId ||
+      !Array.isArray(page.submissions) || !page.submissions.every(readSend) ||
+      !Array.isArray(page.items) || !page.items.every(readRow)) return false;
+  const chat = accepted.chat!;
+  for (const send of page.submissions) {
+    const joined = isRecord(send.answeredInTurn) ? send.answeredInTurn : undefined;
+    if (send.clientMessageId === chat.operationId || send.queuedMessageId === chat.operationId) {
+      if (send.payloadFingerprint !== chat.fingerprint || send.recovered === true || send.dispatchState !== 'accepted' ||
+          joined && (joined.via !== 'start' || joined.turnItemId !== previous.turnId)) return false;
+    } else if (joined?.turnItemId === previous.turnId || send.providerItemId === previous.openerId) return false;
+  }
+  const rows: Row[] = page.items;
+  if (new Set(rows.map(row => row.itemId)).size !== rows.length || rows.some((row, index) =>
+      row.sequence < first || row.sequence > last || index > 0 && row.sequence < rows[index - 1]!.sequence)) return false;
+  const ownTurn = rows.find(row => row.itemId === previous.turnId);
+  const opener = rows.find(row => row.itemId === previous.openerId);
+  const current = ownTurn && turn(ownTurn);
+  const start = opener?.sequence ?? ownTurn?.sequence;
+  if (ownTurn && (!displayableTurn(current) || current.userItemId !== previous.openerId)) return false;
+  if (start !== undefined && rows.some(row => root(row) && row.sequence >= start && row.body.kind === 'message' && row.body.role === 'user' &&
+        row.itemId !== previous.openerId)) return false;
+  return previous.thoughts.every(item => {
+    const row = rows.find(entry => entry.itemId === item.itemId);
+    if (!row) return item.sequence < first || item.sequence > last;
+    return row.sequence === item.sequence && row.revision >= item.revision && root(row) && row.shortened !== true &&
+      row.recovered !== true && row.body.kind === 'message' && row.body.role === 'reasoning' &&
+      scope(row)?.kind === 'turn' && scope(row)?.turnItemId === previous.turnId &&
+      (row.revision !== item.revision || row.body.state === item.state) &&
+      (row.body.state === 'completed' || row.body.state === 'running' && item.state === 'running') &&
+      (item.durationMs === undefined || time(row.observedAt) && time(row.body.completedAt) &&
+        row.body.completedAt - row.observedAt === item.durationMs);
+  });
 }
 
 export function projectOrcaThoughtHistory(result: unknown, accepted: OrcaAccepted): OrcaThoughtSample {
@@ -114,8 +161,7 @@ export function projectOrcaThoughtHistory(result: unknown, accepted: OrcaAccepte
   const body = turn(turnRow)!;
   const latest = page.latestTurn;
   if (!isRecord(latest) || !key(latest.itemId)) return generic;
-  if (latest.itemId !== turnRow.itemId || body.steered === true ||
-      (body.state !== 'running' && !(body.state === 'completed' && body.outcome === 'success'))) return fenced;
+  if (latest.itemId !== turnRow.itemId || !displayableTurn(body)) return fenced;
   let previous = turnIndex - 1;
   while (previous >= 0 && !turn(rows[previous]!)) previous--;
   if (previous >= 0 && turn(rows[previous]!)?.state !== 'completed') return generic;
@@ -143,6 +189,6 @@ export function projectOrcaThoughtHistory(result: unknown, accepted: OrcaAccepte
     thoughts.push({ itemId, sequence, revision, state, ...(durationMs === undefined ? {} : { durationMs }) });
   }
   if (thoughts.length > ORCA_THOUGHT_LIMIT) return generic;
-  return { kind: 'own', turnId: turnRow.itemId, head,
+  return { kind: 'own', turnId: turnRow.itemId, openerId: body.userItemId, head,
     ...(provider && { provider: `${provider.key}:${provider.id}` }), ended: body.state === 'completed', thoughts };
 }

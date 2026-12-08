@@ -7,13 +7,14 @@ import { dirname, isAbsolute, join } from 'node:path';
 import type { OrcaAccepted } from './checkpoint';
 import { isRecord } from './prepared';
 import { canReadOrcaThought, ORCA_THOUGHT_HISTORY_LIMIT, ORCA_THOUGHT_HISTORY_PAGES, projectOrcaThoughtHistory,
-  type OrcaThoughtSample } from './thought-history';
+  supportsThoughtAcrossGap, type OrcaThoughtSample, type OrcaThoughtSnapshot } from './thought-history';
 
 const supportedVersion = '1.4.298';
 const socketDeadlineMs = 4_000;
 const maxFrameBytes = 1024 * 1024; // Same limit as Orca's local RPC transport.
 const runtimeFile = 'orca-runtime.json';
 const generic = { kind: 'generic' } as const;
+const transient = { kind: 'transient' } as const;
 const fenced = { kind: 'fenced' } as const;
 
 type Endpoint = { runtimeId: string; path: string; authToken: string };
@@ -21,6 +22,7 @@ type Source = { runtimeId: string; sourceId: string };
 type Method = 'status.get' | 'agentSession.history';
 
 class RuntimeFence extends Error {}
+class InterruptedHistoryRead extends Error {}
 
 async function privateDir(path: string, uid: number) {
   const stat = await lstat(path);
@@ -65,6 +67,7 @@ function localRpc(endpoint: Endpoint, method: Method, signal: AbortSignal, optio
     let pending = '';
     let bytes = 0;
     let done = false;
+    let sent = false;
     // There is no completion receipt after a deadline. Leave further reads
     // disabled for this request rather than overlap an unconfirmed server read.
     const timeout = setTimeout(() => finish(new RuntimeFence()), timeoutMs);
@@ -81,11 +84,19 @@ function localRpc(endpoint: Endpoint, method: Method, signal: AbortSignal, optio
     function unavailable() { finish(new Error('orca-thought-rpc-unavailable')); }
     signal.addEventListener('abort', unavailable, { once: true });
     socket.setEncoding('utf8');
-    socket.on('error', unavailable);
-    socket.on('close', unavailable);
+    function disconnected() {
+      if (sent && bytes === 0 && method === 'agentSession.history') finish(new InterruptedHistoryRead());
+      else unavailable();
+    }
+    socket.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ECONNRESET' || error.code === 'EPIPE') disconnected();
+      else unavailable();
+    });
+    socket.on('close', disconnected);
     socket.once('connect', () => {
       if (signal.aborted) return unavailable();
       if (performance.now() >= options.deadline) return finish(new RuntimeFence());
+      sent = true;
       socket.write(JSON.stringify({ id, authToken: endpoint.authToken, method, params: options.params,
         expectedRuntimeSource: options.source }) + '\n');
     });
@@ -119,20 +130,28 @@ const sequence = (value: unknown): value is number => typeof value === 'number' 
 
 /** Ordinary pages include only submissions whose opener row is on that page.
  * A steer may sit below the preceding turn, so a truncated tail is insufficient. */
-async function readCompleteHistory(endpoint: Endpoint, source: Source, accepted: OrcaAccepted, signal: AbortSignal, observationDeadline: number) {
+async function readCompleteHistory(endpoint: Endpoint, source: Source, accepted: OrcaAccepted, signal: AbortSignal,
+  observationDeadline: number, previous?: OrcaThoughtSnapshot) {
   const { sessionId, epoch } = accepted.chat!;
   const deadline = Math.min(observationDeadline, performance.now() + socketDeadlineMs);
   const items: unknown[] = [];
   const submissions: unknown[] = [];
-  let tail: { result: Record<string, unknown>; page: Record<string, unknown>; head: number; provider: string } | undefined;
+  let tail: { result: Record<string, unknown>; page: Record<string, unknown>; head: number; provider?: string } | undefined;
   let before: number | undefined;
   let budget = maxFrameBytes;
+  let continuity = !!previous;
   for (let count = 0; count < ORCA_THOUGHT_HISTORY_PAGES && budget > 0; count++) {
     if (performance.now() >= deadline) return generic;
     const direction = before === undefined ? 'tail' : 'before';
     const params = { sessionId, direction, limit: ORCA_THOUGHT_HISTORY_LIMIT,
       ...(before !== undefined && { cursor: { epoch, sequence: before } }) };
-    const { result, bytes } = await localRpc(endpoint, 'agentSession.history', signal, { source, params, deadline, maxBytes: budget });
+    const reply = await localRpc(endpoint, 'agentSession.history', signal, { source, params, deadline, maxBytes: budget })
+      .catch(error => {
+        if (error instanceof InterruptedHistoryRead) return undefined;
+        throw error;
+      });
+    if (!reply) return continuity ? transient : generic;
+    const { result, bytes } = reply;
     budget -= bytes;
     if (!isRecord(result) || !isRecord(result.page)) return generic;
     const page = result.page;
@@ -149,9 +168,14 @@ async function readCompleteHistory(endpoint: Endpoint, source: Source, accepted:
     if (!sequence(first) || !sequence(last) || first > last || last > cursor.sequence ||
         before !== undefined && last >= before || !matches(window.oldest, first) || !matches(window.newest, last) ||
         !matches(window.nextCursor, first)) return generic;
-    const provider = isRecord(result.providerSession) ? JSON.stringify([result.providerSession.key, result.providerSession.id]) : '';
+    const binding = result.providerSession;
+    if (binding !== undefined && (!isRecord(binding) || typeof binding.id !== 'string' || !binding.id ||
+        (binding.key !== 'session_id' && binding.key !== 'conversation_id'))) return generic;
+    const provider = binding && `${binding.key}:${binding.id}`;
+    if (previous && continuity) continuity = supportsThoughtAcrossGap(page, accepted, previous, cursor.sequence, provider, first, last);
     if (!tail) tail = { result, page, head: cursor.sequence, provider };
-    if (tail.head !== cursor.sequence || tail.provider !== provider || tail.page.fence !== page.fence) return generic;
+    if (tail.provider !== provider || tail.page.fence !== page.fence || cursor.sequence < tail.head) return generic;
+    if (cursor.sequence > tail.head) return continuity ? transient : generic;
     items.unshift(...page.items);
     submissions.unshift(...page.submissions);
     if (!page.hasOlder) return projectOrcaThoughtHistory({ ...tail.result, page: {
@@ -167,7 +191,8 @@ async function readCompleteHistory(endpoint: Endpoint, source: Source, accepted:
 export function createOrcaThoughtReader() {
   let source: Source | undefined;
   let previousPath: string | undefined;
-  return async (accepted: OrcaAccepted, signal: AbortSignal, observationDeadline: number): Promise<OrcaThoughtSample> => {
+  return async (accepted: OrcaAccepted, signal: AbortSignal, observationDeadline: number,
+    previous?: OrcaThoughtSnapshot): Promise<OrcaThoughtSample> => {
     if (process.platform !== 'darwin' || !canReadOrcaThought(accepted)) return fenced;
     try {
       const path = await realpath(process.env.ORCA_USER_DATA_PATH || join(homedir(), 'Library', 'Application Support', 'orca'));
@@ -180,12 +205,13 @@ export function createOrcaThoughtReader() {
         if (!isRecord(status) || status.appVersion !== supportedVersion || status.runtimeId !== accepted.runtimeId ||
             !isRecord(status.hostDescriptor) || typeof status.hostDescriptor.installationId !== 'string' ||
             !status.hostDescriptor.installationId) return fenced;
+        if (source?.runtimeId === endpoint.runtimeId && source.sourceId !== status.hostDescriptor.installationId) return fenced;
         source = { sourceId: status.hostDescriptor.installationId, runtimeId: accepted.runtimeId };
         previousPath = path;
       }
       const stamp = process.env.ORCA_RUNTIME_SOURCE_ID;
       if (stamp && stamp !== source.sourceId) return fenced;
-      return await readCompleteHistory(endpoint, source, accepted, signal, observationDeadline);
+      return await readCompleteHistory(endpoint, source, accepted, signal, observationDeadline, previous);
     } catch (error) {
       return error instanceof RuntimeFence ? fenced : generic;
     }

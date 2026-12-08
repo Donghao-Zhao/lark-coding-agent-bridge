@@ -289,12 +289,107 @@ async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Sock
   return { ...h, a, calls, errors };
 }
 
+it.runIf(process.platform === 'darwin').each(['moving head', 'disconnected read', 'source terminal'] as const)(
+  'retains a proven completed Thought on the own terminal after %s', async mode => {
+    const id = 'om_thought_completed_then_gap';
+    let reads = 0;
+    const h = await openThought(id, (a, socket, direction) => {
+      const sample = thoughtHistory(a, 4, 'completed');
+      if (++reads === 1) {
+        if (mode === 'source terminal') Object.assign(sample.page.latestTurn.turn, { state: 'completed', outcome: 'success' });
+        return sample;
+      }
+      if (mode === 'disconnected read') return socket.destroy();
+      if (direction === 'tail') sample.page.hasOlder = true;
+      else {
+        const epoch = a.chat!.epoch;
+        sample.page.direction = 'before';
+        sample.page.hasNewer = true;
+        sample.page.items = [{ ...sample.page.items[0]!, sequence: 11 }];
+        sample.page.submissions = [];
+        sample.page.window = { oldest: { epoch, sequence: 11 }, newest: { epoch, sequence: 11 }, nextCursor: { epoch, sequence: 11 } };
+        sample.page.liveCursor.sequence++;
+      }
+      return sample;
+    });
+    await overrideWait(h.a, { status: 'timed_out', stage: 'turn_running' });
+    await contents(id, '正在处理\nThought for 2s');
+    const completed = (await row(id))?.dmLiveCard;
+    expect(completed?.update?.thoughts).toEqual([{ state: 'completed', durationMs: 2200 }]);
+    if (mode !== 'source terminal') {
+      await contents(id, '正在处理');
+      expect((await row(id))?.dmLiveCard?.update?.thoughts).toBeUndefined();
+    }
+    await hold('read');
+    await release('wait');
+    await contents(id, '正在核验结果\nThought for 2s').finally(() => release('read'));
+    const final = await delivered(id);
+    expect(final.dmLiveCard?.replyId).toBe(completed?.replyId);
+    expect(fake.visible(id)).toBe('ACK-A\nThought for 2s');
+    expect(sent()).toHaveLength(1);
+    expect(h.errors).toEqual([]);
+    await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
+    await settledReactions(id);
+    if (mode === 'source terminal') expect(reads).toBe(1);
+  }, 12000);
+
+it.runIf(process.platform === 'darwin').each([
+  'missing admission', 'fingerprint mismatch', 'changed epoch', 'changed provider', 'deleted item',
+  'backward head', 'backward revision', 'shared on a moving page',
+] as const)('drops previously completed Thought when history reports %s', async mode => {
+  const id = 'om_thought_invalidated';
+  let reads = 0;
+  const h = await openThought(id, (a, _socket, direction) => {
+    const sample = thoughtHistory(a, 4, 'completed');
+    if (++reads === 1) return sample;
+    switch (mode) {
+      case 'missing admission': sample.page.submissions = []; break;
+      case 'fingerprint mismatch': sample.page.submissions[0]!.payloadFingerprint = 'f'.repeat(64); break;
+      case 'changed epoch': sample.page.epoch = 'replacement'; break;
+      case 'changed provider': sample.providerSession.id = 'replacement'; break;
+      case 'deleted item': sample.page.items.pop(); sample.page.window.newest.sequence--; break;
+      case 'backward head': sample.page.liveCursor.sequence--; break;
+      case 'backward revision': sample.page.items.at(-1)!.revision--; sample.page.liveCursor.sequence++; break;
+      case 'shared on a moving page': {
+        if (direction === 'tail') sample.page.hasOlder = true;
+        else {
+          const epoch = a.chat!.epoch;
+          const row = { ...sample.page.items[2]!, sequence: 11, itemId: 'orca:earlier-steer' };
+          const steer = { ...sample.page.submissions[0]!, clientMessageId: 'earlier-steer', providerItemId: row.itemId,
+            answeredInTurn: { via: 'steer', turnItemId: sample.page.latestTurn.itemId } };
+          sample.page.direction = 'before';
+          sample.page.hasNewer = true;
+          sample.page.items = [row];
+          sample.page.submissions = [steer];
+          sample.page.window = { oldest: { epoch, sequence: 11 }, newest: { epoch, sequence: 11 }, nextCursor: { epoch, sequence: 11 } };
+          sample.page.liveCursor.sequence++;
+        }
+        break;
+      }
+    }
+    return sample;
+  });
+  await overrideWait(h.a, { status: 'timed_out', stage: 'turn_running' });
+  await contents(id, '正在处理\nThought for 2s');
+  await contents(id, '正在处理');
+  await hold('read');
+  await release('wait');
+  await contents(id, '正在核验结果').finally(() => release('read'));
+  const final = await delivered(id);
+  expect(final.dmLiveCard?.update?.thoughts).toBeUndefined();
+  expect(fake.visible(id)).toBe('ACK-A');
+  expect(sent()).toHaveLength(1);
+  expect(h.errors).toEqual([]);
+  await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
+  await settledReactions(id);
+}, 12000);
+
 it.runIf(process.platform === 'darwin')('retires Thought at the business deadline and resumes the original wait with no new history reads', async () => {
   const id = 'om_thought_resume_wait';
   let reads = 0;
-  const h = await openThought(id, a => thoughtHistory(a, ++reads, 'running'), undefined, 1850);
+  const h = await openThought(id, a => thoughtHistory(a, ++reads, 'completed'), undefined, 1850);
   await overrideWait(h.a, { status: 'timed_out', stage: 'turn_running' });
-  await contents(id, '正在处理\n思考中');
+  await contents(id, '正在处理\nThought for 2s');
   await contents(id, 'Orca 已受理，当前状态待确认');
   const atDeadline = await row(id);
   expect(atDeadline).toMatchObject({ status: 'send_accepted', accepted: { requestId: h.a.requestId },
@@ -427,7 +522,7 @@ it.runIf(process.platform === 'darwin').each(['own', 'shared', 'moving'] as cons
     await contents(id, mode === 'own' ? '正在处理\n思考中' : '正在处理');
     await release('wait');
     await delivered(id);
-    expect(fake.visible(id)).toBe(mode === 'own' ? 'ACK-A\nThought' : 'ACK-A');
+    expect(fake.visible(id)).toBe('ACK-A');
     expect(h.errors).toEqual([]);
   }, 12000);
 
@@ -442,13 +537,14 @@ it.runIf(process.platform === 'darwin').each(['answer', 'stop', 'revocation', 'r
         stalled.release();
         await reply.promise;
       }
-      return thoughtHistory(a, n, n === 1 ? 'running' : 'completed');
+      return thoughtHistory(a, n, mode === 'answer' && n === 1 ? 'running' : 'completed');
     });
     await overrideWait(h.a, { status: 'timed_out', stage: 'turn_running' });
-    await contents(id, '正在处理\n思考中');
+    await contents(id, mode === 'answer' ? '正在处理\n思考中' : '正在处理\nThought for 2s');
     await stalled.promise;
     await new Promise(resolve => setTimeout(resolve, 1_100));
     expect(n).toBe(2);
+    const beforeFence = fake.updates.length;
     if (mode === 'stop') {
       const stop = message('om_stop_thought', { text: '/stop' });
       stop.message.parent_id = id;
@@ -460,7 +556,7 @@ it.runIf(process.platform === 'darwin').each(['answer', 'stop', 'revocation', 'r
     await release('wait');
     if (mode === 'answer' || mode === 'reconnect') {
       await delivered(id);
-      expect(fake.visible(id)).toBe(mode === 'answer' ? 'ACK-A\nThought' : 'ACK-A');
+      expect(fake.visible(id)).toBe('ACK-A');
     } else {
       await vi.waitFor(() => expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' }), poll);
       expect((await row(id))?.sentReply).toBeUndefined();
@@ -468,7 +564,7 @@ it.runIf(process.platform === 'darwin').each(['answer', 'stop', 'revocation', 'r
     await closed.promise;
     reply.release();
     expect(n).toBe(2);
-    expect(fake.updates.some(u => u.text.includes('Thought for'))).toBe(false);
+    expect(fake.updates.slice(beforeFence).some(u => /Thought|思考中/.test(u.text))).toBe(false);
     expect(fake.mounted.get(id)).toHaveLength(1);
     await settledReactions(id);
     expect(h.errors).toEqual([]);
