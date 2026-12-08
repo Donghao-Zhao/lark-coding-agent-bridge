@@ -430,7 +430,7 @@ function validLiveCard(r: OrcaLedgerRecord, live: OrcaLiveCardState): boolean {
   const text = r.verifiedAnswer?.text;
   const valid = (p: LiveCardPayload) => !!p && uuid(p.uuid) && p.uuid !== r.dispatchToken &&
     typeof p.content === 'string' && p.content === renderLiveCard(p.frame, text);
-  if (!live || !hasOrcaDmSource(r.source) || !r.orcaSessionId || r.dmDisplay || r.typing || r.stopCommand ||
+  if (!live || !hasOrcaDmSource(r.source) || !r.orcaSessionId || (!r.dmDisplay && r.typing) || r.stopCommand ||
       r.outboundCard || r.outboundClaim || r.outboundPreparedAt !== undefined) return false;
   const { initial, cardId, replyId, update } = live;
   if (!(optionalId(cardId) && optionalId(replyId)) || cardId && !initial || replyId && !cardId ||
@@ -611,10 +611,14 @@ function validateRecords(records: OrcaLedgerRecord[]): void {
   }
 }
 
-type Snapshot = { version: 1 | 2 | 3 | 4; records: OrcaLedgerRecord[] };
+type Snapshot = { version: 1 | 2 | 3 | 4 | 5; records: OrcaLedgerRecord[] };
 
 function needsCardFormat(records: OrcaLedgerRecord[]) {
   return records.some(r => r.dmDisplay !== undefined || r.outboundCard !== undefined);
+}
+
+function hasCombinedDisplay(records: OrcaLedgerRecord[]) {
+  return records.some(r => r.dmLiveCard && r.dmDisplay);
 }
 
 // Old dispatchers interpret a settled /stop row as an ordinary received slash
@@ -649,11 +653,12 @@ async function readEnvelope(file: string): Promise<Snapshot> {
   }
   try {
     const snapshot = JSON.parse(bytes);
-    requireThat([1, 2, 3, 4].includes(snapshot?.version) && Array.isArray(snapshot.records) &&
+    requireThat([1, 2, 3, 4, 5].includes(snapshot?.version) && Array.isArray(snapshot.records) &&
       hash(JSON.stringify(snapshot.records)) === snapshot.checksum, 'invalid_snapshot');
     validateRecords(snapshot.records);
     requireThat(snapshot.version >= 3 || !needsCardFormat(snapshot.records), 'invalid_snapshot');
-    requireThat(snapshot.version === 4 || !snapshot.records.some((r: OrcaLedgerRecord) => r.dmLiveCard), 'invalid_snapshot');
+    requireThat(snapshot.version >= 4 || !snapshot.records.some((r: OrcaLedgerRecord) => r.dmLiveCard), 'invalid_snapshot');
+    requireThat(snapshot.version === 5 || !hasCombinedDisplay(snapshot.records), 'invalid_snapshot');
     return snapshot;
   } catch {
     throw new LedgerError('orca_ledger_invalid_snapshot');
@@ -848,8 +853,9 @@ export function createOrcaMessageLedger(options: {
         if (index < 0) records.push(record);
         else records[index] = record;
         validateRecords(records);
-        // Older writers must never treat a live-card row as eligible for a legacy reply.
-        const format = version === 4 || records.some(r => r.dmLiveCard) ? 4
+        // V4 readers reject a source row with both display intents.
+        const format = version === 5 || hasCombinedDisplay(records) ? 5
+          : version === 4 || records.some(r => r.dmLiveCard) ? 4
           : version === 3 || needsCardFormat(records) ? 3 : version === 2 || needsFormatFence(records) ? 2 : 1;
         await writeSnapshot(filePath, format, records);
         return record;
@@ -956,8 +962,7 @@ export function createOrcaMessageLedger(options: {
     async recordInbound(input, allowed) {
       requireThat(input && validSource(input.source) && id(input.scopeId) && optionalId(input.orcaSessionId) &&
         typeof input.inboundText === 'string' && (!(input.dmFinalCard || input.dmLiveCard) ||
-          !input.typing && !(input.dmFinalCard && input.dmLiveCard) && input.orcaSessionId &&
-          hasOrcaDmSource(input.source)), 'invalid_input');
+          !input.typing && input.orcaSessionId && hasOrcaDmSource(input.source)), 'invalid_input');
       const { appId, messageId, chatId, replyToMessageId, threadId, topicRootId, chatType, senderId, senderIdType } = input.source;
       const original = input.source.original && { ...input.source.original };
       const stopOrigin = input.source.stopOrigin && { ...input.source.stopOrigin };

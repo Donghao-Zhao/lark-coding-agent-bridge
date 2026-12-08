@@ -64,6 +64,8 @@ export class OrcaTyping {
   private timer?: NodeJS.Timeout;
   private stopped = false;
   private scanning = false;
+  private connected = true;
+  private connectionEpoch = 0;
   private readonly active = new Set<string>();
   private readonly revisit = new Set<string>();
   private readonly waitSamples = new Map<string, OrcaWaitDisplay>();
@@ -74,6 +76,7 @@ export class OrcaTyping {
 
   /** One observation lifetime per adapter run, scoped to this connection. */
   watch(key: string) {
+    const epoch = this.connectionEpoch;
     let sample: OrcaWaitDisplay | undefined;
     let closed = false;
     const clear = () => {
@@ -85,7 +88,7 @@ export class OrcaTyping {
     };
     const close = () => { closed = true; clear(); };
     return { close, observe: (next: OrcaWaitDisplay) => {
-      if (closed || this.stopped) return;
+      if (closed || this.stopped || !this.connected || epoch !== this.connectionEpoch) return;
       if (next.state === 'unavailable') {
         clear();
         return;
@@ -99,6 +102,16 @@ export class OrcaTyping {
       this.waitSamples.set(key, sample);
       this.wake(key, true);
     } };
+  }
+
+  setConnected(up: boolean): void {
+    if (up === this.connected) return;
+    this.connected = up;
+    if (up) return;
+    this.connectionEpoch++;
+    const observed = [...this.waitSamples.keys()];
+    this.waitSamples.clear();
+    for (const key of observed) this.wake(key, true);
   }
 
   private currentWait = (row: OrcaLedgerRecord) => {

@@ -78,7 +78,10 @@ export class OrcaImDispatcher {
     return source.chatType === 'p2p' && (this.dmFinalCardEnabled() || this.dmLiveCardEnabled());
   }
 
-  setCardConnected(up: boolean): void { this.liveCards.setConnected(up); }
+  setConnected(up: boolean): void {
+    this.liveCards.setConnected(up);
+    this.typing.setConnected(up);
+  }
 
   private mayAdmit(source: OrcaLedgerSource): boolean {
     if (this.requiresDmSource(source)) return hasOrcaDmSource(source) && this.opts.allowed(source);
@@ -120,9 +123,11 @@ export class OrcaImDispatcher {
         const checkedDm = this.requiresDmSource(source);
         if (checkedDm && (!hasOrcaDmSource(source) || !this.opts.allowed(source))) return;
         const stage = checkedDm && typing;
+        const live = stage && this.dmLiveCardEnabled();
+        const reactions = stage && this.dmFinalCardEnabled();
         const input = { source, scopeId, inboundText: msg.content, orcaSessionId: this.target,
-          ...(stage && this.dmLiveCardEnabled() ? { dmLiveCard: true as const }
-            : stage ? { dmFinalCard: true as const } : typing ? { typing: true as const } : {}) };
+          ...(live && { dmLiveCard: true as const }),
+          ...(reactions ? { dmFinalCard: true as const } : typing && !live ? { typing: true as const } : {}) };
         const { record, duplicate } = await this.opts.ledger.recordInbound(input, checkedDm ? this.opts.allowed : undefined);
         if (!duplicate && record.dmLiveCard) this.liveCards.schedule(record.key);
         if (!duplicate && (record.typing || record.dmDisplay)) this.typing.wake(record.key);

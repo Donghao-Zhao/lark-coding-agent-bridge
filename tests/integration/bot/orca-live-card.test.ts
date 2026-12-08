@@ -135,6 +135,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   try {
+    service.addGate.release();
+    service.deleteGate.release();
     for (const barrier of gates) barrier.release();
     await Promise.all(['read', 'send', 'wait', 'wait-tokA', 'wait-tokB'].map(release));
     await channel?.disconnect();
@@ -149,10 +151,10 @@ afterEach(async () => {
   }
 });
 
-async function open(dmLiveCard = true) {
+async function open(dmLiveCard = true, dmFinalCard = true) {
   const cfg = createDefaultProfileConfig({
     agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs: 15000, mentionGroups: [listed],
-      dmFinalCard: true, dmLiveCard },
+      dmFinalCard, dmLiveCard },
     accounts: { app: { id: appId, tenant: 'feishu', secret: 'synthetic-stage2' } },
     access: { allowedUsers: [allowed], allowedChats: [], admins: [], requireMentionInGroup: true },
   });
@@ -211,11 +213,26 @@ function interceptLedger(edit: (store: ledgerModule.OrcaMessageLedger) => void) 
   });
 }
 
+function ownReactions(id: string) {
+  return service.visible(id).filter(r => r.operator.operator_type === 'app' && r.operator.operator_id === appId &&
+    ['OneSecond', 'Typing'].includes(r.reaction_type.emoji_type)).map(r => r.reaction_type.emoji_type);
+}
+
+async function settledReactions(id: string) {
+  await vi.waitFor(async () => {
+    const r = await row(id);
+    expect(r?.dmDisplay?.oneSecond.phase).toBe('settled');
+    if (r?.typing) expect(r.typing.phase).toBe('settled');
+    expect(ownReactions(id)).toEqual([]);
+  }, poll);
+}
+
 it('opens authorized sources at intake and coalesces trustworthy progress on the same reply', async () => {
   await hold('read');
   await hold('wait');
   const { inject } = await open();
   const aId = 'om_live_a', bId = 'om_live_b';
+  const untouched = service.seed(aId);
   await inject(message(aId));
   await inject(message(aId));
   await inject(message('om_denied', { sender: other }));
@@ -225,9 +242,17 @@ it('opens authorized sources at intake and coalesces trustworthy progress on the
   await contents(bId, '已收到，准备处理');
   expect(await row('om_denied')).toBeUndefined();
   expect(await row('om_wrong_app')).toBeUndefined();
+  expect(service.events('add', 'om_denied')).toEqual([]);
+  expect(service.events('add', 'om_wrong_app')).toEqual([]);
   expect(sent()).toHaveLength(0);
   expect(fake.mounts).toHaveLength(2);
-  expect(service.events('add')).toHaveLength(0);
+  for (const id of [aId, bId]) {
+    await vi.waitFor(async () => expect((await row(id))?.dmDisplay?.oneSecond).toMatchObject({
+      phase: 'present', evidence: 'create_receipt',
+    }), poll);
+    expect(ownReactions(id)).toEqual(['OneSecond']);
+    expect(service.events('admission', id)).toEqual([{ op: 'admission', id, persisted: true }]);
+  }
   await release('read');
   const a = await accepted(aId);
   await vi.waitFor(() => expect(waits(a.requestId)).toHaveLength(1), poll);
@@ -237,8 +262,11 @@ it('opens authorized sources at intake and coalesces trustworthy progress on the
   await contents(aId, '已排队');
   await overrideWait(a, { status: 'timed_out', stage: 'submitted' });
   await contents(aId, '已提交');
+  expect(ownReactions(aId)).toEqual(['OneSecond']);
   await overrideWait(a, { status: 'timed_out', stage: 'turn_running' });
   await contents(aId, '正在处理');
+  await vi.waitFor(() => expect(ownReactions(aId)).toEqual(['Typing']), poll);
+  expect((await row(aId))?.dmDisplay?.observation).toMatchObject({ requestId: a.requestId, state: 'running' });
   expect(waits(a.requestId).at(-1)?.timeoutSeconds).toBe(3);
   const n = fake.updates.length;
   await overrideWait(a, { status: 'timed_out', stage: 'turn_running' });
@@ -248,6 +276,12 @@ it('opens authorized sources at intake and coalesces trustworthy progress on the
   await release('wait');
   await delivered(aId);
   await delivered(bId);
+  await Promise.all([settledReactions(aId), settledReactions(bId)]);
+  expect((await row(aId))?.dmDisplay?.oneSecond.evidence).toBe('delete_receipt');
+  expect((await row(aId))?.typing?.evidence).toBe('delete_receipt');
+  expect(service.events('add', aId).map(e => e.emoji)).toEqual(['OneSecond', 'Typing']);
+  expect(service.events('delete', aId).map(e => e.emoji)).toEqual(['OneSecond', 'Typing']);
+  expect(service.visible(aId)).toEqual(untouched);
   expect(fake.visible(aId)).toBe(body());
   expect(fake.visible(bId)).toBe(body('B'));
   expect(sent()).toHaveLength(2);
@@ -267,10 +301,13 @@ it.each([
     await vi.waitFor(() => expect(waits(a.requestId).at(i)?.timeoutSeconds).toBe(n), poll);
     // The first call is unheld. Its fixture installs the hold for the next call.
     if (i === 0) continue;
+    if (i === 1 && kind !== 'slow-read') await vi.waitFor(() => expect(ownReactions(id)).toEqual(['Typing']), poll);
     if (i === seconds.length - 1) await contents(id, visible);
+    if (i === seconds.length - 1 && kind !== 'slow-read') await settledReactions(id);
     await release('wait');
   }
   await delivered(id);
+  await settledReactions(id);
   expect(fake.visible(id)).toBe(body());
   expect(sent()).toHaveLength(1);
   expect(waits(a.requestId)).toHaveLength(seconds.length);
@@ -299,6 +336,8 @@ it('rereads a fast verified answer before first create and mounts the answer fra
   await delivered(id);
   expect(fake.creates).toEqual([body()]);
   expect(fake.updates).toEqual([]);
+  await settledReactions(id);
+  expect(service.events('add', id).map(e => e.emoji)).not.toContain('Typing');
   expect(sent()).toHaveLength(1);
 });
 
@@ -456,11 +495,64 @@ it('reads a prior V3 final-card delivery and never opens a live card for its red
   await h.inject(message(legacyId));
   await h.inject(message(liveId, { text: 'tokB' }));
   await delivered(liveId);
-  expect(JSON.parse(await readFile(ledger.filePath, 'utf8')).version).toBe(4);
+  expect(JSON.parse(await readFile(ledger.filePath, 'utf8')).version).toBe(5);
   expect((await row(legacyId))?.dmLiveCard).toBeUndefined();
   expect(service.events('reply', legacyId)).toHaveLength(1);
   expect(fake.mounts.map(req => req.path.message_id)).toEqual([liveId]);
   expect(sent()).toHaveLength(2);
+}, 12000);
+
+it('preserves old V4 card-only deliveries without backfilling their reactions', async () => {
+  const oldId = 'om_v4_card_only', newId = 'om_v5_reactions';
+  let h = await open(true, false);
+  await h.inject(message(oldId));
+  const old = await delivered(oldId);
+  expect(JSON.parse(await readFile(ledger.filePath, 'utf8')).version).toBe(4);
+  expect(old.dmDisplay).toBeUndefined();
+  await channel?.disconnect();
+  h = await open();
+  await h.inject(message(oldId));
+  await h.inject(message(newId, { text: 'tokB' }));
+  await delivered(newId);
+  await settledReactions(newId);
+  expect(JSON.parse(await readFile(ledger.filePath, 'utf8')).version).toBe(5);
+  expect(await row(oldId)).toEqual(old);
+  expect(service.events('add', oldId)).toEqual([]);
+  expect(service.events('delete', oldId)).toEqual([]);
+  expect(fake.mounts.map(r => r.path.message_id)).toEqual([oldId, newId]);
+  expect(sent()).toHaveLength(2);
+}, 12000);
+
+it('keeps reaction receipts, card delivery and Home release independent', async () => {
+  const id = 'om_reaction_io', mountReceipt = gate();
+  fake.mountReceipt.set(id, mountReceipt.promise);
+  await hold('read');
+  await hold('wait');
+  const { inject } = await open();
+  await inject(message(id));
+  await contents(id, '已收到，准备处理');
+  await vi.waitFor(() => expect(ownReactions(id)).toEqual(['OneSecond']), poll);
+  await release('read');
+  const a = await accepted(id);
+  await vi.waitFor(() => expect(waits(a.requestId)).toHaveLength(1), poll);
+  await overrideWait(a, { status: 'timed_out', stage: 'turn_running' });
+  await vi.waitFor(async () => {
+    const r = await row(id);
+    expect(r?.typing?.phase).toBe('present');
+    expect(r?.dmDisplay?.oneSecond.evidence).toBe('delete_receipt');
+    expect(r?.dmLiveCard?.replyId).toBeUndefined();
+  }, poll);
+  service.deleteMode = 'hold-receipt';
+  await release('wait');
+  await vi.waitFor(async () => expect((await row(id))?.typing?.phase).toBe('remove_unknown'), poll);
+  await vi.waitFor(() => expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' }), poll);
+  mountReceipt.release();
+  await delivered(id);
+  expect((await row(id))?.typing?.phase).toBe('remove_unknown');
+  service.deleteGate.release();
+  await settledReactions(id);
+  expect((await row(id))?.typing?.evidence).toBe('delete_receipt');
+  expect(sent()).toHaveLength(1);
 }, 12000);
 
 it('finishes a mounted initial frame with stop if its mount receipt arrives after stop', async () => {
@@ -529,7 +621,7 @@ it.each(['stop', 'revocation'] as const)('rechecks %s after an answer intent is 
   expect((await row(id))?.sentReply).toBeUndefined();
 }, 12000);
 
-it('withdraws old connection progress samples and leaves the original wait running', async () => {
+it.each(['accepted', 'running'] as const)('withdraws old connection progress from %s and leaves the original wait running', async prior => {
   const id = 'om_reconnect';
   await hold('wait');
   const h = await open();
@@ -537,14 +629,22 @@ it('withdraws old connection progress samples and leaves the original wait runni
   await contents(id, 'Orca 已受理');
   const a = await accepted(id);
   await vi.waitFor(() => expect(waits(a.requestId)).toHaveLength(1), poll);
-  await overrideWait(a, { status: 'timed_out', stage: 'turn_running' });
-  await contents(id, '正在处理');
+  if (prior === 'running') {
+    await overrideWait(a, { status: 'timed_out', stage: 'turn_running' });
+    await contents(id, '正在处理');
+    await vi.waitFor(() => expect(ownReactions(id)).toEqual(['Typing']), poll);
+  }
   h.reconnect();
   await contents(id, 'Orca 已受理');
+  if (prior === 'running') await settledReactions(id);
   await overrideWait(a, { status: 'timed_out', stage: 'queued' });
+  await overrideWait(a, { status: 'timed_out', stage: 'turn_running' });
   expect(fake.updates.some(r => r.text === '已排队')).toBe(false);
   await release('wait');
   await delivered(id);
+  await settledReactions(id);
+  const typingAdds = service.events('add', id).filter(e => e.emoji === 'Typing');
+  expect(typingAdds).toHaveLength(prior === 'running' ? 1 : 0);
   expect(sent()).toHaveLength(1);
   expect(fake.visible(id)).toBe(body());
 }, 12000);
@@ -664,5 +764,6 @@ it.each(['answer', 'stop', 'revocation'] as const)('orders %s with progress from
     expect((await row(id))?.sentReply).toBeUndefined();
     expect(fake.updates.some(u => u.text === body())).toBe(false);
   }
+  await settledReactions(id);
   expect(fake.mounted.get(id)).toHaveLength(1);
 }, 12000);

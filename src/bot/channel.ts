@@ -443,7 +443,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       }).catch((err) => log.fail('comment', err));
     },
     reconnecting: () => {
-      orca?.setCardConnected(false);
+      orca?.setConnected(false);
       consecutiveReconnects++;
       log.warn('ws', 'reconnecting', { consecutive: consecutiveReconnects });
       reportMetric('ws_reconnect', 1, { kind: 'ws' });
@@ -455,7 +455,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       }
     },
     reconnected: () => {
-      orca?.setCardConnected(true);
+      orca?.setConnected(true);
       if (consecutiveReconnects > 1) {
         log.info('ws', 'recovered', { afterAttempts: consecutiveReconnects });
       } else {
