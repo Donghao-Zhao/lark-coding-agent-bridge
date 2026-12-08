@@ -302,6 +302,55 @@ it('rereads a fast verified answer before first create and mounts the answer fra
   expect(sent()).toHaveLength(1);
 });
 
+it('mounts only the durable intake frame when create spans a reconnect', async () => {
+  const id = 'om_first_mount_reconnect';
+  const beforeCreate = gate(), startCreate = gate(), entityCreated = gate(), createReceipt = gate(), mountReceipt = gate();
+  interceptLedger(store => {
+    const start = store.startLiveCardCall;
+    let held = false;
+    store.startLiveCardCall = async (...args) => {
+      if (!held) { held = true; beforeCreate.release(); await startCreate.promise; }
+      return start(...args);
+    };
+  });
+  const create = fake.create;
+  fake.create = async request => {
+    const result = await create(request);
+    entityCreated.release();
+    await createReceipt.promise;
+    return result;
+  };
+  fake.mountReceipt.set(id, mountReceipt.promise);
+  await hold('wait');
+  const h = await open();
+  await h.inject(message(id));
+  await beforeCreate.promise;
+  const a = await accepted(id);
+  await vi.waitFor(() => expect(waits(a.requestId)).toHaveLength(1), poll);
+  await overrideWait(a, { status: 'timed_out', stage: 'turn_running' });
+  startCreate.release();
+  await entityCreated.promise;
+  const initial = (await row(id))?.dmLiveCard?.initial;
+  expect(initial?.frame).toBe('received');
+  expect(fake.mounts).toHaveLength(0);
+  h.reconnect();
+  createReceipt.release();
+  await contents(id, '已收到，准备处理');
+  expect(fake.mounts).toHaveLength(1);
+  expect(fake.mounts[0]?.data.uuid).toBe(initial?.uuid);
+  expect(fake.updates).toHaveLength(0);
+  mountReceipt.release();
+  await contents(id, 'Orca 已受理');
+  await release('wait');
+  const final = await delivered(id);
+  expect(final.accepted?.requestId).toBe(a.requestId);
+  expect(final.dmLiveCard?.initial).toEqual(initial);
+  expect(fake.creates).toEqual(['已收到，准备处理']);
+  expect(fake.visible(id)).toBe(body());
+  expect(sent()).toHaveLength(1);
+  await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
+}, 12000);
+
 it('allows the answer to overtake an in-flight progress write and rejects that late lower sequence', async () => {
   const id = 'om_late', stalled = gate(), finishStale = gate();
   fake.beforeUpdate = text => {

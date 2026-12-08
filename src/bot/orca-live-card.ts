@@ -164,7 +164,13 @@ export class OrcaLiveCards {
   private async step(key: string, job: Job): Promise<'done' | void> {
     const epoch = this.connectionEpoch;
     const select = (r: OrcaLedgerRecord) => {
-      if (epoch !== this.connectionEpoch || !this.canPublish(r) || r.stopRequestedBy && !r.dmLiveCard?.replyId) return;
+      if (epoch !== this.connectionEpoch || !this.canPublish(r)) return;
+      if (!r.dmLiveCard?.replyId) {
+        if (r.stopRequestedBy) return;
+        // Create can finish after a reconnect. The frozen entity must be
+        // safe to mount even when the current wait sample has expired.
+        return r.verifiedAnswer && job.answerReady ? 'answer' : 'received';
+      }
       const frame = selectFrame(r, job);
       if (job.progress?.epoch !== epoch || !job.progress.inFlight || terminalLiveFrame(frame)) return frame;
     };
