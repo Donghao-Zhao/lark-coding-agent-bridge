@@ -10,10 +10,17 @@ export const toolTrialReceiptFile = (ledgerFile: string) => join(dirname(ledgerF
 const digest = (text: string | Buffer) => createHash('sha256').update(text).digest('hex');
 const serviceStartedAt = Date.now() - process.uptime() * 1_000;
 const digestPattern = /^[a-f0-9]{64}$/u;
-export type OrcaToolTrialGrant = { id: string; grantSha256: string };
+// Old settled tool rows have no profile. They remain readable in V5 but do
+// not confer admission or resume authority for any profile.
+export type OrcaToolTrialGrant = { id: string; grantSha256: string; profile?: string };
+export function validOrcaToolTrialProfile(profile: unknown): profile is string {
+  return typeof profile === 'string' && profile.length > 0 && profile !== '.' && profile !== '..' &&
+    !/[\u0000-\u001f\s/\\:*?"<>|]/u.test(profile);
+}
 export function validOrcaToolTrialGrant(value: OrcaToolTrialGrant, text: string) {
   return value && typeof value.id === 'string' && value.id === toolTrialIdFromText(text) &&
-    typeof value.grantSha256 === 'string' && digestPattern.test(value.grantSha256);
+    typeof value.grantSha256 === 'string' && digestPattern.test(value.grantSha256) &&
+    (value.profile === undefined || validOrcaToolTrialProfile(value.profile));
 }
 
 const sameIdentity = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.uid === b.uid;
@@ -41,17 +48,17 @@ function privateFile(path: string, max: number) {
 
 /** The random input only selects an owner-installed one-shot grant. The
  * ledger atomically records the first source and consumes the send claim. */
-export function approvedOrcaToolTrial(ledgerFile: string, source: OrcaLedgerSource, session: string, text: string) {
+export function approvedOrcaToolTrial(ledgerFile: string, source: OrcaLedgerSource, session: string, text: string, profile?: string) {
   const id = toolTrialIdFromText(text);
   const original = source.original;
-  if (!id || source.chatType !== 'p2p' || original?.chatType !== 'p2p' || original.senderType !== 'user' ||
+  if (!id || !validOrcaToolTrialProfile(profile) || source.chatType !== 'p2p' || original?.chatType !== 'p2p' || original.senderType !== 'user' ||
       original.appId !== source.appId || original.chatId !== source.chatId || original.senderOpenId !== source.senderId ||
       source.replyToMessageId !== source.messageId) return;
   try {
     const grant = privateFile(toolTrialReceiptFile(ledgerFile), 2048);
     const trial = JSON.parse(grant.bytes.toString('utf8'));
     const now = Date.now();
-    if (trial.version !== 1 || trial.id !== id || trial.pid !== process.pid ||
+    if (trial.version !== 1 || trial.id !== id || trial.profile !== profile || trial.pid !== process.pid ||
         !Number.isSafeInteger(trial.armedAt) || trial.armedAt < serviceStartedAt || trial.armedAt > now ||
         !Number.isSafeInteger(trial.expiresAt) || trial.expiresAt <= now ||
         trial.appId !== source.appId || trial.ownerOpenId !== original.senderOpenId || trial.chatId !== source.chatId ||
@@ -60,6 +67,6 @@ export function approvedOrcaToolTrial(ledgerFile: string, source: OrcaLedgerSour
     const fixture = privateFile(toolTrialFixture(id), 128);
     if (!/^ORCA-READ-ONLY-FIXTURE-[a-f0-9]{32}\n$/u.test(fixture.bytes.toString('utf8')) || digest(fixture.bytes) !== trial.fixtureSha256) return;
     const grantSha256 = digest(grant.bytes);
-    if (grant.current() && fixture.current() && Date.now() < trial.expiresAt) return { id, grantSha256 };
+    if (grant.current() && fixture.current() && Date.now() < trial.expiresAt) return { id, grantSha256, profile };
   } catch { /* An absent, invalid or revoked grant cannot authorize a tool. */ }
 }

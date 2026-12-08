@@ -2,8 +2,10 @@ import type { OrcaPrepared } from './checkpoint';
 import { isRequestId } from './send';
 import { toolTrialCommand, toolTrialIdFromText } from './tool-trial';
 
-// Two spare entries in the second read let a full count-limited window grow without shifting.
 export const readLimit = 100;
+// Reserve the whole suffix before sending so a count-limited read can retain
+// every baseline entry. Only the one-tool trial expects a third entry.
+export const orcaBaselineReadLimit = (toolTrial: boolean) => readLimit - (toolTrial ? 3 : 2);
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 type Entry = Record<string, unknown>;
@@ -83,7 +85,7 @@ export function frame(text: string, nonce: string, trial?: string) {
 function validBaseline(value: unknown): value is OrcaPrepared['baseline'] {
   if (!isRecord(value) || !Array.isArray(value.entries) || typeof value.limited !== 'boolean') return false;
   const e = value.entries;
-  return e.length <= readLimit - 2 && e.every(validEntry) && e.at(-1)?.kind === 'message' &&
+  return e.length <= orcaBaselineReadLimit(false) && e.every(validEntry) && e.at(-1)?.kind === 'message' &&
     e.at(-1)?.role === 'assistant' && (value.limited || !e.some(entry => entry.shortened === true));
 }
 

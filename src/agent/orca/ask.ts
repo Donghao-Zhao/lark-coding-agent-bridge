@@ -7,7 +7,7 @@ import { OrcaSendNotAdmitted, isRequestId, sendOrcaText, validChatReceipt, valid
 import { acquireOrcaHome, recoverStoppedOrcaTerminal } from './home-lock';
 import { hasOwnSuccessfulTurn, isBodylessTerminalProof, OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
   type OrcaTerminal, type OrcaWaitDisplay } from './checkpoint';
-import { frame, isRecord, readLimit, toolSummary, validPrepared, validEntry, validCompletedTool } from './prepared';
+import { frame, isRecord, orcaBaselineReadLimit, readLimit, toolSummary, validPrepared, validEntry, validCompletedTool } from './prepared';
 
 const localTarget = ['--environment=local', '--json'];
 const ordinaryWaitSeconds = 12;
@@ -276,7 +276,7 @@ export async function askOrcaText(
   }
   try {
     if (!accepted) {
-      const before = await readChat(session, id, readLimit - 2, remaining(deadline), signal);
+      const before = await readChat(session, id, orcaBaselineReadLimit(checkpoint?.toolTrialId !== undefined), remaining(deadline), signal);
       if (text.includes(nonce) || JSON.stringify(before.entries).includes(nonce)) {
         throw new Error('Orca reply marker already present before send.');
       }

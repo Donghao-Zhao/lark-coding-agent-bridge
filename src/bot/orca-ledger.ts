@@ -8,7 +8,7 @@ import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof
   type OrcaTerminal, type OrcaWaitDisplay } from '../agent/orca/checkpoint';
 import { validateOrcaSession, validateOrcaText } from '../agent/orca/send';
 import { frame } from '../agent/orca/prepared';
-import { validOrcaToolTrialGrant, type OrcaToolTrialGrant } from '../agent/orca/tool-trial';
+import { validOrcaToolTrialGrant, validOrcaToolTrialProfile, type OrcaToolTrialGrant } from '../agent/orca/tool-trial';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
 import { renderLiveCard, terminalLiveFrame, validLiveCardProgress, validLiveCardThoughts, type LiveCardFrame, type LiveCardIntent, type LiveCardPayload,
@@ -180,8 +180,8 @@ export interface OrcaMessageLedger {
   readonly filePath: string;
   now(): number;
   recordInbound(input: Inbound, allowed?: (source: OrcaLedgerSource) => boolean): Promise<{ record: OrcaLedgerRecord; duplicate: boolean }>;
-  prepareSend(key: string, prepared: OrcaPrepared, guarded?: boolean): Promise<OrcaLedgerRecord>;
-  claimSend(key: string, nonce: string, toolTrial?: OrcaToolTrialGrant): Promise<OrcaLedgerRecord>;
+  prepareSend(key: string, prepared: OrcaPrepared, guarded?: boolean, currentToolTrialProfile?: () => string | undefined): Promise<OrcaLedgerRecord>;
+  claimSend(key: string, nonce: string, toolTrial?: OrcaToolTrialGrant, currentToolTrialProfile?: () => string | undefined): Promise<OrcaLedgerRecord>;
   startToolTrialSend<T>(key: string, nonce: string, toolTrial: OrcaToolTrialGrant, start: (record: OrcaLedgerRecord) => { pending: Promise<T> } | undefined):
     Promise<{ pending: Promise<T> } | undefined>;
   recordSendNotAdmitted(key: string, nonce: string): Promise<OrcaLedgerRecord>;
@@ -460,7 +460,7 @@ function validateRecord(r: OrcaLedgerRecord): void {
   if (r.toolTrial !== undefined) {
     check(validOrcaToolTrialGrant(r.toolTrial, r.inboundText) &&
       r.dmDisplay && r.dmLiveCard && r.source.original && hasOrcaDmSource(r.source) && !r.stopCommand &&
-      Object.keys(r.toolTrial).every(key => key === 'id' || key === 'grantSha256' || key === 'claimed') &&
+      Object.keys(r.toolTrial).every(key => key === 'id' || key === 'grantSha256' || key === 'profile' || key === 'claimed') &&
       (r.toolTrial.claimed === undefined || r.toolTrial.claimed === true) &&
       (r.sendGate !== 'started' || r.toolTrial.claimed === true) && (!r.accepted || r.toolTrial.claimed === true) &&
       (!r.prepared || r.prepared.prompt === frame(r.inboundText, r.prepared.nonce, r.toolTrial.id)));
@@ -983,7 +983,7 @@ export function createOrcaMessageLedger(options: {
       requireThat(input && validSource(input.source) && id(input.scopeId) && optionalId(input.orcaSessionId) &&
         typeof input.inboundText === 'string' && (!(input.dmFinalCard || input.dmLiveCard) ||
           !input.typing && input.orcaSessionId && hasOrcaDmSource(input.source)) &&
-        (input.toolTrial === undefined || validOrcaToolTrialGrant(input.toolTrial, input.inboundText) &&
+        (input.toolTrial === undefined || validOrcaToolTrialGrant(input.toolTrial, input.inboundText) && validOrcaToolTrialProfile(input.toolTrial.profile) &&
           input.dmFinalCard && input.dmLiveCard && input.source.original), 'invalid_input');
       const { appId, messageId, chatId, replyToMessageId, threadId, topicRootId, chatType, senderId, senderIdType } = input.source;
       const original = input.source.original && { ...input.source.original };
@@ -1016,33 +1016,36 @@ export function createOrcaMessageLedger(options: {
           ...(input.typing && { typing: pendingReaction(at) }),
           ...(input.dmFinalCard && { dmDisplay: { oneSecond: pendingReaction(at, 'OneSecond') } }),
           ...(input.dmLiveCard && { dmLiveCard: {} }),
-          ...(input.toolTrial && { toolTrial: { id: input.toolTrial.id, grantSha256: input.toolTrial.grantSha256 } }) };
+          ...(input.toolTrial && { toolTrial: { id: input.toolTrial.id, grantSha256: input.toolTrial.grantSha256, profile: input.toolTrial.profile } }) };
       });
       return { record: needed(record), duplicate };
     },
-    prepareSend: (key, prepared, guarded) => update(key, (r, at) => {
+    prepareSend: (key, prepared, guarded, currentToolTrialProfile) => update(key, (r, at) => {
       if (r.stopRequestedBy) return r;
       requireThat(r.status === 'received' && !r.stopCommand, 'invalid_state');
       requireThat(validPrepared(prepared) && equal(prepared, preparedPart(prepared)) &&
         prepared.dispatchToken === r.dispatchToken && (!r.orcaSessionId || matchesTarget(r.orcaSessionId, prepared)), 'conflict');
-      if (r.toolTrial) requireThat(!r.toolTrial.claimed && guarded &&
+      if (r.toolTrial) requireThat(!r.toolTrial.claimed && guarded && !!r.toolTrial.profile && r.toolTrial.profile === currentToolTrialProfile?.() &&
         prepared.prompt === frame(r.inboundText, prepared.nonce, r.toolTrial.id), 'conflict');
       return change(r, at, { status: 'send_prepared', prepared: JSON.parse(JSON.stringify(prepared)),
         sendPreparedAt: at, sendGate: guarded ? 'prepared' : undefined, lastOutcome: undefined, nextRetryAt: undefined,
         orcaSessionId: r.orcaSessionId ?? prepared.session });
     }),
-    claimSend: (key, nonce, toolTrial) => update(key, (r, at) => {
+    claimSend: (key, nonce, toolTrial, currentToolTrialProfile) => update(key, (r, at) => {
       if (r.stopRequestedBy) return r;
       requireThat(r.status === 'send_prepared' && r.sendGate === 'prepared' && !r.sendNotAdmitted &&
         r.prepared?.nonce === nonce && toolTrial?.id === r.toolTrial?.id &&
         toolTrial?.grantSha256 === r.toolTrial?.grantSha256 && !r.toolTrial?.claimed, 'conflict');
+      if (r.toolTrial) requireThat(!!r.toolTrial.profile && r.toolTrial.profile === toolTrial?.profile &&
+        r.toolTrial.profile === currentToolTrialProfile?.(), 'conflict');
       return change(r, at, { sendGate: 'started', ...(r.toolTrial && { toolTrial: { ...r.toolTrial, claimed: true } }) });
     }),
     startToolTrialSend: (key, nonce, toolTrial, start) => safe(() => withSnapshotLock(filePath, async () => {
       const r = needed(await get(key));
       if (r.status !== 'send_prepared' || r.sendGate !== 'started' || r.prepared?.nonce !== nonce ||
           r.stopRequestedBy || r.sendNotAdmitted || r.accepted || !r.toolTrial?.claimed ||
-          r.toolTrial.id !== toolTrial.id || r.toolTrial.grantSha256 !== toolTrial.grantSha256) return;
+          r.toolTrial.id !== toolTrial.id || r.toolTrial.grantSha256 !== toolTrial.grantSha256 ||
+          !r.toolTrial.profile || r.toolTrial.profile !== toolTrial.profile) return;
       // Order stop and dispatch under the ledger lock. Do not await the RPC.
       return start(r);
     })),

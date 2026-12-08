@@ -42,7 +42,7 @@ async function main() {
     const calls = fs.existsSync(file('calls.jsonl')) ? fs.readFileSync(file('calls.jsonl'), 'utf8').trimEnd().split('\n')
       .filter(Boolean).map(line => JSON.parse(line)) : [];
     const afterWait = calls.some(call => call.verb === 'wait');
-    record({ session, entries: entries.length });
+    record({ session, entries: entries.length, limit });
     const readRuntimeId = afterWait && scenario === 'post_wait_wrong_runtime' ? 'other-runtime' : runtimeId;
     const readHome = afterWait && scenario === 'post_wait_wrong_home' ? 'other-home' : orcaSessionId;
     return ok({ kind: 'chat', source: 'chat', orcaSessionId: readHome, state: 'done',
@@ -111,6 +111,7 @@ async function main() {
       if (scenario === 'answer_unverifiable' && /tokA/u.test(prompt)) assistant.shortened = true;
       entries.push({ kind: 'message', role: 'user', text: prompt });
       if (trial || scenario === 'tool_answer' || scenario === 'long_answer') entries.push({ kind: 'tool', name: 'shell', state: 'completed' });
+      if (trial && fs.existsSync(file('extra-trial-tool'))) entries.push({ kind: 'tool', name: 'read', state: 'completed' });
       entries.push(assistant);
       write('history.json', entries);
     }

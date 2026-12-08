@@ -173,7 +173,7 @@ afterEach(async () => {
   }
 });
 
-async function open(dmLiveCard = true, dmFinalCard = true, dmLiveThought?: boolean, timeoutMs = 15000, allowedUsers = [allowed]) {
+async function open(dmLiveCard = true, dmFinalCard = true, dmLiveThought?: boolean, timeoutMs = 15000, allowedUsers = [allowed], profile = 'stage2') {
   const cfg = createDefaultProfileConfig({
     agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs, mentionGroups: [listed],
       dmFinalCard, dmLiveCard, dmLiveThought },
@@ -181,7 +181,7 @@ async function open(dmLiveCard = true, dmFinalCard = true, dmLiveThought?: boole
     access: { allowedUsers, allowedChats: [], admins: [], requireMentionInGroup: true },
   });
   cfg.workspaces.default = tmp.workspace;
-  const paths = resolveAppPaths({ profile: 'stage2' });
+  const paths = resolveAppPaths({ profile });
   const controls: Controls = { cfg, profileConfig: cfg, profile: paths.profile, configPath: paths.configFile,
     processId: 'stage2', botOwnerId: owner, ownerRefreshState: 'unknown',
     async refreshOwner() {}, async exit() {}, async restart() {} };
@@ -307,10 +307,122 @@ async function armTrial(overrides: Record<string, unknown> = {}) {
   await writeFile(toolTrialFixture(id), fixture, { mode: 0o600, flag: 'wx' });
   await mkdir(dirname(ticket), { recursive: true, mode: 0o700 });
   const grant = { version: 1, id, pid: process.pid, armedAt: Date.now(), expiresAt: Date.now() + 60_000,
-    appId, ownerOpenId: owner, chatId: 'oc_dm_' + owner, session, messageSha256: hash(text), fixtureSha256: hash(fixture), ...overrides };
+    appId, ownerOpenId: owner, chatId: 'oc_dm_' + owner, session, profile: 'stage2',
+    messageSha256: hash(text), fixtureSha256: hash(fixture), ...overrides };
   await writeFile(ticket, JSON.stringify(grant), { mode: 0o600, flag: 'wx' });
   return { id, text, ticket, grant };
 }
+
+it.runIf(process.platform === 'darwin').each(['other profile', 'unnamed ticket', 'unnamed running profile'] as const)(
+  'does not bind a tool trial with %s on the same App, root, Home and PID', async mode => {
+    const trial = await armTrial(mode === 'unnamed ticket' ? { profile: undefined } : {});
+    const id = 'om_trial_profile';
+    const h = await open(true, true, true, undefined, [owner], mode === 'other profile' ? 'alternate-stage2' : 'stage2');
+    if (mode === 'unnamed running profile') h.controls.profile = '';
+    await h.inject(message(id, { sender: owner, text: trial.text }));
+    const final = await delivered(id);
+    expect(final.toolTrial).toBeUndefined();
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0]?.prompt).toContain('Use no outer code fence or tools.');
+    expect(sent()[0]?.prompt).not.toContain(toolTrialCommand(trial.id));
+    await settledReactions(id);
+  }, 10000);
+
+it.runIf(process.platform === 'darwin')('verifies a one-tool trial at a full count-limited answer window', async () => {
+  const trial = await armTrial();
+  const id = 'om_trial_full_window';
+  await writeFile(marker('history.json'), JSON.stringify(Array.from({ length: 105 }, (_, index) =>
+    ({ kind: 'message', role: 'assistant', text: `historical message ${index}` }))));
+  const h = await open(true, true, true, undefined, [owner]);
+  await h.inject(message(id, { sender: owner, text: trial.text }));
+  await vi.waitFor(async () => expect(['outbound_sent', 'failed_terminal']).toContain((await row(id))?.status), poll);
+  const final = await row(id);
+  const reads = readLines<{ verb: string; limit: number; entries: number }>(marker('calls.jsonl')).filter(call => call.verb === 'read');
+  expect(final?.status).toBe('outbound_sent');
+  expect(reads.map(({ limit, entries }) => ({ limit, entries }))).toEqual([{ limit: 97, entries: 105 }, { limit: 100, entries: 108 }]);
+  expect(final?.accepted?.baseline).toMatchObject({ limited: true });
+  expect(final?.accepted?.baseline.entries).toHaveLength(97);
+  expect(final?.verifiedAnswer?.text).toBe('ACK-' + trial.text + '\n\n工具 · shell 已完成（1 次）');
+  expect(final?.dmLiveCard?.replyId).toBe(final?.sentReply?.feishuMessageId);
+  expect(sent()).toHaveLength(1);
+  await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
+  await settledReactions(id);
+}, 12000);
+
+it('keeps two reserved entries for an ordinary full count-limited answer window', async () => {
+  const id = 'om_ordinary_full_window';
+  vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', 'ordinary_no_tool');
+  await writeFile(marker('history.json'), JSON.stringify(Array.from({ length: 105 }, (_, index) =>
+    ({ kind: 'message', role: 'assistant', text: `historical message ${index}` }))));
+  const h = await open();
+  h.controls.profile = '';
+  await h.inject(message(id));
+  const final = await delivered(id);
+  const reads = readLines<{ verb: string; limit: number; entries: number }>(marker('calls.jsonl')).filter(call => call.verb === 'read');
+  expect(reads.map(({ limit, entries }) => ({ limit, entries }))).toEqual([{ limit: 98, entries: 105 }, { limit: 100, entries: 107 }]);
+  expect(final.accepted?.baseline.entries).toHaveLength(98);
+  expect(final.verifiedAnswer?.text).toBe('ACK-A');
+  expect(sent()).toHaveLength(1);
+  await settledReactions(id);
+}, 12000);
+
+it.runIf(process.platform === 'darwin').each(['binding', 'claim'] as const)(
+  'checks the current trusted profile in the durable trial %s transaction', async step => {
+    const trial = await armTrial(), id = 'om_trial_profile_switch';
+    const entering = gate(), proceed = gate(), finished = gate();
+    interceptLedger(store => {
+      const wait = async () => { entering.release(); await proceed.promise; };
+      if (step === 'binding') {
+        const bind = store.recordInbound;
+        store.recordInbound = async (...args) => {
+          await wait();
+          try { return await bind(...args); }
+          finally { finished.release(); }
+        };
+      } else {
+        const claim = store.claimSend;
+        store.claimSend = async (...args) => { await wait(); return claim(...args); };
+        const denied = store.recordSendNotAdmitted;
+        store.recordSendNotAdmitted = async (...args) => {
+          const record = await denied(...args);
+          finished.release();
+          return record;
+        };
+      }
+    });
+    const h = await open(true, true, true, undefined, [owner]);
+    const injecting = h.inject(message(id, { sender: owner, text: trial.text }));
+    await entering.promise;
+    h.controls.profile = 'other-profile';
+    proceed.release();
+    await finished.promise;
+    await injecting;
+    const record = await row(id);
+    if (step === 'binding') expect(record).toBeUndefined();
+    else {
+      expect(record?.toolTrial).toMatchObject({ id: trial.id, profile: 'stage2' });
+      expect(record?.toolTrial?.claimed).toBeUndefined();
+      expect(record?.accepted).toBeUndefined();
+      await vi.waitFor(() => expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' }), poll);
+    }
+    expect(service.events('cli-send')).toHaveLength(0);
+  }, 12000);
+
+it.runIf(process.platform === 'darwin').each([1, 105])('declines a trial with an extra tool and %i old entries', async historySize => {
+  const trial = await armTrial();
+  const id = 'om_trial_extra_tool';
+  await writeFile(marker('history.json'), JSON.stringify(Array.from({ length: historySize }, (_, index) =>
+    ({ kind: 'message', role: 'assistant', text: `historical message ${index}` }))));
+  await writeFile(marker('extra-trial-tool'), '');
+  const h = await open(true, true, true, undefined, [owner]);
+  await h.inject(message(id, { sender: owner, text: trial.text }));
+  await contents(id, '未能取得可发送的答案');
+  const final = await row(id);
+  expect(final?.terminalFailure?.reasonCode).toBe('answer_unverifiable');
+  expect(final?.verifiedAnswer).toBeUndefined();
+  expect(sent()).toHaveLength(1);
+  await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
+}, 12000);
 
 it.runIf(process.platform === 'darwin')('renders the exact one-shot tool trial in source order on the original card', async () => {
   const trial = await armTrial();
@@ -397,7 +509,7 @@ it.runIf(process.platform === 'darwin')('consumes the trial before refusal and c
   await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
 }, 10000);
 
-it.runIf(process.platform === 'darwin').each(['ticket refreshed', 'owner refresh failed', 'sender revoked', 'stop', 'ask deadline'] as const)(
+it.runIf(process.platform === 'darwin').each(['ticket refreshed', 'owner refresh failed', 'sender revoked', 'profile switched', 'stop', 'ask deadline'] as const)(
   'proves the exact trial nonce was not admitted when %s after durable claim', async mode => {
     const trial = await armTrial();
     const id = 'om_trial_final_boundary', entering = gate(), proceed = gate(), denied = gate();
@@ -428,6 +540,7 @@ it.runIf(process.platform === 'darwin').each(['ticket refreshed', 'owner refresh
     }
     if (mode === 'owner refresh failed') h.controls.ownerRefreshState = 'failed';
     if (mode === 'sender revoked') h.cfg.access.allowedUsers = [];
+    if (mode === 'profile switched') h.controls.profile = 'other-profile';
     if (mode === 'stop') {
       const stop = message('om_trial_before_launch_stop', { sender: owner, text: '/stop' });
       stop.message.parent_id = id;
