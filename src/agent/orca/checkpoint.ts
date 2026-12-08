@@ -1,3 +1,5 @@
+import type { OrcaSendAccepted } from './send';
+
 export {
   inspectPreparedOrcaHome, recoverBodylessOrcaTerminal, recoverOrcaHomeAcceptance, recoverStoppedOrcaTerminal,
   releaseBodylessOrcaHome, releaseStoppedOrcaHome, releaseUnstartedOrcaHome,
@@ -81,6 +83,8 @@ export type OrcaRunCheckpoint = (
   | { mode: 'new'; dispatchToken: string;
       beforeSend(prepared: OrcaPrepared): Promise<void>;
       claimSend?(nonce: string): Promise<void>;
+      startToolTrialSend?(nonce: string, start: () => { pending: Promise<OrcaSendAccepted> }):
+        Promise<{ pending: Promise<OrcaSendAccepted> } | undefined>;
       onNotAdmitted?(): Promise<void>;
       // The optional monotonic deadline applies to the fresh display observer.
       onAccepted(accepted: OrcaAccepted, observationDeadline?: number): Promise<void> }

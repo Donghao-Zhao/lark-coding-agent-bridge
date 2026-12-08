@@ -132,7 +132,7 @@ export class OrcaImDispatcher {
         const live = stage && this.dmLiveCardEnabled();
         const reactions = stage && this.dmFinalCardEnabled();
         const toolTrial = live && reactions && this.opts.dmLiveThought?.() === true && this.opts.toolTrialOwner?.(source)
-          ? await approvedOrcaToolTrial(this.opts.ledger.filePath, source, this.opts.session, msg.content) : undefined;
+          ? approvedOrcaToolTrial(this.opts.ledger.filePath, source, this.opts.session, msg.content) : undefined;
         const input = { source, scopeId, inboundText: msg.content, orcaSessionId: this.target,
           ...(toolTrial && { toolTrial }),
           ...(live && { dmLiveCard: true as const }),
@@ -669,13 +669,13 @@ export class OrcaImDispatcher {
     if (signal.aborted) return;
     const toolTrial = initial.toolTrial;
     const toolTrialId = toolTrial?.id;
-    const trialStillAuthorized = async () => {
-      if (!toolTrial || !this.opts.toolTrialOwner?.(initial.source) || !this.mayAdmit(initial.source) || !this.dmLiveCardEnabled() || !this.dmFinalCardEnabled() ||
+    const trialStillAuthorized = (source = initial.source) => {
+      if (!toolTrial || !this.opts.toolTrialOwner?.(source) || !this.mayAdmit(source) || !this.dmLiveCardEnabled() || !this.dmFinalCardEnabled() ||
           this.opts.dmLiveThought?.() !== true) return;
-      const grant = await approvedOrcaToolTrial(ledger.filePath, initial.source, this.opts.session, initial.inboundText);
+      const grant = approvedOrcaToolTrial(ledger.filePath, source, this.opts.session, initial.inboundText);
       if (grant?.id === toolTrial.id && grant.grantSha256 === toolTrial.grantSha256) return grant;
     };
-    if (toolTrial && !initial.accepted && (toolTrial.claimed || !await trialStillAuthorized())) {
+    if (toolTrial && !initial.accepted && (toolTrial.claimed || !trialStillAuthorized())) {
       await ledger.recordRunOutcome(key, initial.revision, { kind: 'terminal', phase: 'send', reasonCode: 'authorization_denied' });
       return;
     }
@@ -754,7 +754,7 @@ export class OrcaImDispatcher {
           if (!this.mayAdmit(record.source)) throw new Error('orca-send-unavailable');
         },
         claimSend: async (nonce) => {
-          const grant = toolTrial ? await trialStillAuthorized() : undefined;
+          const grant = toolTrial ? trialStillAuthorized() : undefined;
           if (toolTrial && (signal.aborted || !grant || !this.mayAdmit(record.source))) throw new Error('orca-trial-unavailable');
           record = await ledger.claimSend(key, nonce, grant);
           if (record.stopRequestedBy || record.sendGate !== 'started' || !this.mayAdmit(record.source) ||
@@ -762,6 +762,10 @@ export class OrcaImDispatcher {
             throw new Error('orca-send-unavailable');
           }
         },
+        startToolTrialSend: toolTrial && ((nonce, start) => ledger.startToolTrialSend(key, nonce, toolTrial, latest => {
+          if (signal.aborted || !trialStillAuthorized(latest.source)) return;
+          return start();
+        })),
         onNotAdmitted: async () => {
           // The adapter still owns this lease. Commit positive non-admission
           // for its exact nonce before release, regardless of stop timing.

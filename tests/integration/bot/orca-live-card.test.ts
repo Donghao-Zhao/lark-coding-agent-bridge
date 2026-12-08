@@ -199,7 +199,7 @@ async function open(dmLiveCard = true, dmFinalCard = true, dmLiveThought?: boole
   });
   channel = await startChannel({ cfg, controls, appPaths: paths, agent: createRuntimeAgent(cfg, paths),
     sessions: new SessionStore(paths.sessionsFile), workspaces: new WorkspaceStore(paths.workspacesFile) });
-  return { cfg, inject: transport.inject, reconnect: () => { handlers.reconnecting?.(); handlers.reconnected?.(); } };
+  return { cfg, controls, inject: transport.inject, reconnect: () => { handlers.reconnecting?.(); handlers.reconnected?.(); } };
 }
 
 async function accepted(id: string) {
@@ -396,6 +396,80 @@ it.runIf(process.platform === 'darwin')('consumes the trial before refusal and c
   await settledReactions(id);
   await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
 }, 10000);
+
+it.runIf(process.platform === 'darwin').each(['ticket refreshed', 'owner refresh failed', 'sender revoked', 'stop', 'ask deadline'] as const)(
+  'proves the exact trial nonce was not admitted when %s after durable claim', async mode => {
+    const trial = await armTrial();
+    const id = 'om_trial_final_boundary', entering = gate(), proceed = gate(), denied = gate();
+    const recordedNonces: string[] = [];
+    interceptLedger(store => {
+      const launch = store.startToolTrialSend;
+      const prove = store.recordSendNotAdmitted;
+      store.startToolTrialSend = async (...args) => {
+        entering.release();
+        await proceed.promise;
+        return launch(...args);
+      };
+      store.recordSendNotAdmitted = async (key, nonce) => {
+        const r = await prove(key, nonce);
+        expect(r.sendNotAdmitted || r.terminalFailure?.reasonCode === 'stopped').toBeTruthy();
+        recordedNonces.push(nonce);
+        denied.release();
+        return r;
+      };
+    });
+    const h = await open(true, true, true, mode === 'ask deadline' ? 1850 : undefined, [owner]);
+    await h.inject(message(id, { sender: owner, text: trial.text }));
+    await entering.promise;
+    const claimed = await row(id);
+    expect(claimed).toMatchObject({ sendGate: 'started', toolTrial: { id: trial.id, claimed: true } });
+    if (mode === 'ticket refreshed') {
+      await writeFile(trial.ticket, JSON.stringify({ ...trial.grant, expiresAt: Number(trial.grant.expiresAt) + 60_000 }));
+    }
+    if (mode === 'owner refresh failed') h.controls.ownerRefreshState = 'failed';
+    if (mode === 'sender revoked') h.cfg.access.allowedUsers = [];
+    if (mode === 'stop') {
+      const stop = message('om_trial_before_launch_stop', { sender: owner, text: '/stop' });
+      stop.message.parent_id = id;
+      await h.inject(stop);
+      expect((await row(id))?.stopRequestedBy).toBeTruthy();
+    }
+    if (mode === 'ask deadline') await new Promise(resolve => setTimeout(resolve, 1900));
+    proceed.release();
+    await denied.promise;
+    await vi.waitFor(() => expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' }), poll);
+    // Replaying this same source must not re-consume it with a default prompt.
+    await h.inject(message(id, { sender: owner, text: trial.text }));
+    const final = await row(id);
+    expect(recordedNonces).toEqual([claimed?.prepared?.nonce]);
+    expect(final?.toolTrial).toMatchObject({ id: trial.id, claimed: true });
+    expect(final?.accepted).toBeUndefined();
+    expect(sent()).toHaveLength(0);
+    expect(service.events('cli-send')).toHaveLength(0);
+  }, 12000);
+
+it.runIf(process.platform === 'darwin')('lets stop commit after a trial launches while its CLI receipt is still held', async () => {
+  const trial = await armTrial();
+  const id = 'om_trial_after_launch';
+  await hold('send');
+  const h = await open(true, true, true, undefined, [owner]);
+  await h.inject(message(id, { sender: owner, text: trial.text }));
+  await vi.waitFor(() => expect(service.events('cli-send')).toHaveLength(1), poll);
+  await rm(trial.ticket);
+  const stop = message('om_trial_after_launch_stop', { sender: owner, text: '/stop' });
+  stop.message.parent_id = id;
+  await h.inject(stop);
+  expect((await row(id))?.stopRequestedBy).toBeTruthy();
+  expect((await row(id))?.accepted).toBeUndefined();
+  await release('send');
+  await vi.waitFor(() => expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' }), poll);
+  await contents(id, '已停止发送答案');
+  const final = await row(id);
+  expect(final?.accepted?.requestId).toBeTruthy();
+  expect(final?.sentReply).toBeUndefined();
+  expect(sent()).toHaveLength(1);
+  await settledReactions(id);
+}, 12000);
 
 it.runIf(process.platform === 'darwin')('resumes the accepted trial from its frozen prompt even after the ticket is removed', async () => {
   const trial = await armTrial();

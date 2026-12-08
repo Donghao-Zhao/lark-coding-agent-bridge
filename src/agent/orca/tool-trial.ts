@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, open } from 'node:fs/promises';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type BigIntStats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { OrcaLedgerSource } from '../../bot/orca-ledger';
 
@@ -17,32 +16,40 @@ export function validOrcaToolTrialGrant(value: OrcaToolTrialGrant, text: string)
     typeof value.grantSha256 === 'string' && digestPattern.test(value.grantSha256);
 }
 
-async function privateFile(path: string, max: number) {
+const sameIdentity = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.uid === b.uid;
+const sameVersion = (a: BigIntStats, b: BigIntStats) => sameIdentity(a, b) && a.size === b.size &&
+  a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+
+// A trial has two tiny owner-local files. Read them synchronously so that a
+// final authorization check and process launch share one dispatch turn.
+function privateFile(path: string, max: number) {
   const uid = process.getuid?.();
-  const dir = await lstat(dirname(path));
-  if (uid === undefined || !dir.isDirectory() || dir.uid !== uid || (dir.mode & 0o077) !== 0) throw new Error('unsafe-trial-dir');
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const parent = dirname(path);
+  const dir = lstatSync(parent, { bigint: true });
+  if (uid === undefined || !dir.isDirectory() || dir.uid !== BigInt(uid) || (dir.mode & 0o077n) !== 0n) throw new Error('unsafe-trial-dir');
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const file = await handle.stat();
-    if (!file.isFile() || file.uid !== uid || (file.mode & 0o077) !== 0 || file.size > max) throw new Error('unsafe-trial-file');
+    const file = fstatSync(fd, { bigint: true });
+    if (!file.isFile() || file.uid !== BigInt(uid) || (file.mode & 0o077n) !== 0n || file.size > BigInt(max)) throw new Error('unsafe-trial-file');
     const bytes = Buffer.alloc(max + 1);
-    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
-    if (bytesRead > max) throw new Error('oversize-trial-file');
-    return bytes.subarray(0, bytesRead);
-  } finally { await handle.close(); }
+    const bytesRead = readSync(fd, bytes, 0, bytes.length, 0);
+    if (BigInt(bytesRead) !== file.size || !sameVersion(file, fstatSync(fd, { bigint: true }))) throw new Error('changed-trial-file');
+    return { bytes: bytes.subarray(0, bytesRead), current: () => sameVersion(file, lstatSync(path, { bigint: true })) &&
+      sameIdentity(dir, lstatSync(parent, { bigint: true })) };
+  } finally { closeSync(fd); }
 }
 
 /** The random input only selects an owner-installed one-shot grant. The
  * ledger atomically records the first source and consumes the send claim. */
-export async function approvedOrcaToolTrial(ledgerFile: string, source: OrcaLedgerSource, session: string, text: string) {
+export function approvedOrcaToolTrial(ledgerFile: string, source: OrcaLedgerSource, session: string, text: string) {
   const id = toolTrialIdFromText(text);
   const original = source.original;
   if (!id || source.chatType !== 'p2p' || original?.chatType !== 'p2p' || original.senderType !== 'user' ||
       original.appId !== source.appId || original.chatId !== source.chatId || original.senderOpenId !== source.senderId ||
       source.replyToMessageId !== source.messageId) return;
   try {
-    const grant = await privateFile(toolTrialReceiptFile(ledgerFile), 2048);
-    const trial = JSON.parse(grant.toString('utf8'));
+    const grant = privateFile(toolTrialReceiptFile(ledgerFile), 2048);
+    const trial = JSON.parse(grant.bytes.toString('utf8'));
     const now = Date.now();
     if (trial.version !== 1 || trial.id !== id || trial.pid !== process.pid ||
         !Number.isSafeInteger(trial.armedAt) || trial.armedAt < serviceStartedAt || trial.armedAt > now ||
@@ -50,8 +57,9 @@ export async function approvedOrcaToolTrial(ledgerFile: string, source: OrcaLedg
         trial.appId !== source.appId || trial.ownerOpenId !== original.senderOpenId || trial.chatId !== source.chatId ||
         trial.session !== session || trial.messageSha256 !== digest(text) || typeof trial.fixtureSha256 !== 'string' ||
         !digestPattern.test(trial.fixtureSha256)) return;
-    const fixture = await privateFile(toolTrialFixture(id), 128);
-    if (!/^ORCA-READ-ONLY-FIXTURE-[a-f0-9]{32}\n$/u.test(fixture.toString('utf8')) || digest(fixture) !== trial.fixtureSha256) return;
-    if (Date.now() < trial.expiresAt) return { id, grantSha256: digest(grant) };
+    const fixture = privateFile(toolTrialFixture(id), 128);
+    if (!/^ORCA-READ-ONLY-FIXTURE-[a-f0-9]{32}\n$/u.test(fixture.bytes.toString('utf8')) || digest(fixture.bytes) !== trial.fixtureSha256) return;
+    const grantSha256 = digest(grant.bytes);
+    if (grant.current() && fixture.current() && Date.now() < trial.expiresAt) return { id, grantSha256 };
   } catch { /* An absent, invalid or revoked grant cannot authorize a tool. */ }
 }

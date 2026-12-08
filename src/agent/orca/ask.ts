@@ -208,7 +208,9 @@ export async function askOrcaText(
   }
   if (checkpoint !== undefined && (!checkpoint || typeof checkpoint.dispatchToken !== 'string' ||
       !checkpoint.dispatchToken.trim() || typeof checkpoint.onVerified !== 'function' || (checkpoint.mode !== 'resume' && !(checkpoint.mode === 'new' &&
-      typeof checkpoint.beforeSend === 'function' && typeof checkpoint.onAccepted === 'function')))) {
+      typeof checkpoint.beforeSend === 'function' && typeof checkpoint.onAccepted === 'function' &&
+      (checkpoint.toolTrialId === undefined || typeof checkpoint.claimSend === 'function' &&
+        typeof checkpoint.startToolTrialSend === 'function'))))) {
     throw new OrcaAskError('Invalid Orca checkpoint context.', 'reconcile');
   }
   const deadline = performance.now() + timeoutMs;
@@ -293,10 +295,21 @@ export async function askOrcaText(
         await checkpoint.claimSend(nonce);
         signal?.throwIfAborted();
       }
-      const sendBudget = remaining(deadline);
-      release = false;
-      disposition = 'reconcile';
-      const { receipt } = await sendOrcaText(session, prepared.prompt, Math.min(65_000, sendBudget), before.runtimeId, signal);
+      const start = () => {
+        signal?.throwIfAborted();
+        const sendBudget = remaining(deadline);
+        release = false;
+        disposition = 'reconcile';
+        const pending = sendOrcaText(session, prepared.prompt, Math.min(65_000, sendBudget), before.runtimeId, signal);
+        // A lost ledger-lock release after the spawn still leaves a fenced
+        // send. Observe its rejection even if the handle cannot be returned.
+        void pending.catch(() => {});
+        return { pending };
+      };
+      const sending = checkpoint?.mode === 'new' && checkpoint.toolTrialId !== undefined
+        ? await checkpoint.startToolTrialSend!(nonce, start) : start();
+      if (!sending) throw new Error('Orca trial authorization ended before the send.');
+      const { receipt } = await sending.pending;
       const { kind: _kind, ...proof } = receipt;
       accepted = { ...prepared, ...proof };
       if (checkpoint?.mode === 'new') {

@@ -182,6 +182,8 @@ export interface OrcaMessageLedger {
   recordInbound(input: Inbound, allowed?: (source: OrcaLedgerSource) => boolean): Promise<{ record: OrcaLedgerRecord; duplicate: boolean }>;
   prepareSend(key: string, prepared: OrcaPrepared, guarded?: boolean): Promise<OrcaLedgerRecord>;
   claimSend(key: string, nonce: string, toolTrial?: OrcaToolTrialGrant): Promise<OrcaLedgerRecord>;
+  startToolTrialSend<T>(key: string, nonce: string, toolTrial: OrcaToolTrialGrant, start: (record: OrcaLedgerRecord) => { pending: Promise<T> } | undefined):
+    Promise<{ pending: Promise<T> } | undefined>;
   recordSendNotAdmitted(key: string, nonce: string): Promise<OrcaLedgerRecord>;
   recordSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
   recordVerifiedAnswer(key: string, answer: Answer): Promise<OrcaLedgerRecord>;
@@ -1036,6 +1038,14 @@ export function createOrcaMessageLedger(options: {
         toolTrial?.grantSha256 === r.toolTrial?.grantSha256 && !r.toolTrial?.claimed, 'conflict');
       return change(r, at, { sendGate: 'started', ...(r.toolTrial && { toolTrial: { ...r.toolTrial, claimed: true } }) });
     }),
+    startToolTrialSend: (key, nonce, toolTrial, start) => safe(() => withSnapshotLock(filePath, async () => {
+      const r = needed(await get(key));
+      if (r.status !== 'send_prepared' || r.sendGate !== 'started' || r.prepared?.nonce !== nonce ||
+          r.stopRequestedBy || r.sendNotAdmitted || r.accepted || !r.toolTrial?.claimed ||
+          r.toolTrial.id !== toolTrial.id || r.toolTrial.grantSha256 !== toolTrial.grantSha256) return;
+      // Order stop and dispatch under the ledger lock. Do not await the RPC.
+      return start(r);
+    })),
     recordSendNotAdmitted: (key, nonce) => update(key, (r, at) => {
       requireThat(r.prepared?.nonce === nonce && r.sendGate && !r.accepted, 'conflict');
       if (r.sendNotAdmitted || stoppedBeforeAdmission(r)) return r;
