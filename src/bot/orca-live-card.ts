@@ -9,7 +9,8 @@ import { canReadOrcaThought, followsOrcaProgress, safeOrcaToolName, type OrcaPro
   type OrcaThoughtSample, type OrcaThoughtSnapshot }
   from '../agent/orca/thought-history';
 import { log } from '../core/logger';
-import { hasOrcaDmSource, matchesWaitDisplay, type OrcaLedgerRecord, type OrcaMessageLedger } from './orca-ledger';
+import { canAppendTerminalTrace, hasOrcaDmSource, hasOwnAnswerFailure, matchesWaitDisplay,
+  type OrcaLedgerRecord, type OrcaMessageLedger } from './orca-ledger';
 import { renderLiveCard, terminalLiveFrame, type LiveCardFrame, type LiveCardIntent, type LiveCardUpdate } from './orca-live-card-frames';
 import { cardTrace, orcaCardToken, renderOrcaExecutionCard, type OrcaCardGesture, type OrcaCardTrace, type OrcaCardView } from './orca-execution-card';
 
@@ -332,7 +333,7 @@ export class OrcaLiveCards {
         if (observation?.reconciling) return;
         if (observation?.finalTrusted && observation.previous) {
           const r = await this.ledger.get(key);
-          if (r?.sentReply) {
+          if (r && canAppendTerminalTrace(r)) {
             const trace = cardTrace(observation.previous, true, true, r.dispatchToken);
             await this.showView(r, { page: 0 }, current => isDeepStrictEqual(current.accepted, observation.accepted), trace);
           }
@@ -406,10 +407,12 @@ export class OrcaLiveCards {
       const observation = job.thought;
       const canDisplay = observation && this.thoughts?.enabled() && isDeepStrictEqual(r.accepted, observation.accepted);
       if (execution.execution) {
+        const ownAnswerFailure = frame === 'failed' && hasOwnAnswerFailure(r);
         const snapshot = canDisplay && observation.rich && (frame === 'running' && observation.visible ||
-          (frame === 'answer' || frame === 'verifying') && (observation.retainCompleted || observation.finalTrusted))
+          (frame === 'answer' || frame === 'verifying' || ownAnswerFailure) && (observation.retainCompleted || observation.finalTrusted))
           ? observation.previous : undefined;
-        return { frame, ...execution, ...(r.accepted?.chat && ['running', 'verifying', 'answer'].includes(frame) && {
+        const showFailedTrace = ownAnswerFailure && snapshot?.items.some(item => item.state !== 'running');
+        return { frame, ...execution, ...(r.accepted?.chat && (['running', 'verifying', 'answer'].includes(frame) || showFailedTrace) && {
           trace: cardTrace(snapshot, frame !== 'running', frame !== 'running' && observation?.finalTrusted === true, r.dispatchToken),
         }) };
       }

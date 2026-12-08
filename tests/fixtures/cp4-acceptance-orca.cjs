@@ -102,7 +102,8 @@ async function main() {
     if (timedOut) return ok({ requestId, orcaSessionId, status: 'timed_out', stage: 'turn_running' }, 2);
     const entries = read('history.json');
     if (!entries.some(entry => entry.role === 'user' && entry.text === prompt)) {
-      const nonce = prompt.match(/\[bridge-reply ([a-f0-9-]+)\]/)?.[1];
+      const nonce = fs.existsSync(file('execution-wrong-nonce')) ? '99999999-9999-4999-8999-999999999999' :
+        prompt.match(/\[bridge-reply ([a-f0-9-]+)\]/)?.[1];
       const trial = prompt.includes('Call one foreground shell tool exactly once') && /\nQuestion:\n(GATE3-TOOL-[a-f0-9]{32})\n/u.exec(prompt)?.[1];
       const execution = /\nQuestion:\n(GATE3-TOOLS(-LONG)?-[a-f0-9]{32})\nAuthorized execution sample \(([^)]+)\)\./u.exec(prompt);
       const answer = execution || trial ? 'ACK-' + (execution?.[1] ?? trial) : scenario === 'long_answer' ? '答'.repeat(4_001) + '\n原句 🦀 "原样"'
@@ -115,7 +116,10 @@ async function main() {
       if (execution) {
         for (let i = 0; i < (execution[2] ? 9 : 2); i++) entries.push({ kind: 'tool', name: 'shell', state: 'completed',
           ...(execution[2] && i === 1 && { shortened: true }) });
-        if (!fs.existsSync(file('missing-execution-tool'))) entries.push({ kind: 'tool', name: execution[3], state: 'completed' });
+        if (!fs.existsSync(file('missing-execution-tool'))) {
+          const native = fs.existsSync(file('execution-native-name.json')) ? read('execution-native-name.json') : execution[3];
+          entries.push({ kind: 'tool', name: native, state: 'completed' });
+        }
       }
       if (trial && fs.existsSync(file('extra-trial-tool'))) entries.push({ kind: 'tool', name: 'read', state: 'completed' });
       entries.push(assistant);

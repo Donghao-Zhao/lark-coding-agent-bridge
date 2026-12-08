@@ -101,6 +101,9 @@ it.each([
   { command: '/bin/echo public sample', cmd: '/bin/cat /fixture/.netrc' },
   { argv: ['/usr/bin/env'] },
   { argv: ['/usr/bin/env', '/usr/bin/printenv', 'DEMO_API_KEY'] },
+  { command: '/usr/bin/printenv' },
+  { args: ['/usr/bin/printenv', '--null'] },
+  { cmd: '/usr/bin/printf "%s" "$(/usr/bin/printenv DEMO_API_KEY)"' },
 ])('withholds outputs of known credential sources across execution representations', input => {
   const trace = orcaTraceTool({ name: 'shell', state: 'completed', input, output: { head: canary } }, false);
   expect(trace.output).toBe('[REDACTED]');
@@ -131,6 +134,9 @@ it('retains a public fetch_doc body and only masks the known identifier when it 
 
 it('continues displaying public output when program names or options are plain data', () => {
   const cases = [
+    { name: 'shell', input: { command: 'printenv PUBLIC_COLOR' } },
+    { name: 'shell', input: { argv: ['/usr/bin/printenv', 'PUBLIC_COLOR'] } },
+    { name: 'shell', input: { command: '/usr/bin/printf %s /usr/bin/printenv' } },
     { name: 'shell', input: { argv: ['/bin/echo', '/usr/bin/printenv'] } },
     { name: 'feishu-cn/fetch_doc', input: { arguments: 'A document about curl --proxy-user and .netrc.' } },
   ];

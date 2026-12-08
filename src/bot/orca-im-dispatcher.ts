@@ -17,7 +17,7 @@ import { claimNextOrcaAnswerRecoveryRequest, finishOrcaAnswerRecoveryRequest } f
 import { log } from '../core/logger';
 import type { ChatMode } from './chat-mode-cache';
 import type { OrcaLedgerRecord, OrcaLedgerSource, OrcaMessageLedger, StopNotice } from './orca-ledger';
-import { hasOrcaDmSource, matchesWaitDisplay, orcaLedgerKey, orcaRecordTrial, stoppedBeforeAdmission } from './orca-ledger';
+import { hasOrcaDmSource, hasOwnAnswerFailure, matchesWaitDisplay, orcaLedgerKey, orcaRecordTrial, stoppedBeforeAdmission } from './orca-ledger';
 import { replyToOrcaSource } from './orca-reply';
 import { orcaCardTransport, OrcaLiveCards } from './orca-live-card';
 import { isExactOrcaStop, orcaStopReplyTarget, orcaTopicRoot } from './orca-stop-source';
@@ -790,11 +790,10 @@ export class OrcaImDispatcher {
     };
     const onAnswerUnverifiable: NonNullable<OrcaRunCheckpoint['onAnswerUnverifiable']> = async (proof, persistHomeProof) => {
       if (!hasOwnSuccessfulTurn(proof)) return false;
-      this.liveCards.endThought(key, false);
       const current = await ledger.get(key);
       if (current?.stopRequestedBy) return onTerminal(proof, persistHomeProof);
-      if (!current?.accepted || current.accepted.requestId !== proof.requestId ||
-          current.accepted.orcaSessionId !== proof.orcaSessionId) return false;
+      if (!current?.accepted || !isExclusiveTerminalProof(current.accepted, proof)) return false;
+      this.liveCards.endThought(key, true);
       const saved = await ledger.recordAnswerUnverifiable(key, current.revision, proof);
       record = saved.record;
       if (!saved.applied) {
@@ -863,7 +862,7 @@ export class OrcaImDispatcher {
         if (event.type === 'error' || event.type === 'done') terminal = event;
       }
     } finally {
-      this.liveCards.endThought(key, !!record.verifiedAnswer);
+      this.liveCards.endThought(key, !record.stopRequestedBy && (!!record.verifiedAnswer || hasOwnAnswerFailure(record)));
       display?.close();
     }
     if (record.verifiedAnswer) {

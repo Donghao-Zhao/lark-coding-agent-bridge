@@ -140,6 +140,16 @@ export interface OrcaLedgerRecord {
 
 export const orcaRecordTrial = (r: OrcaLedgerRecord) => r.executionTrial ?? r.toolTrial;
 
+export function hasOwnAnswerFailure(r: OrcaLedgerRecord): boolean {
+  return r.status === 'failed_terminal' && r.terminalFailure?.reasonCode === 'answer_unverifiable' &&
+    !!r.accepted && isExclusiveTerminalProof(r.accepted, r.answerTerminal);
+}
+
+export function canAppendTerminalTrace(r: OrcaLedgerRecord): boolean {
+  const update = r.dmLiveCard?.update;
+  return !!r.sentReply || update?.frame === 'failed' && update.applied === true && hasOwnAnswerFailure(r);
+}
+
 type LiveCardViewGesture = OrcaCardGesture & {
   eventId: string;
   render(record: OrcaLedgerRecord, sequence: number): string | undefined;
@@ -457,6 +467,7 @@ function validLiveCard(r: OrcaLedgerRecord, live: OrcaLiveCardState): boolean {
       r.outboundCard || r.outboundClaim || r.outboundPreparedAt !== undefined) return false;
   const { initial, cardId, replyId, update, viewWrite } = live;
   const displaysProgress = r.accepted?.chat && update && ['running', 'verifying', 'answer'].includes(update.frame);
+  const displaysTrace = displaysProgress || r.accepted?.chat && update?.frame === 'failed' && hasOwnAnswerFailure(r);
   if (!(optionalId(cardId) && optionalId(replyId)) || cardId && !initial || replyId && !cardId ||
       initial !== undefined && !valid(initial) ||
       live.viewSequence !== undefined && (!replyId || !integer(live.viewSequence) || live.viewSequence < 1) ||
@@ -469,13 +480,13 @@ function validLiveCard(r: OrcaLedgerRecord, live: OrcaLiveCardState): boolean {
         typeof viewWrite.eventSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(viewWrite.eventSha256) ||
         !live.seenViews?.includes(viewWrite.proof) || viewWrite.retried !== undefined && viewWrite.retried !== true ||
         viewWrite.outcome !== undefined && (viewWrite.retried || !['interaction_busy', 'unknown'].includes(viewWrite.outcome))) ||
-      live.completedTrace !== undefined && (!r.sentReply || !r.accepted?.chat || !live.viewSequence ||
+      live.completedTrace !== undefined && (!canAppendTerminalTrace(r) || !r.accepted?.chat || !live.viewSequence ||
         !validOrcaCardTrace(live.completedTrace) || live.completedTrace.rows.some(row => row.state === 'running')) ||
       update !== undefined && (!replyId || !initial || terminalLiveFrame(initial.frame) ||
         !valid(update) || update.thoughts !== undefined && (!displaysProgress || !validLiveCardThoughts(update.thoughts)) ||
         update.progress !== undefined && (!displaysProgress || update.thoughts !== undefined || !validLiveCardProgress(update.progress, update.frame)) ||
         update.execution !== undefined && update.execution !== true ||
-        update.trace !== undefined && (!displaysProgress || !update.execution || update.progress !== undefined ||
+        update.trace !== undefined && (!displaysTrace || !update.execution || update.progress !== undefined ||
           update.thoughts !== undefined || !validOrcaCardTrace(update.trace) ||
           update.frame !== 'running' && update.trace.rows.some(row => row.state === 'running')) ||
         update.uuid === initial.uuid || !integer(update.sequence) || update.sequence < 1 ||
@@ -1155,7 +1166,7 @@ export function createOrcaMessageLedger(options: {
       const r = needed(prior);
       const live = r.dmLiveCard;
       if (!live?.replyId || r.stopRequestedBy || live.update && !live.update.applied || !select(r) ||
-          completedTrace && (!r.sentReply || equal(completedTrace, live.completedTrace ?? live.update?.trace))) return;
+          completedTrace && (!canAppendTerminalTrace(r) || equal(completedTrace, live.completedTrace ?? live.update?.trace))) return;
       const sequence = Math.max(live.update?.sequence ?? 0, live.viewSequence ?? 0);
       if (!gesture) return { ...r, dmLiveCard: { ...live, viewWrite: undefined, viewSequence: sequence + 1,
         ...(completedTrace && { completedTrace }) } };

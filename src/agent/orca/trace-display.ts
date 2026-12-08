@@ -164,29 +164,91 @@ function visibleText(value: unknown, context: RedactionContext = {}): string | u
 }
 
 const sensitiveSourceValue = /\.(?:env|netrc|npmrc)\b|\bid_(?:rsa|ed25519)\b|\$\{?\w*(?:SECRET|TOKEN|PASSWORD|API_KEY)\w*\}?/iu;
-const printenvWord = /(?:^|[\s"'`;&|(<])(?:[^\s"'`;&|()<>]+[/\\])?printenv(?:\.exe)?(?=$|[\s"'`;&|()<>])/iu;
-const standaloneEnvWord = /(?:^|[\s"'`;&|(<])(?:[^\s"'`;&|()<>]+[/\\])?(?:env|set)(?:\.exe)?["'`]?[ \t]*(?=$|[\r\n;&|)>])/iu;
+const shellBoundary = /^[;&|()\r\n]$/u;
+const assignment = /^[A-Za-z_]\w*=/u;
+const shellPrograms = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+const envWrappers = new Set(['sudo', 'command', 'exec', 'time', 'nohup']);
+const programName = (word: string | undefined) => word?.split(/[/\\]/u).at(-1)?.toLowerCase().replace(/\.exe$/u, '');
+
+function shellCommands(text: string): string[][] {
+  const commands: string[][] = [[]];
+  let skipTarget = false;
+  // Keep quoted words together so a literal path in printf data never takes
+  // the executable position. Redirections do not become command arguments.
+  const tokens = text.matchAll(/\d*(?:>>?|<<?)|[;&|()\r\n]|(?:[^\s"'\\;&|()<>]+|\\[^\r\n]|"(?:\\.|[^"\\])*"|'[^']*')+/gu);
+  for (const [token] of tokens) {
+    if (shellBoundary.test(token)) { commands.push([]); skipTarget = false; continue; }
+    if (skipTarget) { skipTarget = false; continue; }
+    if (/^\d*[<>]/u.test(token)) { skipTarget = true; continue; }
+    commands.at(-1)!.push(token.replace(/\\(.)|"([^"]*)"|'([^']*)'/gu,
+      (_match, escaped: string | undefined, double: string | undefined, single: string | undefined) => escaped ?? double ?? single ?? ''));
+  }
+  return commands;
+}
+
+function readsEnvironment(words: string[], depth = 0): boolean {
+  const start = words.findIndex(word => !assignment.test(word));
+  if (start < 0) return false;
+  const executable = programName(words[start]);
+  const args = words.slice(start + 1);
+  if (executable === 'printenv') {
+    const variables = args.filter(word => word !== '--' && word !== '-0' && word !== '--null');
+    return !variables.length || variables.some(word => !/^[A-Za-z_]\w*$/u.test(word) || sensitive.test(word));
+  }
+  if (executable === 'set') return args.length === 0;
+  if (depth >= 8) return executable === 'env' || shellPrograms.has(executable ?? '') || envWrappers.has(executable ?? '');
+  if (executable === 'env') {
+    for (let index = 0; index < args.length; index++) {
+      const arg = args[index]!;
+      if (arg === '--') return index + 1 === args.length || readsEnvironment(args.slice(index + 1), depth + 1);
+      if (arg === '-u' || arg === '--unset' || arg === '-C' || arg === '--chdir') { index++; continue; }
+      if (arg === '-S' || arg === '--split-string') {
+        const split = args[index + 1];
+        return !split || readsShellEnvironment(split, depth + 1);
+      }
+      if (/^(?:--(?:unset|chdir)=.+|--ignore-environment|--null|--debug|-[i0v]*)$/u.test(arg) || assignment.test(arg)) continue;
+      return arg.startsWith('-') || readsEnvironment(args.slice(index), depth + 1);
+    }
+    return true;
+  }
+  if (executable && shellPrograms.has(executable)) {
+    const command = args.findIndex(arg => /^-[A-Za-z]*c[A-Za-z]*$/u.test(arg));
+    return command >= 0 && !!args[command + 1] && readsShellEnvironment(args[command + 1]!, depth + 1);
+  }
+  if (executable && envWrappers.has(executable)) {
+    const target = args.findIndex(arg => !arg.startsWith('-') && !assignment.test(arg));
+    return target >= 0 && readsEnvironment(args.slice(target), depth + 1);
+  }
+  return false;
+}
+
+function readsShellEnvironment(text: string, depth = 0): boolean {
+  if (shellCommands(text).some(words => readsEnvironment(words, depth))) return true;
+  if (depth >= 8) return false;
+  // Unquoted $() is split by the command boundaries above. A double-quoted
+  // substitution and legacy backticks are executable rather than argv data.
+  for (const [segment] of text.matchAll(/\\.|'[^']*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/gu)) {
+    if (segment.startsWith('`') && readsShellEnvironment(segment.slice(1, -1), depth + 1)) return true;
+    if (!segment.startsWith('"')) continue;
+    for (const [, expansion, legacy] of segment.matchAll(/(?<!\\)\$\(([^()]*)\)|(?<!\\)`([^`]*)`/gu)) {
+      if (readsShellEnvironment(expansion ?? legacy ?? '', depth + 1)) return true;
+    }
+  }
+  return false;
+}
 
 function hasSensitiveShellSource(text: string, curl: boolean) {
   const command = withoutControls(text).replace(/\\\r?\n/gu, '');
-  return sensitiveSourceValue.test(command) || printenvWord.test(command) || standaloneEnvWord.test(command) ||
-    hasShellCredentialFlag(command, curl);
+  return sensitiveSourceValue.test(command) || hasShellCredentialFlag(command, curl) ||
+    readsShellEnvironment(command);
 }
 
 function hasSensitiveArgv(args: unknown[], curl: boolean) {
   const curlOptions = curl || hasCurlArgv(args);
-  const programName = (value: unknown) => typeof value === 'string' ?
-    withoutControls(value).split(/[/\\]/u).at(-1)?.toLowerCase().replace(/\.exe$/u, '') : undefined;
-  const executable = programName(args[0]);
-  if (executable === 'printenv' || args.length === 1 && (executable === 'env' || executable === 'set')) return true;
-  if (executable && /^(?:env|sudo|command|exec|time|nohup)$/u.test(executable) &&
-      args.slice(1).some(value => programName(value) === 'printenv')) return true;
-  return args.some(value => {
-    if (typeof value !== 'string') return false;
-    const argument = withoutControls(value);
-    return sensitiveSourceValue.test(argument) || /\s/u.test(argument.trim()) && hasSensitiveShellSource(argument, curlOptions) ||
-      credentialOption(argument, curlOptions) !== undefined || hasShellCredentialFlag(argument, curlOptions);
-  });
+  const words = args.map(value => typeof value === 'string' ? withoutControls(value) : '');
+  return readsEnvironment(words) || words.some(argument =>
+    sensitiveSourceValue.test(argument) ||
+    credentialOption(argument, curlOptions) !== undefined || hasShellCredentialFlag(argument, curlOptions));
 }
 
 function hasSensitiveExecutionSource(input: unknown, command: string | undefined, curl: boolean, shellParameters: boolean) {

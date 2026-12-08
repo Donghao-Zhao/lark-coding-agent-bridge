@@ -40,7 +40,7 @@ export function validTrialNative(tool: unknown, doc: unknown) {
 }
 export function trialNativeToolMatches(native: OrcaTrialNativeTool, name: string) {
   return name.toLowerCase() === native.toLowerCase() || native === 'mcp__clock__curr_time' && name === 'clock/curr_time' ||
-    native === 'feishu-cn/fetch_doc' && /^mcp__feishu[-_]cn__fetch_doc$/u.test(name);
+    native === 'feishu-cn/fetch_doc' && (name === 'feishu/fetch-doc' || /^mcp__feishu[-_]cn__fetch_doc$/u.test(name));
 }
 export function validOrcaToolTrialProfile(profile: unknown): profile is string {
   return typeof profile === 'string' && profile.length > 0 && profile !== '.' && profile !== '..' &&

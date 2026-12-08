@@ -343,13 +343,14 @@ function executionElements(id: string) {
 const actionValue = (id: string, title: string) => executionElements(id).find(e => e.tag === 'button' && e.text?.content === title)
   ?.behaviors?.[0]?.value;
 
-function executionHistory(a: OrcaAccepted, markerId: string, ended: boolean, long: boolean) {
+function executionHistory(a: OrcaAccepted, markerId: string, ended: boolean, long: boolean, nativeName = 'feishu-cn/fetch_doc') {
   const base = thoughtHistory(a, 4, 'completed');
   const { kind: _kind, ...turn } = base.page.latestTurn.turn;
   const lifecycle = { ...turn, ...(ended && { state: 'completed', outcome: 'success', completedAt: 4_900, durationMs: 4_000 }) };
   const items: Array<Record<string, unknown>> = base.page.items.map(item => item.itemId === base.page.latestTurn.itemId
     ? { ...item, revision: ended ? 2 : 1, body: { ...lifecycle, kind: 'turn' } } : item);
   const commands = executionTrialCommands(markerId, long);
+  const [server, tool] = nativeName.split('/');
   const output = 'PUBLIC-LONG-OUTPUT\n'.repeat(1_200);
   const credentialFixtures = new Map(long ? [
     [2, { input: { command: 'curl -OJsu fixture:SHELL-CLUSTER-SECRET https://fixture.invalid', description: 'public detail '.repeat(20) },
@@ -368,8 +369,8 @@ function executionHistory(a: OrcaAccepted, markerId: string, ended: boolean, lon
   const call = (index: number, sequence: number, sequenceIndex = 0, expand = false) => ({
     itemId: `private-row-${index}`, sequence, sequenceIndex, revision: ended ? 3 : 1,
     turnScope: { kind: 'turn', turnItemId: base.page.latestTurn.itemId },
-    body: { kind: 'tool-call', callId: `private-call-${index}`, name: commands[index] ? 'shell' : 'feishu-cn/fetch_doc',
-      ...(!commands[index] && { mcpIdentity: { server: 'feishu-cn', tool: 'fetch_doc' } }),
+    body: { kind: 'tool-call', callId: `private-call-${index}`, name: commands[index] ? 'shell' : nativeName,
+      ...(!commands[index] && { mcpIdentity: { server, tool } }),
       state: ended ? 'completed' : 'running',
       input: credentialFixtures.get(index)?.input ?? { command: commands[index], description: 'synthetic flag '.repeat(index === 0 ? 50 : 1),
         nested: { clientSecret: 'INPUT-SECRET', boundary: '<at id="all">sample</at>',
@@ -395,14 +396,16 @@ function executionHistory(a: OrcaAccepted, markerId: string, ended: boolean, lon
 it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer before a bounded trace reconciliation, then paginates the same card', async () => {
   const nativeDocId = 'TestingExistingDoc123456';
   const trial = await armTrial({ nativeTool: 'feishu-cn/fetch_doc', nativeDocId }, 'long');
+  const nativeName = 'feishu/fetch-doc';
   const id = 'om_execution_trace', terminalRead = gate(), releaseTerminal = gate();
   let ending = false;
   let finalSource!: ReturnType<typeof executionHistory>;
   await writeFile(marker('history.json'), JSON.stringify(Array.from({ length: 105 }, (_, index) =>
     ({ kind: 'message', role: 'assistant', text: `earlier ${index}` }))));
+  await writeFile(marker('execution-native-name.json'), JSON.stringify(nativeName));
   const h = await openThought(id, async a => {
-    if (!ending) return executionHistory(a, trial.id, false, true).result;
-    finalSource = executionHistory(a, trial.id, true, true);
+    if (!ending) return executionHistory(a, trial.id, false, true, nativeName).result;
+    finalSource = executionHistory(a, trial.id, true, true, nativeName);
     terminalRead.release();
     await releaseTerminal.promise;
     return finalSource.result;
@@ -430,6 +433,11 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   const final = await delivered(id);
   const answer = 'ACK-' + trial.text;
   expect(final.accepted?.baseline.entries).toHaveLength(78);
+  const readWindow = JSON.parse(await readFile(marker('history.json'), 'utf8')).slice(-100);
+  expect(readWindow.findIndex((entry: { text?: string }) => entry.text === h.a.prompt)).toBe(88);
+  expect(readWindow.slice(10, 88)).toEqual(h.a.baseline.entries);
+  expect(readWindow[90]).toEqual({ kind: 'tool', name: 'shell', state: 'completed', shortened: true });
+  expect(readWindow[98]).toEqual({ kind: 'tool', name: nativeName, state: 'completed' });
   expect(final.verifiedAnswer?.text).toBe(answer);
   expect(executionElements(id).find(e => e.element_id === 'final_answer')?.text?.content).toBe(answer);
   expect(fake.visible(id)).toContain('可见');
@@ -446,9 +454,9 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   expect(fake.content(id)).not.toMatch(/INPUT-SECRET|OUTPUT-SECRET|(?:ARGV|SHELL)-.*SECRET/u);
   const firstNext = actionValue(id, '下一页记录')!;
   await h.click(replyId, chatId, owner, firstNext);
-  expect(fake.content(id)).toContain('工具 · feishu-cn/fetch_doc');
+  expect(fake.content(id)).toContain(`工具 · ${nativeName}`);
   expect(fake.content(id)).not.toContain('PUBLIC-LONG-OUTPUT');
-  const document = (await row(id))!.dmLiveCard!.completedTrace!.rows.find(item => 'tool' in item && item.tool === 'feishu-cn/fetch_doc')!;
+  const document = (await row(id))!.dmLiveCard!.completedTrace!.rows.find(item => 'tool' in item && item.tool === nativeName)!;
   const documentPanel = executionElements(id).find(element => element.element_id === `call_${document.id}`)!;
   await h.click(replyId, chatId, owner, documentPanel.elements!.find(element => element.tag === 'button')!.behaviors![0]!.value);
   expect(fake.content(id)).toContain('Public synthetic fetch_doc body. This line echoed [REDACTED].');
@@ -461,7 +469,7 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   const secondNext = actionValue(id, '下一页记录')!;
   expect(secondNext.v).not.toBe(firstNext.v);
   await h.click(replyId, chatId, owner, secondNext);
-  expect(fake.content(id)).toContain('工具 · feishu-cn/fetch_doc');
+  expect(fake.content(id)).toContain(`工具 · ${nativeName}`);
   await h.click(replyId, chatId, owner, actionValue(id, '上一页记录')!);
   const longDetail = executionElements(id).filter(e => e.tag === 'collapsible_panel')[1]!;
   await h.click(replyId, chatId, owner, longDetail.elements!.find(e => e.tag === 'button')!.behaviors![0]!.value);
@@ -485,6 +493,62 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   expect(sent()).toHaveLength(1);
   expect(h.errors).toEqual([]);
 }, 12_000);
+
+it.runIf(process.platform === 'darwin').each(['neighbor name', 'wrong nonce'] as const)(
+  'retains proven same-card trace on answer verification failure (%s)', async mismatch => {
+    const trial = await armTrial({ nativeTool: 'feishu-cn/fetch_doc', nativeDocId: 'TestingExistingDoc123456' }, 'long');
+    const id = 'om_execution_failed_trace', terminalRead = gate(), releaseTerminal = gate();
+    const nativeName = 'feishu/fetch-doc';
+    let ending = false;
+    let finalSource!: ReturnType<typeof executionHistory>;
+    await writeFile(marker('history.json'), JSON.stringify(Array.from({ length: 105 }, (_, index) =>
+      ({ kind: 'message', role: 'assistant', text: `earlier ${index}` }))));
+    await writeFile(marker('execution-native-name.json'), JSON.stringify(mismatch === 'neighbor name' ? 'feishu/fetch-docs' : nativeName));
+    if (mismatch === 'wrong nonce') await writeFile(marker('execution-wrong-nonce'), '');
+    const h = await openThought(id, async a => {
+      if (!ending) return executionHistory(a, trial.id, false, true, nativeName).result;
+      finalSource = executionHistory(a, trial.id, true, true, nativeName);
+      terminalRead.release();
+      await releaseTerminal.promise;
+      return finalSource.result;
+    }, undefined, undefined, trial.text, () => ({ item: finalSource.expandedItem }));
+    await overrideWait(h.a, { status: 'timed_out', stage: 'turn_running' });
+    await vi.waitFor(() => expect(fake.content(id)).toContain('命令 · shell · 运行中'), poll);
+    ending = true;
+    await release('wait');
+    await terminalRead.promise;
+    await vi.waitFor(async () => expect((await row(id))?.dmLiveCard?.update).toMatchObject({ frame: 'failed', applied: true }), poll);
+    const failed = (await row(id))!;
+    expect(failed.terminalFailure?.reasonCode).toBe('answer_unverifiable');
+    expect(failed.answerTerminal).toMatchObject({ requestId: h.a.requestId, runtimeId: h.a.runtimeId, status: 'done', turn: 'own', outcome: 'success' });
+    expect(failed.verifiedAnswer).toBeUndefined();
+    expect(failed.sentReply).toBeUndefined();
+    expect(fake.content(id)).not.toContain('final_answer');
+    expect(fake.content(id)).toContain('Thought');
+    releaseTerminal.release();
+    await vi.waitFor(() => expect(fake.visible(id)).toContain('9 条命令 · 1 次工具'), poll);
+    expect(fake.content(id)).toContain('未能取得可发送的答案');
+    expect(fake.content(id)).not.toContain('final_answer');
+    const complete = (await row(id))!;
+    expect(complete.dmLiveCard?.completedTrace?.rows).toHaveLength(11);
+    expect(complete.dmLiveCard!.viewSequence).toBeGreaterThan(failed.dmLiveCard!.update!.sequence);
+    expect(complete.dmLiveCard!.replyId).toBe(failed.dmLiveCard!.replyId);
+    const next = actionValue(id, '下一页记录')!;
+    const reply = complete.dmLiveCard!.replyId!;
+    const chat = 'oc_dm_' + owner;
+    await h.click(reply, chat, other, next);
+    expect(fake.content(id)).not.toContain(`工具 · ${nativeName}`);
+    await h.click(reply, chat, owner, next);
+    expect(fake.content(id)).toContain(`工具 · ${nativeName}`);
+    h.controls.ownerRefreshState = 'failed';
+    const previouslyShown = fake.content(id);
+    await h.click(reply, chat, owner, actionValue(id, '上一页记录')!);
+    expect(fake.content(id)).toBe(previouslyShown);
+    expect(service.events('reply', id)).toHaveLength(0);
+    expect(fake.mounted.get(id)).toHaveLength(1);
+    expect(sent()).toHaveLength(1);
+    expect(h.errors).toEqual([]);
+  }, 12_000);
 
 it.runIf(process.platform === 'darwin').each(['interaction rejection', 'unknown before apply', 'lost success receipt', 'twice unknown', 'revoked'] as const)(
   'keeps pagination usable and ordered after %s on the same SDK callback path', async failure => {
