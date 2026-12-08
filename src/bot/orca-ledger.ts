@@ -161,6 +161,7 @@ type Inbound = {
   dmFinalCard?: true;
 };
 type Attempt = (lease: { token: string; record: Readonly<OrcaLedgerRecord> }) => Promise<OrcaOutboundAttempt>;
+type StageTypingClaim = { observation: OrcaWaitDisplay; allowed(source: OrcaLedgerSource): boolean };
 
 export interface OrcaMessageLedger {
   readonly filePath: string;
@@ -185,14 +186,14 @@ export interface OrcaMessageLedger {
   resolveOutboundSent(key: string, feishuMessageId: string): Promise<OrcaLedgerRecord>;
   get(key: string): Promise<OrcaLedgerRecord | undefined>;
   listRecoverable(): Promise<OrcaLedgerRecord[]>;
-  listTypingWork(appId: string, allowed?: (source: OrcaLedgerSource) => boolean, dmFinalCard?: () => boolean): Promise<OrcaLedgerRecord[]>;
+  listTypingWork(appId: string, allowed?: (source: OrcaLedgerSource) => boolean, dmFinalCard?: () => boolean,
+    isRunning?: (record: OrcaLedgerRecord) => boolean): Promise<OrcaLedgerRecord[]>;
   withTypingOwner(key: string, work: () => Promise<void>): Promise<void>;
   updateTyping(key: string, expected: TypingPhase, fields: {
     phase: TypingPhase; evidence: NonNullable<OrcaTypingState['evidence']>; reactionId?: string; backoff?: boolean;
-  }, emoji?: OrcaReactionType): Promise<OrcaLedgerRecord>;
-  stopTyping(key: string, shouldStop: (source: OrcaLedgerSource) => boolean): Promise<OrcaLedgerRecord>;
-  recordWaitDisplay(key: string, sample: OrcaWaitDisplay,
-    canDisplay: (source: OrcaLedgerSource) => boolean): Promise<OrcaLedgerRecord>;
+  }, emoji?: OrcaReactionType, claim?: StageTypingClaim): Promise<OrcaLedgerRecord>;
+  stopTyping(key: string, shouldStop: (source: OrcaLedgerSource) => boolean, typingOnly?: true): Promise<OrcaLedgerRecord>;
+  startStageTypingCreate(key: string, sample: OrcaWaitDisplay, start: (source: OrcaLedgerSource) => void): Promise<void>;
   recordStop(input: Inbound, targetId: string | undefined, allowed: StopAccess): Promise<OrcaLedgerRecord | undefined>;
   listStopAcks(appId: string): Promise<OrcaLedgerRecord[]>;
   claimStopAck(key: string, allowed: StopAccess): Promise<{ record: OrcaLedgerRecord; notice?: StopNotice }>;
@@ -366,9 +367,14 @@ function cleanupReactions(r: OrcaLedgerRecord): OrcaLedgerRecord {
   return { ...r, ...(typing && { typing }), ...(r.dmDisplay && wait && { dmDisplay: { ...r.dmDisplay, oneSecond: wait } }) };
 }
 
-function matchesWaitDisplay(a: OrcaAccepted | undefined, sample: OrcaWaitDisplay): boolean {
-  return !!a && !!sample && (sample.state === 'running' || sample.state === 'human_wait') &&
+export function matchesWaitDisplay(a: OrcaAccepted | undefined, sample: OrcaWaitDisplay): boolean {
+  return !!a && !!sample &&
     a.runtimeId === sample.runtimeId && a.orcaSessionId === sample.orcaSessionId && a.requestId === sample.requestId;
+}
+
+function stageTypingAllowed(r: OrcaLedgerRecord, sample: OrcaWaitDisplay): boolean {
+  return !!r.dmDisplay && !r.dmDisplay.oneSecond.cleanup && !r.typing?.cleanup &&
+    r.status === 'send_accepted' && !r.stopRequestedBy && sample.state === 'running' && matchesWaitDisplay(r.accepted, sample);
 }
 
 function validTyping(t: OrcaTypingState, r: OrcaLedgerRecord): boolean {
@@ -399,7 +405,8 @@ function validateRecord(r: OrcaLedgerRecord): void {
     const d = r.dmDisplay;
     check(d && r.source.chatType === 'p2p' && (r.source.original || r.source.stopOrigin) && !r.stopCommand &&
       validTyping(d.oneSecond, r) && d.oneSecond.emojiType === 'OneSecond');
-    check(d.observation === undefined || matchesWaitDisplay(r.accepted, d.observation));
+    check(d.observation === undefined || matchesWaitDisplay(r.accepted, d.observation) &&
+      (d.observation.state === 'running' || d.observation.state === 'human_wait'));
     check(!r.typing || (d.observation?.state === 'running' || d.observation?.state === 'human_wait' && r.typing.cleanup));
     check(!r.verifiedAnswer || d.oneSecond.cleanup && (!r.typing || r.typing.cleanup));
   }
@@ -1006,8 +1013,12 @@ export function createOrcaMessageLedger(options: {
     // This owner spans only reaction I/O. Never let a reaction write advance the
     // body's revision or invalidate an in-flight acceptance/outcome CAS.
     withTypingOwner: (key, work) => withKeyLock(join(directory, 'typing-' + hash(key) + '.lock'), async () => {}, work),
-    updateTyping: (key, expected, fields, emoji = 'Typing') => update(key, (r, at) => {
-      const t = orcaReaction(r, emoji);
+    updateTyping: (key, expected, fields, emoji = 'Typing', claim) => update(key, (r, at) => {
+      let t = orcaReaction(r, emoji);
+      if (r.dmDisplay && emoji === 'Typing' && expected === 'pending' && fields.phase === 'add_unknown') {
+        if (!claim || !stageTypingAllowed(r, claim.observation) || !claim.allowed(r.source)) return r;
+        t ??= pendingReaction(at, 'Typing');
+      }
       requireThat(t && t.phase === expected, 'conflict');
       // A terminal transition can win between the worker's read and this claim.
       if (expected === 'pending' && fields.phase === 'add_unknown' && t.cleanup) return r;
@@ -1022,33 +1033,45 @@ export function createOrcaMessageLedger(options: {
       if (r.dmDisplay && updated.phase === 'present') {
         return { ...r, typing: updated, dmDisplay: { ...r.dmDisplay, oneSecond: cleanupReaction(r.dmDisplay.oneSecond) } };
       }
+      // Retain the v3 evidence shape for a claimed external operation. The
+      // saved sample is historical, and does not grant permission to POST.
+      if (claim && r.dmDisplay) return { ...r, typing: updated, dmDisplay: { ...r.dmDisplay, observation: { ...claim.observation } } };
       return { ...r, typing: updated };
     }),
-    stopTyping: (key, shouldStop) => update(key, r => shouldStop(r.source) ? cleanupReactions(r) : r),
-    recordWaitDisplay: (key, observation, canDisplay) => update(key, (r, at) => {
-      const d = r.dmDisplay;
-      if (!d || r.status !== 'send_accepted' || r.stopRequestedBy || d.observation?.state === 'human_wait' ||
-          !matchesWaitDisplay(r.accepted, observation) || !canDisplay(r.source)) return r;
-      if (observation.state === 'running') {
-        // Repeated observations cannot re-create a reaction that is cleaning up.
-        if (r.typing || d.oneSecond.cleanup) return r;
-        return { ...r, typing: pendingReaction(at, 'Typing'), dmDisplay: { ...d, observation: { ...observation } } };
-      }
-      return { ...r, ...(r.typing && { typing: cleanupReaction(r.typing) }), dmDisplay: { ...d, observation: { ...observation } } };
+    stopTyping: (key, shouldStop, typingOnly) => update(key, r => {
+      if (!shouldStop(r.source)) return r;
+      if (typingOnly) return !r.typing || r.typing.cleanup ? r : { ...r, typing: cleanupReaction(r.typing) };
+      return cleanupReactions(r);
     }),
-    listTypingWork: (appId, allowed, dmFinalCard) => safe(async () => {
+    startStageTypingCreate: (key, sample, start) => safe(() => withSnapshotLock(filePath, async () => {
+      const r = needed((await readSnapshot(filePath)).find(record => record.key === key));
+      if (stageTypingAllowed(r, sample) && r.typing?.phase === 'add_unknown' && r.typing.evidence === 'create_started') {
+        // The synchronous invocation is ordered against recordStop. The
+        // worker awaits the REST result outside this read-only transaction.
+        start(r.source);
+      }
+    })),
+    listTypingWork: (appId, allowed, dmFinalCard, isRunning) => safe(async () => {
       const now = clock();
       return (await readSnapshot(filePath)).filter(r => {
         if (r.appId !== appId) return false;
         // Evaluate the live policy on this read-only scan, even while the body
         // dispatcher is waiting on another Home. process() rechecks under ownership.
         const disabled = r.dmDisplay && dmFinalCard?.() === false;
-        return [r.typing, r.dmDisplay?.oneSecond].some(t => {
+        const due = (t: OrcaTypingState | undefined) => {
           if (!t || t.phase === 'settled') return false;
           if (!t.cleanup && (disabled || allowed?.(r.source) === false)) return true;
           if (t.phase === 'present' && !t.cleanup) return false;
           return t.retryAt === undefined || t.retryAt <= now || t.phase === 'pending' && t.cleanup;
-        });
+        };
+        if (!r.dmDisplay) return due(r.typing);
+        if (due(r.dmDisplay.oneSecond)) return true;
+        const running = isRunning?.(r) === true;
+        const t = r.typing;
+        if (!t) return running && !r.dmDisplay.oneSecond.cleanup;
+        if (t.phase === 'present' && !t.cleanup && !running) return true;
+        if (t.phase === 'pending' && !t.cleanup && !running && !disabled && allowed?.(r.source) !== false) return false;
+        return due(t);
       });
     }),
     recordStop: (input, targetId, allowed) => {

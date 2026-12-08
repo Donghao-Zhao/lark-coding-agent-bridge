@@ -95,10 +95,12 @@ async function waitForTerminal(
     if (wait.code === 0 && r.status === 'done' && r.stage === undefined && r.reason === undefined &&
         (r.turn === 'own' || r.turn === 'shared') &&
         (r.outcome === 'success' || r.outcome === 'failure' || r.outcome === 'cancellation')) {
+      display('terminal');
       return { requestId, orcaSessionId: id, runtimeId, status: 'done', turn: r.turn, outcome: r.outcome };
     }
     if (wait.code === 1 && r.status === 'refused' && r.stage === undefined && r.turn === undefined && r.outcome === undefined &&
         (r.reason === 'rejected_before_turn' || r.reason === 'send_refused')) {
+      display('terminal');
       return { requestId, orcaSessionId: id, runtimeId, status: 'refused', reason: r.reason };
     }
     if (waiting) {

@@ -14,7 +14,7 @@ import { claimNextOrcaAnswerRecoveryRequest, finishOrcaAnswerRecoveryRequest } f
 import { log } from '../core/logger';
 import type { ChatMode } from './chat-mode-cache';
 import type { OrcaLedgerRecord, OrcaLedgerSource, OrcaMessageLedger, StopNotice } from './orca-ledger';
-import { orcaLedgerKey, stoppedBeforeAdmission } from './orca-ledger';
+import { matchesWaitDisplay, orcaLedgerKey, stoppedBeforeAdmission } from './orca-ledger';
 import { replyToOrcaSource } from './orca-reply';
 import { isExactOrcaStop, orcaStopReplyTarget, orcaTopicRoot } from './orca-stop-source';
 import { OrcaTyping } from './orca-typing';
@@ -620,12 +620,10 @@ export class OrcaImDispatcher {
     const signal = this.stopSignal.signal;
     if (signal.aborted) return;
     let record = initial;
-    const onWaitDisplay: OrcaRunCheckpoint['onWaitDisplay'] = !record.dmDisplay ? undefined : sample => {
-      if (!this.dmFinalCardEnabled() || signal.aborted) return;
-      void ledger.recordWaitDisplay(key, sample,
-        source => !signal.aborted && this.dmFinalCardEnabled() && this.opts.allowed(source))
-        .then(() => this.typing.wake(key), () => log.warn('orca', 'wait-display-unavailable'));
-    };
+    const display = record.dmDisplay ? this.typing.watch(key) : undefined;
+    const onWaitDisplay: OrcaRunCheckpoint['onWaitDisplay'] = display && (sample => {
+      if (matchesWaitDisplay(record.accepted, sample)) display.observe(sample);
+    });
     // This callback runs under the adapter's Home lock. Once another profile
     // extends Home history, a fresh read might no longer verify this answer.
     const onVerified = async (answer: { text: string; requestId: string; orcaSessionId: string }) => {
@@ -709,10 +707,12 @@ export class OrcaImDispatcher {
         },
       },
     });
-    for await (const event of run.events) {
-      if (event.type === 'final_text') finalText = event.content;
-      if (event.type === 'error' || event.type === 'done') terminal = event;
-    }
+    try {
+      for await (const event of run.events) {
+        if (event.type === 'final_text') finalText = event.content;
+        if (event.type === 'error' || event.type === 'done') terminal = event;
+      }
+    } finally { display?.close(); }
     if (record.verifiedAnswer) {
       if (signal.aborted) return; // The replacement connection owns delivery after shutdown.
       if (terminal?.type === 'done' && terminal.terminationReason === 'normal' && finalText === record.verifiedAnswer.text) return record;

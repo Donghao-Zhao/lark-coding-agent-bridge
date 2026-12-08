@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { recoverStoppedOrcaTerminal, releaseStoppedOrcaHome } from '../../../src/agent/orca/checkpoint';
 import { startChannel, type BridgeChannel } from '../../../src/bot/channel';
 import * as ledgerModule from '../../../src/bot/orca-ledger';
+import * as atomicModule from '../../../src/platform/atomic-write';
 import { createOrcaMessageLedger, orcaLedgerKey, type OrcaAccepted } from '../../../src/bot/orca-ledger';
 import { orcaLedgerRootDir } from '../../../src/bot/orca-ledger';
 import type { Controls } from '../../../src/commands';
@@ -188,6 +189,36 @@ describe('Orca DM final card', () => {
     expect(r.dmDisplay?.oneSecond.phase).toBe('settled');
     if (r.typing) expect(r.typing.phase).toBe('settled');
   }, poll);
+  const observe = (hook: (store: ledgerModule.OrcaMessageLedger) => void) => {
+    const factory = ledgerModule.createOrcaMessageLedger;
+    return vi.spyOn(ledgerModule, 'createOrcaMessageLedger').mockImplementationOnce(options => {
+      const store = factory(options);
+      hook(store);
+      return store;
+    });
+  };
+  const holdClaim = (id: string, point: 'before' | 'after') => {
+    const held = barrier(), unpause = barrier(), ownerFinished = barrier();
+    let paused = false;
+    const key = orcaLedgerKey(appId, id);
+    const mock = observe(store => {
+      const claim = store.updateTyping, own = store.withTypingOwner;
+      store.updateTyping = async (...args) => {
+        if (args[0] !== key || args[1] !== 'pending' || args[2].phase !== 'add_unknown' || args[3] !== 'Typing') return claim(...args);
+        paused = true;
+        const pause = () => { held.release(); return unpause.promise; };
+        if (point === 'before') await pause();
+        const result = await claim(...args);
+        if (point === 'after') await pause();
+        return result;
+      };
+      store.withTypingOwner = (candidate, work) => own(candidate, async () => {
+        try { await work(); }
+        finally { if (candidate === key && paused) ownerFinished.release(); }
+      });
+    });
+    return { held, unpause, ownerFinished, mock };
+  };
 
   it('keeps OneSecond through queued and submitted, then confirms Typing before clearing it', async () => {
     scenario('tool_answer');
@@ -263,7 +294,9 @@ describe('Orca DM final card', () => {
     await release('hold-wait');
     await vi.waitFor(async () => expect((await row(id))?.uncertainty?.phase).toBe('answer'), poll);
     await settled(id);
-    expect((await row(id))?.dmDisplay?.observation?.state).toBe(kind === 'shared' ? 'running' : 'human_wait');
+    // The last durable sample accompanies an external intent. A blocked
+    // display observation invalidates the live visit without a snapshot.
+    expect((await row(id))?.dmDisplay?.observation?.state).toBe('running');
     expect(replyRequest(id)).toEqual([]);
     expect(await readlink(leaseLink())).toBeTruthy();
   });
@@ -498,6 +531,282 @@ describe('Orca DM final card', () => {
     expect((await row(id))?.outboundCard).toBeUndefined();
     checkBodies(id);
   });
+
+  it.each(['before', 'after'] as const)('rules out a late Typing POST %s its claim when exact done is waiting for final read', async point => {
+    const id = 'om_typing_after_done';
+    expectedAdds.push([id, 'OneSecond']);
+    const { held, unpause, ownerFinished, mock } = holdClaim(id, point);
+    try {
+      const { accepted } = await start(id);
+      await hold('hold-read');
+      await sample(accepted, 'turn_running');
+      await held.promise;
+      await release('hold-wait');
+      await vi.waitFor(() => expect(count('cli-read')).toBe(2), poll);
+      expect((await row(id))?.status).toBe('send_accepted');
+      expect(await readlink(leaseLink())).toBeTruthy();
+      service.log({ op: 'exact-done-consumed-before-final-read-return', id });
+      unpause.release();
+      await ownerFinished.promise;
+      expect(marks(id)).toEqual(['OneSecond']);
+      expect((await row(id))?.typing?.phase).toBe(point === 'before' ? undefined : 'pending');
+      expect(count('reply', id)).toBe(0);
+      await release('hold-read');
+      await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+      await settled(id);
+      await expect(readlink(leaseLink())).rejects.toMatchObject({ code: 'ENOENT' });
+      checkBodies(id); checkSends('tokA');
+    } finally {
+      unpause.release();
+      await release('hold-read');
+      mock.mockRestore();
+    }
+  }, 16_000);
+
+  it.each(['revoke', 'disable'] as const)('rechecks %s after the Typing claim and before invoking REST', async policy => {
+    const id = 'om_typing_policy_gate';
+    expectedAdds.push([id, 'OneSecond']);
+    const { held, unpause, ownerFinished, mock } = holdClaim(id, 'after');
+    try {
+      const h = await start(id);
+      await sample(h.accepted, 'turn_running');
+      await held.promise;
+      if (policy === 'revoke') h.cfg.access.allowedUsers = [];
+      else h.cfg.orca!.dmFinalCard = false;
+      unpause.release();
+      await ownerFinished.promise;
+      expect((await row(id))?.typing).toMatchObject({ phase: 'pending', evidence: 'create_not_sent', cleanup: true });
+      await release('hold-wait');
+      await vi.waitFor(async () => expect((await row(id))?.status).toBe(policy === 'revoke' ? 'failed_terminal' : 'outbound_sent'), poll);
+      expect(replyRequest(id).map(r => r.data.msg_type)).toEqual(policy === 'revoke' ? [] : ['post']);
+      await settled(id);
+    } finally { unpause.release(); mock.mockRestore(); }
+  }, 16_000);
+
+  it.each(['before POST', 'after POST'] as const)('orders replacement /stop %s, settles the original A and lets B answer once', async point => {
+    const id = 'om_typing_stopped', b = 'om_typing_next';
+    const stopId = 'om_typing_stop';
+    expectedAdds.push([id, 'OneSecond'], [b, 'OneSecond']);
+    const gate = point === 'before POST' ? holdClaim(id, 'after') : undefined;
+    let old: BridgeChannel | undefined;
+    try {
+      const h = await start(id);
+      old = h.connection;
+      if (!gate) {
+        expectedAdds.push([id, 'Typing']);
+        service.addMode = 'hold-receipt';
+      }
+      await sample(h.accepted, 'turn_running');
+      if (gate) await gate.held.promise;
+      else await vi.waitFor(() => expect(marks(id)).toEqual(['OneSecond', 'Typing']), poll);
+      expect((await row(id))?.typing).toMatchObject({ phase: 'add_unknown', evidence: 'create_started' });
+      const replacement = await open(15_000, [allowed], [listed], true, true);
+      await replacement.inject(stopMessage(stopId, id));
+      expect((await row(id))?.stopRequestedBy).toBe(orcaLedgerKey(appId, stopId));
+      service.log({ op: 'stop-durable-from-replacement', id });
+      if (gate) {
+        gate.unpause.release();
+        await gate.ownerFinished.promise;
+        expect((await row(id))?.typing).toMatchObject({ phase: 'pending', evidence: 'create_not_sent', cleanup: true });
+      }
+      await old.disconnect();
+      old = undefined;
+      // The receipt and cleanup of an already-issued reaction can finish
+      // after the other connection takes over.
+      service.addMode = 'ok';
+      service.addGate.release();
+      await hold('hold-wait-tokB');
+      await replacement.inject(message(b, { text: 'tokB' }));
+      await vi.waitFor(() => expect(marks(b)).toEqual(['OneSecond']), poll);
+      await release('hold-wait');
+      await replacement.connection.activateOrcaDispatch!();
+      await vi.waitFor(async () => {
+        expect((await row(id))?.stoppedTerminal?.requestId).toBe(h.accepted.requestId);
+        expect((await row(b))?.status).toBe('send_accepted');
+      }, poll);
+      expect((await row(b))?.accepted?.requestId).not.toBe(h.accepted.requestId);
+      expect(await readlink(leaseLink())).toBeTruthy();
+      await release('hold-wait-tokB');
+      await vi.waitFor(async () => expect((await row(b))?.status).toBe('outbound_sent'), poll);
+      await settled(id); await settled(b);
+      expect(replyRequest(id)).toEqual([]);
+      const [reply] = replyRequest(b);
+      expect(reply?.path.message_id).toBe(b);
+      expect(JSON.parse(reply!.data.content).body.elements[0].text.content).toBe('ACK-B');
+      checkBodies(stopId, b); checkSends('tokA', 'tokB');
+    } finally {
+      gate?.unpause.release();
+      service.addGate.release();
+      if (old && old !== bridge) await old.disconnect();
+      gate?.mock.mockRestore();
+    }
+  }, 16_000);
+
+  it.each(['terminal', 'running'] as const)('waits for a new observation before using a v3 pending Typing on reconnect (%s)', async next => {
+    const id = 'om_reconnect_pending';
+    expectedAdds.push([id, 'OneSecond']);
+    const { accepted: a } = await start(id);
+    await stop();
+    // Seed the format that 4daf2a2 wrote from a running observation before
+    // it acquired the reaction owner. There was no attempted Typing POST.
+    const snapshot = JSON.parse(await readFile(ledger.filePath, 'utf8'));
+    const r = snapshot.records.find((r: ledgerModule.OrcaLedgerRecord) => r.sourceMessageId === id);
+    r.dmDisplay.observation = { requestId: a.requestId, runtimeId: a.runtimeId, orcaSessionId: a.orcaSessionId, state: 'running' };
+    r.typing = { phase: 'pending', cleanup: false, attempts: 0, updatedAt: r.updatedAt, emojiType: 'Typing' };
+    snapshot.checksum = createHash('sha256').update(JSON.stringify(snapshot.records)).digest('hex');
+    await writeFile(ledger.filePath, JSON.stringify(snapshot));
+    if (next === 'terminal') {
+      await writeFile(marker('history.json'), JSON.stringify([...a.baseline.entries,
+        { kind: 'message', role: 'user', text: a.prompt },
+        { kind: 'message', role: 'assistant', text: `[bridge-reply ${a.nonce}]\nACK-A\n[/bridge-reply ${a.nonce}]` },
+      ]));
+      await overrideWait(a, 0, { status: 'done', turn: 'own', outcome: 'success' });
+    }
+    const scanned = barrier();
+    const mock = observe(store => {
+      const scan = store.listTypingWork;
+      store.listTypingWork = async (...args) => {
+        const rows = await scan(...args);
+        if (store.listTypingWork !== scan) {
+          store.listTypingWork = scan;
+          expect(rows.some(r => r.sourceMessageId === id)).toBe(false);
+          scanned.release();
+        }
+        return rows;
+      };
+    });
+    try {
+      await stageOpen();
+      await vi.waitFor(() => expect(waitCalls(a.requestId)).toHaveLength(2), poll);
+      await scanned.promise;
+      mock.mockRestore();
+      expect(marks(id)).toEqual(['OneSecond']);
+      if (next === 'running') {
+        expectedAdds.push([id, 'Typing']);
+        await sample(a, 'turn_running');
+        await vi.waitFor(() => expect(marks(id)).toEqual(['Typing']), poll);
+      }
+      await release('hold-wait');
+      await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+      await settled(id);
+      checkBodies(id); checkSends('tokA');
+    } finally { mock.mockRestore(); }
+  }, 16_000);
+
+  it('keeps the final checkpoint independent of a running-only snapshot stall', async () => {
+    const id = 'om_running_write_eliminated';
+    expectedAdds.push([id, 'OneSecond']);
+    let skipOwner = false, displayWrites = 0;
+    const releaseWrite = barrier();
+    const mock = observe(store => {
+      const own = store.withTypingOwner;
+      store.withTypingOwner = (key, work) => skipOwner ? Promise.resolve() : own(key, work);
+    });
+    const write = atomicModule.writeFileAtomic;
+    const atomic = vi.spyOn(atomicModule, 'writeFileAtomic').mockImplementation(async (target, payload, options) => {
+      if (target === ledger.filePath && JSON.parse(payload.toString()).records.some((r: ledgerModule.OrcaLedgerRecord) =>
+        r.sourceMessageId === id && r.status === 'send_accepted' && r.dmDisplay?.observation?.state === 'running' &&
+        r.typing?.phase === 'pending')) {
+        displayWrites++;
+        await releaseWrite.promise;
+      }
+      return write(target, payload, options);
+    });
+    try {
+      const { accepted } = await start(id);
+      skipOwner = true;
+      await sample(accepted, 'turn_running');
+      await release('hold-wait');
+      await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+      expect(displayWrites).toBe(0);
+      expect((await row(id))?.typing).toBeUndefined();
+      await expect(readlink(leaseLink())).rejects.toMatchObject({ code: 'ENOENT' });
+      checkBodies(id); checkSends('tokA');
+    } finally { releaseWrite.release(); atomic.mockRestore(); mock.mockRestore(); }
+  }, 16_000);
+
+  it('shares the snapshot lock for the necessary Typing intent, with no POST after a held write loses to done', async () => {
+    const id = 'om_required_intent_stall';
+    expectedAdds.push([id, 'OneSecond']);
+    const entered = barrier(), unpause = barrier(), verifying = barrier();
+    const mock = observe(store => {
+      const verify = store.recordVerifiedAnswer;
+      store.recordVerifiedAnswer = (...args) => { verifying.release(); return verify(...args); };
+    });
+    const write = atomicModule.writeFileAtomic;
+    const atomic = vi.spyOn(atomicModule, 'writeFileAtomic').mockImplementation(async (target, payload, options) => {
+      if (target === ledger.filePath && JSON.parse(payload.toString()).records.some((r: ledgerModule.OrcaLedgerRecord) =>
+        r.sourceMessageId === id && r.status === 'send_accepted' && r.typing?.phase === 'add_unknown')) {
+        service.log({ op: 'required-typing-intent-write-held', id });
+        entered.release();
+        await unpause.promise;
+      }
+      return write(target, payload, options);
+    });
+    try {
+      const { accepted } = await start(id);
+      await sample(accepted, 'turn_running');
+      await entered.promise;
+      await release('hold-wait');
+      await verifying.promise;
+      expect((await row(id))?.status).toBe('send_accepted');
+      expect(count('reply', id)).toBe(0);
+      expect(await readlink(leaseLink())).toBeTruthy();
+      service.log({ op: 'required-typing-intent-write-released', id });
+      unpause.release();
+      await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+      await settled(id);
+      await expect(readlink(leaseLink())).rejects.toMatchObject({ code: 'ENOENT' });
+      checkBodies(id); checkSends('tokA');
+    } finally { unpause.release(); atomic.mockRestore(); mock.mockRestore(); }
+  }, 16_000);
+
+  it('releases Home and replies while the accepted Typing REST call is held, then cleans its late receipt', async () => {
+    const id = 'om_typing_late_receipt';
+    expectedAdds.push([id, 'OneSecond'], [id, 'Typing']);
+    const { accepted } = await start(id);
+    service.addMode = 'hold-receipt';
+    await sample(accepted, 'turn_running');
+    await vi.waitFor(() => expect(marks(id)).toEqual(['OneSecond', 'Typing']), poll);
+    await release('hold-wait');
+    await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+    expect((await row(id))?.typing).toMatchObject({ phase: 'add_unknown', cleanup: true });
+    await expect(readlink(leaseLink())).rejects.toMatchObject({ code: 'ENOENT' });
+    service.addGate.release();
+    await settled(id);
+    expect(marks(id)).toEqual([]);
+    checkBodies(id); checkSends('tokA');
+  }, 16_000);
+
+  it.each(['present', 'add_unknown'] as const)('reconciles a v3 %s Typing on reconnect without reissuing POST', async phase => {
+    const id = 'om_recover_stage_typing';
+    expectedAdds.push([id, 'OneSecond'], [id, 'Typing']);
+    let retireOldReactions = false;
+    const mock = observe(store => {
+      const own = store.withTypingOwner;
+      store.withTypingOwner = (key, work) => retireOldReactions ? Promise.resolve() : own(key, work);
+    });
+    try {
+      const { accepted } = await start(id);
+      if (phase === 'add_unknown') service.addMode = 'lose-receipt';
+      await sample(accepted, 'turn_running');
+      await vi.waitFor(async () => expect((await row(id))?.typing?.phase).toBe(phase), poll);
+      await vi.waitFor(() => expect(marks(id)).toContain('Typing'), poll);
+      retireOldReactions = true;
+      await stop();
+      expect((await row(id))?.typing?.phase).toBe(phase);
+      service.addMode = 'ok';
+      await stageOpen();
+      await vi.waitFor(async () => expect((await row(id))?.typing?.phase).toBe('settled'), poll);
+      expect(marks(id)).not.toContain('Typing');
+      if (phase === 'add_unknown') expect(service.events('list', id)).toContainEqual(expect.objectContaining({ emoji: 'Typing' }));
+      expect((await row(id))?.status).toBe('send_accepted');
+      await release('hold-wait');
+      await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+      await settled(id);
+      checkBodies(id); checkSends('tokA');
+    } finally { mock.mockRestore(); }
+  }, 16_000);
 });
 
 async function seedQuestionPair() {

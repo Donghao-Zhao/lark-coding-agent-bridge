@@ -1,6 +1,7 @@
 import type { LarkChannel } from '@larksuite/channel';
+import type { OrcaWaitDisplay } from '../agent/orca/checkpoint';
 import { log } from '../core/logger';
-import { orcaReaction, type OrcaLedgerRecord, type OrcaLedgerSource, type OrcaMessageLedger,
+import { matchesWaitDisplay, orcaReaction, type OrcaLedgerRecord, type OrcaLedgerSource, type OrcaMessageLedger,
   type OrcaReactionType } from './orca-ledger';
 
 const validId = (value: unknown): value is string =>
@@ -64,10 +65,40 @@ export class OrcaTyping {
   private stopped = false;
   private scanning = false;
   private readonly active = new Set<string>();
+  private readonly running = new Map<string, OrcaWaitDisplay>();
 
   constructor(private readonly ledger: OrcaMessageLedger, private readonly channel: LarkChannel,
     private readonly appId: string, private readonly allowed: (source: OrcaLedgerSource) => boolean,
     private readonly dmFinalCard = () => false) {}
+
+  /** One observation lifetime per adapter run, scoped to this connection. */
+  watch(key: string) {
+    let sample: OrcaWaitDisplay | undefined;
+    let closed = false;
+    const close = () => {
+      closed = true;
+      if (sample && this.running.get(key) === sample) {
+        this.running.delete(key);
+        this.wake(key);
+      }
+    };
+    return { close, observe: (next: OrcaWaitDisplay) => {
+      if (closed || this.stopped) return;
+      if (next.state !== 'running') {
+        close();
+        return;
+      }
+      if (!this.dmFinalCard()) return;
+      sample = { ...next };
+      this.running.set(key, sample);
+      this.wake(key);
+    } };
+  }
+
+  private runningFor = (row: OrcaLedgerRecord) => {
+    const sample = this.running.get(row.key);
+    if (sample && row.status === 'send_accepted' && !row.stopRequestedBy && matchesWaitDisplay(row.accepted, sample)) return sample;
+  };
 
   start(): void {
     if (this.timer || this.stopped) return;
@@ -75,7 +106,9 @@ export class OrcaTyping {
       if (this.scanning || this.stopped) return;
       this.scanning = true;
       try {
-        for (const r of await this.ledger.listTypingWork(this.appId, this.allowed, this.dmFinalCard)) this.wake(r.key);
+        for (const r of await this.ledger.listTypingWork(this.appId, this.allowed, this.dmFinalCard, r => !!this.runningFor(r))) {
+          this.wake(r.key);
+        }
       } catch { log.warn('orca', 'typing-scan-failed'); }
       finally { this.scanning = false; }
     };
@@ -86,6 +119,7 @@ export class OrcaTyping {
 
   stop(): void {
     this.stopped = true;
+    this.running.clear();
     clearInterval(this.timer);
   }
 
@@ -109,25 +143,40 @@ export class OrcaTyping {
     const { key, sourceMessageId, dmDisplay } = row;
     const revoked = (source: OrcaLedgerSource) => !this.stopped &&
       (!!dmDisplay && !this.dmFinalCard() || !this.allowed(source));
+    const stageTyping = !!dmDisplay && emoji === 'Typing';
+    const observation = stageTyping ? this.runningFor(row) : undefined;
+    const allowed = (source: OrcaLedgerSource) => !this.stopped && !revoked(source) &&
+      (!stageTyping || !!observation && this.running.get(key) === observation);
     const pending = orcaReaction(row, emoji);
-    if (!pending || pending.phase === 'settled') return row;
-    if (!pending.cleanup && revoked(row.source)) row = await this.ledger.stopTyping(key, revoked);
-    const t = orcaReaction(row, emoji)!;
-    if (t.retryAt && t.retryAt > this.ledger.now() && !(t.phase === 'pending' && t.cleanup)) return row;
+    if (pending?.phase === 'settled' || !pending && !observation) return row;
+    if (!pending?.cleanup && revoked(row.source)) row = await this.ledger.stopTyping(key, revoked);
+    if (stageTyping && pending && pending.phase !== 'pending' && !pending.cleanup && !observation) {
+      row = await this.ledger.stopTyping(key, () => !this.runningFor(row), true);
+    }
+    const t = orcaReaction(row, emoji);
+    if (t?.retryAt && t.retryAt > this.ledger.now() && !(t.phase === 'pending' && t.cleanup)) return row;
     const update = (expected: Parameters<OrcaMessageLedger['updateTyping']>[1], fields: Parameters<OrcaMessageLedger['updateTyping']>[2]) =>
       this.ledger.updateTyping(key, expected, fields, emoji);
     const api = this.channel.rawClient.im.v1.messageReaction;
-    if (t.phase === 'pending') {
-      if (t.cleanup) return update('pending', { phase: 'settled', evidence: 'never_created' });
-      row = await update('pending', { phase: 'add_unknown', evidence: 'create_started' });
+    if (!t || t.phase === 'pending') {
+      if (t?.cleanup) return update('pending', { phase: 'settled', evidence: 'never_created' });
+      if (!allowed(row.source)) return row;
+      row = await this.ledger.updateTyping(key, 'pending', { phase: 'add_unknown', evidence: 'create_started' }, emoji,
+        observation && { observation, allowed });
       if (orcaReaction(row, emoji)?.phase !== 'add_unknown') return row;
-      // The departing transport can lose its bot identity during disconnect.
-      // No POST was issued here, so restore the intent for the next connection.
-      if (this.stopped || revoked(row.source)) {
+      let request: ReturnType<typeof create> | undefined;
+      if (observation) {
+        await this.ledger.startStageTypingCreate(key, observation, source => {
+          if (allowed(source)) request = create(api, sourceMessageId, this.appId, emoji);
+        });
+      } else if (allowed(row.source)) request = create(api, sourceMessageId, this.appId, emoji);
+      if (!request) {
+        // The owner knows REST was never invoked. Preserve any concurrent
+        // cleanup request and require fresh observation for a future attempt.
         await this.ledger.stopTyping(key, revoked);
         return update('add_unknown', { phase: 'pending', evidence: 'create_not_sent' });
       }
-      const outcome = await create(api, sourceMessageId, this.appId, emoji);
+      const outcome = await request;
       if (outcome.kind !== 'created') {
         return update('add_unknown', outcome.kind === 'rejected'
           ? { phase: 'pending', evidence: 'create_rejected', backoff: true }
