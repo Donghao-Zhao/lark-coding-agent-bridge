@@ -31,6 +31,7 @@ class CardUpdateFailure extends Error {
   constructor(readonly outcome: Exclude<ViewResult, 'confirmed'>) { super('orca-card-unconfirmed'); }
 }
 const cardRejections = new Set([10002, 200220, 200740, 200750, 200770, 200860, 300301, 300302, 300303, 300305, 300307, 300311, 300317]);
+const interactionGraceMs = 400;
 function cardUpdateFailure(code: unknown) {
   return new CardUpdateFailure(code === 200810 ? 'interaction_busy' : typeof code === 'number' && cardRejections.has(code) ? 'refused' : 'unknown');
 }
@@ -349,7 +350,22 @@ export class OrcaLiveCards {
     return this.connected && !this.stopped && !!r.dmLiveCard && hasOrcaDmSource(r.source) && this.allowed(r);
   }
 
-  async showView(record: OrcaLedgerRecord, view: OrcaCardView, current: (record: OrcaLedgerRecord) => boolean,
+  queueViewAfterCallback(record: OrcaLedgerRecord, current: (record: OrcaLedgerRecord) => boolean,
+    gesture: OrcaCardGesture & { eventId: string }) {
+    const epoch = this.connectionEpoch;
+    // The SDK has no ACK-completion hook. Let it send the empty response
+    // first, then keep CardKit as the sole sequence-ordered writer.
+    log.localInfo('orca', 'card-callback-outcome', { kind: 'view', outcome: 'queued_after_callback' });
+    return delay(interactionGraceMs, undefined, { ref: false }).then(() => {
+      if (epoch !== this.connectionEpoch || !this.connected || this.stopped) {
+        log.localInfo('orca', 'card-callback-outcome', { kind: 'view', outcome: 'connection_changed' });
+        return;
+      }
+      return this.showView(record, gesture.view, current, undefined, gesture);
+    }).catch(() => log.localInfo('orca', 'card-callback-outcome', { kind: 'view', outcome: 'handling_error' }));
+  }
+
+  private async showView(record: OrcaLedgerRecord, view: OrcaCardView, current: (record: OrcaLedgerRecord) => boolean,
     completedTrace?: OrcaCardTrace, gesture?: OrcaCardGesture & { eventId: string }, afterInteraction?: true): Promise<boolean> {
     const epoch = this.connectionEpoch;
     const eligible = (r: OrcaLedgerRecord) => epoch === this.connectionEpoch && this.canPublish(r) &&
@@ -387,8 +403,8 @@ export class OrcaLiveCards {
     log.localInfo('orca', 'card-callback-outcome', { kind: 'view', outcome });
     if (outcome === 'interaction_busy' && gesture && !viewWrite.retried) {
       // 200810 explicitly rejects a write while the original callback is open.
-      // Give the callback time to return before using the one ordered retry.
-      void delay(400, undefined, { ref: false }).then(() => {
+      // Give Feishu time to finish the interaction before the ordered retry.
+      void delay(interactionGraceMs, undefined, { ref: false }).then(() => {
         if (epoch === this.connectionEpoch) return this.showView(record, view, current, undefined, gesture, true);
       }).catch(() => log.warn('orca', 'live-card-view-retry-unconfirmed'));
     }

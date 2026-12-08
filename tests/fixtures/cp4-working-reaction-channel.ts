@@ -1,6 +1,7 @@
 import { LarkChannel, type EventMap, type LarkChannelOptions, type RawMessageEvent } from '@larksuite/channel';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { expect, vi } from 'vitest';
 
@@ -258,11 +259,24 @@ export function offlineChannel(opts: LarkChannelOptions, service: FeishuService)
     await vi.waitFor(() => expect(deliveries.get(id)?.[index], 'SDK delivery of ' + id).toBeDefined());
     await deliveries.get(id)![index];
   }
-  function injectCard(messageId: string, chatId: string, operatorOpenId: string, value: unknown, eventAppId = appId,
+  function cardEnvelope(messageId: string, chatId: string, operatorOpenId: string, value: unknown, eventAppId = appId,
     eventId = 'ev_' + randomUUID()) {
     const header = { event_type: 'card.action.trigger', event_id: eventId, app_id: eventAppId };
-    return dispatcher.invoke({ schema: '2.0', header, event: { context: { open_message_id: messageId, open_chat_id: chatId },
-      operator: { open_id: operatorOpenId }, action: { tag: 'button', value } } }, { needCheck: false });
+    return { schema: '2.0', header, event: { context: { open_message_id: messageId, open_chat_id: chatId },
+      operator: { open_id: operatorOpenId }, action: { tag: 'button', value } } };
   }
-  return { channel, inject, injectCard, setMessageTransform: (transform: typeof transformMessage) => { transformMessage = transform; } };
+  const injectCard = (...args: Parameters<typeof cardEnvelope>) => dispatcher.invoke(cardEnvelope(...args), { needCheck: false });
+  function injectCardViaWs(onAck: (response: { code: number; data?: string }) => void, ...args: Parameters<typeof cardEnvelope>) {
+    // Exercise the installed WebSocket SDK's ACK construction with no socket.
+    const requireSdk = createRequire(createRequire(import.meta.url).resolve('@larksuite/channel'));
+    const { WSClient } = requireSdk('@larksuiteoapi/node-sdk');
+    const client = Object.assign(Object.create(WSClient.prototype), {
+      eventDispatcher: dispatcher,
+      dataCache: { mergeData: () => cardEnvelope(...args) },
+      logger: { debug() {}, error() {} },
+      sendMessage: ({ payload }: { payload: Uint8Array }) => onAck(JSON.parse(new TextDecoder().decode(payload))),
+    });
+    return client.handleEventData({ headers: [{ key: 'type', value: 'event' }] }) as Promise<void>;
+  }
+  return { channel, inject, injectCard, injectCardViaWs, setMessageTransform: (transform: typeof transformMessage) => { transformMessage = transform; } };
 }

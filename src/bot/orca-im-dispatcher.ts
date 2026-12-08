@@ -215,8 +215,7 @@ export class OrcaImDispatcher {
       }
       if ('view' in action) {
         if (typeof eventId !== 'string') return localOutcome('missing_event');
-        return await this.liveCards.showView(record, action.view, current, undefined, { ...action, eventId })
-          ? undefined : toast('执行记录正在刷新，请稍后再试。');
+        return () => this.liveCards.queueViewAfterCallback(record, current, { ...action, eventId });
       }
       if (!this.allowedStop(record.source)) {
         localOutcome('stop_denied');
@@ -233,14 +232,17 @@ export class OrcaImDispatcher {
       localOutcome(command ? 'stop_recorded' : 'stop_not_committed');
       return command ? toast('已记录停答请求。') : toast('卡片状态已变化，请查看原回复。');
     };
-    // The SDK callback has a three-second window. Durable stop and ordered
-    // card writes continue independently after the callback deadline.
+    // The SDK sends its WebSocket ACK after the handler returns. Only queue
+    // navigation if its binding check finishes within the callback budget.
     const controller = new AbortController();
     try {
-      return await Promise.race([run().catch(() => {
+      const result = await Promise.race([run().catch(() => {
         localOutcome('handling_error');
         return toast('当前无法确认卡片操作。');
       }), delay(1_500, undefined, { signal: controller.signal, ref: false }).then(() => localOutcome('callback_deadline'))]);
+      if (typeof result !== 'function') return result;
+      void result();
+      return {};
     } finally { controller.abort(); }
   }
 

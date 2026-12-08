@@ -190,6 +190,7 @@ afterEach(async () => {
 });
 
 async function open(dmLiveCard = true, dmFinalCard = true, dmLiveThought?: boolean, timeoutMs = 15000, allowedUsers = [allowed], profile = 'stage2') {
+  const views = vi.spyOn(OrcaLiveCards.prototype, 'queueViewAfterCallback');
   const cfg = createDefaultProfileConfig({
     agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs, mentionGroups: [listed],
       dmFinalCard, dmLiveCard, dmLiveThought },
@@ -215,7 +216,13 @@ async function open(dmLiveCard = true, dmFinalCard = true, dmLiveThought?: boole
   });
   channel = await startChannel({ cfg, controls, appPaths: paths, agent: createRuntimeAgent(cfg, paths),
     sessions: new SessionStore(paths.sessionsFile), workspaces: new WorkspaceStore(paths.workspacesFile) });
-  return { cfg, controls, inject: transport.inject, click: transport.injectCard,
+  return { cfg, controls, inject: transport.inject, clickViaWs: transport.injectCardViaWs,
+    click: async (...args: Parameters<typeof transport.injectCard>) => {
+      const index = views.mock.calls.length;
+      const response = await transport.injectCard(...args);
+      await views.mock.results[index]?.value;
+      return response;
+    },
     act: (...args: Parameters<EventMap['cardAction']>) => handlers.cardAction!(...args),
     reconnect: () => { handlers.reconnecting?.(); handlers.reconnected?.(); } };
 }
@@ -595,6 +602,53 @@ it.runIf(process.platform === 'darwin').each(['neighbor name', 'wrong nonce'] as
     expect(h.errors).toEqual([]);
   }, 12_000);
 
+it.runIf(process.platform === 'darwin')('acknowledges pagination on the WebSocket before updating the original CardKit entity', async () => {
+  const trial = await armTrial({ nativeTool: 'feishu-cn/fetch_doc', nativeDocId: 'TestingExistingDoc123456' }, 'long');
+  const id = 'om_execution_page_ack';
+  let ending = false;
+  let source!: ReturnType<typeof executionHistory>;
+  const h = await openThought(id, a => {
+    source = executionHistory(a, trial.id, ending, true);
+    return source.result;
+  }, undefined, undefined, trial.text, () => ({ item: source.expandedItem }));
+  ending = true;
+  await release('wait');
+  const final = await delivered(id);
+  await vi.waitFor(() => expect(fake.visible(id)).toContain('9 条命令 · 1 次工具'), poll);
+  const { cardId, replyId } = final.dmLiveCard!;
+  const chat = 'oc_dm_' + owner;
+  const first = actionValue(id, '下一页记录')!;
+  const before = fake.updates.length;
+  const preInteraction = { ...fake.entities.get(cardId!)! };
+  let beforeAck = true;
+  fake.afterUpdate = async () => {
+    // Model Feishu accepting the entity write while the interaction keeps
+    // rendering its earlier view. This fixture does not infer live behavior.
+    if (beforeAck) Object.assign(fake.entities.get(cardId!)!, { text: preInteraction.text, content: preInteraction.content });
+  };
+  const acknowledgements: Array<{ code: number; data?: string }> = [];
+  await h.clickViaWs(ack => { beforeAck = false; acknowledgements.push(ack); }, replyId!, chat, owner, first);
+  expect(fake.updates).toHaveLength(before);
+  expect(acknowledgements).toEqual([{ code: 200, data: Buffer.from('{}').toString('base64') }]);
+  await vi.waitFor(() => expect(fake.content(id)).toContain('工具 · feishu-cn/fetch_doc'), poll);
+  await vi.waitFor(async () => expect((await row(id))?.dmLiveCard?.viewWrite).toBeUndefined(), poll);
+  expect(fake.updates).toHaveLength(before + 1);
+  const next = fake.updates[before]!;
+  expect(next).toMatchObject({ cardId, sequence: preInteraction.sequence + 1, uuid: expect.stringMatching(/^[0-9a-f-]{36}$/u) });
+  expect((await row(id))?.dmLiveCard).toMatchObject({ cardId, replyId, update: final.dmLiveCard!.update });
+  expect(executionElements(id).find(e => e.element_id === 'final_answer')?.text?.content).toBe(final.verifiedAnswer?.text);
+
+  const prev = actionValue(id, '上一页记录')!;
+  const queued = vi.mocked(OrcaLiveCards.prototype.queueViewAfterCallback);
+  const index = queued.mock.calls.length;
+  await h.clickViaWs(() => { h.controls.ownerRefreshState = 'failed'; }, replyId!, chat, owner, prev);
+  await queued.mock.results[index]!.value;
+  expect(fake.updates).toHaveLength(before + 1);
+  expect((await row(id))?.dmLiveCard?.viewSequence).toBe(next.sequence);
+  expect(fake.mounted.get(id)).toHaveLength(1);
+  expect(sent()).toHaveLength(1);
+}, 12_000);
+
 it.runIf(process.platform === 'darwin').each(['interaction rejection', 'unknown before apply', 'lost success receipt', 'twice unknown', 'revoked'] as const)(
   'keeps pagination usable and ordered after %s on the same SDK callback path', async failure => {
     const trial = await armTrial({ nativeTool: 'feishu-cn/fetch_doc', nativeDocId: 'TestingExistingDoc123456' }, 'long');
@@ -700,7 +754,14 @@ it('binds the stop button to the authenticated card and records exactly one dura
   await release('wait');
   await contents(id, '已停止发送答案');
   await settledReactions(id);
+  await vi.waitFor(async () => expect(await row(id)).toMatchObject({
+    status: 'failed_terminal', terminalFailure: { phase: 'answer', reasonCode: 'stopped' },
+    stoppedTerminal: { requestId: a.requestId, orcaSessionId: a.orcaSessionId, runtimeId: a.runtimeId,
+      status: 'done', turn: 'own', outcome: 'success' },
+  }), poll);
+  await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
   expect((await row(id))?.stopRequestedBy).toBe(stopped.stopRequestedBy);
+  expect((await row(id))?.stopHomeSettled).toBeUndefined();
   expect((await row(id))?.sentReply).toBeUndefined();
   expect(sent()).toHaveLength(1);
   expect(diagnostic).toHaveBeenCalledWith('orca', 'card-callback-ingress', { app: 'matched', tag: 'button', kind: 'stop' });
