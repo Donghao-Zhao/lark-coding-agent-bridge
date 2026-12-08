@@ -31,3 +31,15 @@ export function thoughtHistory(a: OrcaAccepted, revision: number, state: 'runnin
       dispatchState: 'accepted', fence: chat.fence + 1, submittedSequence: 14 }],
   } };
 }
+
+export function toolHistory(a: OrcaAccepted, revision: number, toolState: 'running' | 'completed' | 'failed') {
+  const sample = thoughtHistory(a, 4, 'completed');
+  const root = sample.page.items.at(-1)!;
+  return { ...sample, page: { ...sample.page, liveCursor: { ...sample.page.liveCursor, sequence: 30 + revision },
+    items: [...sample.page.items, { itemId: 'codex:tool-row', sequence: 17, sequenceIndex: 1, revision,
+      turnScope: root.turnScope, body: { kind: 'tool-call', callId: 'PRIVATE-CALL-ID', name: 'shell', state: toolState,
+        input: { command: 'PRIVATE-HISTORY-CMD', cwd: '/PRIVATE-HISTORY-CWD' }, output: { head: 'PRIVATE-HISTORY-OUT' },
+        ...(toolState !== 'running' && { durationMs: 5902 }) } },
+    ...(toolState === 'completed' ? [{ ...root, itemId: 'codex:later-reasoning', sequenceIndex: 2 }] : [])],
+  } };
+}

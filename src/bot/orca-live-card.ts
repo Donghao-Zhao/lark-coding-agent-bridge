@@ -3,7 +3,8 @@ import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { OrcaAccepted, OrcaWaitDisplay } from '../agent/orca/checkpoint';
-import { canReadOrcaThought, type OrcaThought, type OrcaThoughtSample, type OrcaThoughtSnapshot } from '../agent/orca/thought-history';
+import { canReadOrcaThought, followsOrcaProgress, type OrcaProgressItem, type OrcaThoughtSample, type OrcaThoughtSnapshot }
+  from '../agent/orca/thought-history';
 import { log } from '../core/logger';
 import { hasOrcaDmSource, matchesWaitDisplay, type OrcaLedgerRecord, type OrcaMessageLedger } from './orca-ledger';
 import { renderLiveCard, terminalLiveFrame, type LiveCardFrame, type LiveCardIntent, type LiveCardUpdate } from './orca-live-card-frames';
@@ -61,7 +62,7 @@ type ThoughtObservation = {
   deadline: number;
   expiry: NodeJS.Timeout;
   previous?: OrcaThoughtSnapshot;
-  visible?: OrcaThought[];
+  visible?: OrcaProgressItem[];
   retainCompleted?: true;
 };
 
@@ -218,15 +219,12 @@ export class OrcaLiveCards {
         const old = observation.previous;
         if (old && (old.turnId !== sample.turnId || old.openerId !== sample.openerId || sample.head < old.head ||
             old.provider !== undefined && old.provider !== sample.provider)) break;
-        const missingOrConflicting = old?.thoughts.some(earlier => {
-          const next = sample.thoughts.find(item => item.itemId === earlier.itemId);
-          return !next || next.sequence !== earlier.sequence || next.revision < earlier.revision ||
-            next.revision === earlier.revision && !isDeepStrictEqual(next, earlier) || earlier.state === 'completed' && next.state === 'running';
-        });
+        const missingOrConflicting = old?.items.some(earlier => !followsOrcaProgress(earlier,
+          sample.items.find(item => item.itemId === earlier.itemId)));
         if (missingOrConflicting) break;
         observation.previous = sample;
-        observation.visible = sample.thoughts;
-        observation.retainCompleted = sample.thoughts.some(item => item.state === 'completed') ? true : undefined;
+        observation.visible = sample.items;
+        observation.retainCompleted = sample.items.some(item => item.state !== 'running') ? true : undefined;
         this.wake(key);
         if (sample.ended) return;
       } else {
@@ -291,10 +289,12 @@ export class OrcaLiveCards {
       const canDisplay = observation && this.thoughts?.enabled() && isDeepStrictEqual(r.accepted, observation.accepted);
       const items = !canDisplay ? undefined : frame === 'running' ? observation.visible :
         (frame === 'verifying' || frame === 'answer') && observation.retainCompleted
-          ? observation.previous?.thoughts.filter(item => item.state === 'completed') : undefined;
-      const thoughts = items?.map(({ state, durationMs }) =>
-        ({ state, ...(durationMs === undefined ? {} : { durationMs }) }));
-      return { frame, ...(thoughts && thoughts.length > 0 && { thoughts }) };
+          ? observation.previous?.items.filter(item => item.state !== 'running') : undefined;
+      if (!items?.length) return { frame };
+      const timing = ({ durationMs }: OrcaProgressItem) => durationMs === undefined ? {} : { durationMs };
+      if (items.some(item => 'tool' in item)) return { frame, progress: items.map(item =>
+        'tool' in item ? { tool: item.tool, state: item.state, ...timing(item) } : { state: item.state, ...timing(item) }) };
+      return { frame, thoughts: items.flatMap(item => 'tool' in item ? [] : [{ state: item.state, ...timing(item) }]) };
     };
     // The current connection can fence an unconfirmed write from a previous
     // connection, including an identical frame whose receipt is still unknown.
@@ -354,8 +354,10 @@ export class OrcaLiveCards {
     const started = await this.ledger.startLiveCardCall(key, latest => {
       const intent = select(latest);
       if (latest.dmLiveCard?.update?.uuid !== update.uuid || latest.dmLiveCard.update.applied ||
-          intent?.frame !== update.frame || !isDeepStrictEqual(intent.thoughts, update.thoughts)) return;
-      const content = update.thoughts ? renderLiveCard(update.frame, latest.verifiedAnswer?.text, update.thoughts)! : update.content;
+          intent?.frame !== update.frame || !isDeepStrictEqual(intent.thoughts, update.thoughts) ||
+          !isDeepStrictEqual(intent.progress, update.progress)) return;
+      const progress = update.progress ?? update.thoughts;
+      const content = progress ? renderLiveCard(update.frame, latest.verifiedAnswer?.text, progress)! : update.content;
       return invoke(() => this.transport.update(cardId, content, update.sequence, update.uuid));
     });
     if (!started) { job.dirty = true; return; }

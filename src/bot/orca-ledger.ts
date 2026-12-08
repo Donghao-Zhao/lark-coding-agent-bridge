@@ -7,9 +7,11 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof, matchesOrcaTerminal,
   type OrcaTerminal, type OrcaWaitDisplay } from '../agent/orca/checkpoint';
 import { validateOrcaSession, validateOrcaText } from '../agent/orca/send';
+import { frame } from '../agent/orca/prepared';
+import { validOrcaToolTrialGrant, type OrcaToolTrialGrant } from '../agent/orca/tool-trial';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
-import { renderLiveCard, terminalLiveFrame, validLiveCardThoughts, type LiveCardFrame, type LiveCardIntent, type LiveCardPayload,
+import { renderLiveCard, terminalLiveFrame, validLiveCardProgress, validLiveCardThoughts, type LiveCardFrame, type LiveCardIntent, type LiveCardPayload,
   type OrcaLiveCardState } from './orca-live-card-frames';
 import { renderOrcaFinalCard, type OrcaFinalCard } from './orca-reply';
 
@@ -95,6 +97,7 @@ export interface OrcaLedgerRecord {
   orcaSessionId?: string;
   dispatchToken: string;
   inboundText: string;
+  toolTrial?: OrcaToolTrialGrant & { claimed?: true };
   status: OrcaLedgerStatus;
   revision: number;
   createdAt: number;
@@ -162,7 +165,7 @@ export type OrcaAnswerTerminalResult =
 
 type Inbound = {
   source: OrcaLedgerSource; scopeId: string; inboundText: string; orcaSessionId?: string; typing?: true;
-  dmFinalCard?: true; dmLiveCard?: true;
+  dmFinalCard?: true; dmLiveCard?: true; toolTrial?: OrcaToolTrialGrant;
 };
 type SelectLiveCardFrame = (record: OrcaLedgerRecord) => LiveCardFrame | LiveCardIntent | undefined;
 type LiveCardReceipt =
@@ -178,7 +181,7 @@ export interface OrcaMessageLedger {
   now(): number;
   recordInbound(input: Inbound, allowed?: (source: OrcaLedgerSource) => boolean): Promise<{ record: OrcaLedgerRecord; duplicate: boolean }>;
   prepareSend(key: string, prepared: OrcaPrepared, guarded?: boolean): Promise<OrcaLedgerRecord>;
-  claimSend(key: string, nonce: string): Promise<OrcaLedgerRecord>;
+  claimSend(key: string, nonce: string, toolTrial?: OrcaToolTrialGrant): Promise<OrcaLedgerRecord>;
   recordSendNotAdmitted(key: string, nonce: string): Promise<OrcaLedgerRecord>;
   recordSendAccepted(key: string, accepted: OrcaAccepted): Promise<OrcaLedgerRecord>;
   recordVerifiedAnswer(key: string, answer: Answer): Promise<OrcaLedgerRecord>;
@@ -433,11 +436,12 @@ function validLiveCard(r: OrcaLedgerRecord, live: OrcaLiveCardState): boolean {
   if (!live || !hasOrcaDmSource(r.source) || !r.orcaSessionId || (!r.dmDisplay && r.typing) || r.stopCommand ||
       r.outboundCard || r.outboundClaim || r.outboundPreparedAt !== undefined) return false;
   const { initial, cardId, replyId, update } = live;
+  const displaysProgress = r.accepted?.chat && update && ['running', 'verifying', 'answer'].includes(update.frame);
   if (!(optionalId(cardId) && optionalId(replyId)) || cardId && !initial || replyId && !cardId ||
       initial !== undefined && !valid(initial) ||
       update !== undefined && (!replyId || !initial || terminalLiveFrame(initial.frame) ||
-        !valid(update) || update.thoughts !== undefined && (!r.accepted?.chat ||
-          !['running', 'verifying', 'answer'].includes(update.frame) || !validLiveCardThoughts(update.thoughts)) ||
+        !valid(update) || update.thoughts !== undefined && (!displaysProgress || !validLiveCardThoughts(update.thoughts)) ||
+        update.progress !== undefined && (!displaysProgress || update.thoughts !== undefined || !validLiveCardProgress(update.progress, update.frame)) ||
         update.uuid === initial.uuid || !integer(update.sequence) || update.sequence < 1 ||
         update.applied !== undefined && update.applied !== true)) return false;
   const answerShown = !!replyId && (initial?.frame === 'answer' || update?.frame === 'answer' && update.applied === true);
@@ -451,6 +455,14 @@ function validateRecord(r: OrcaLedgerRecord): void {
   check(r && r.version === 1 && validSource(r.source) && r.appId === r.source.appId &&
     r.sourceMessageId === r.source.messageId && r.key === orcaLedgerKey(r.appId, r.sourceMessageId));
   check(id(r.scopeId) && optionalId(r.orcaSessionId) && id(r.dispatchToken) && typeof r.inboundText === 'string');
+  if (r.toolTrial !== undefined) {
+    check(validOrcaToolTrialGrant(r.toolTrial, r.inboundText) &&
+      r.dmDisplay && r.dmLiveCard && r.source.original && hasOrcaDmSource(r.source) && !r.stopCommand &&
+      Object.keys(r.toolTrial).every(key => key === 'id' || key === 'grantSha256' || key === 'claimed') &&
+      (r.toolTrial.claimed === undefined || r.toolTrial.claimed === true) &&
+      (r.sendGate !== 'started' || r.toolTrial.claimed === true) && (!r.accepted || r.toolTrial.claimed === true) &&
+      (!r.prepared || r.prepared.prompt === frame(r.inboundText, r.prepared.nonce, r.toolTrial.id)));
+  }
   check(r.typing === undefined || validTyping(r.typing, r) && r.typing.emojiType === (r.dmDisplay ? 'Typing' : undefined));
   check(r.dmLiveCard === undefined || validLiveCard(r, r.dmLiveCard));
   if (r.dmDisplay !== undefined) {
@@ -579,7 +591,7 @@ function validateRecord(r: OrcaLedgerRecord): void {
 }
 
 function validateRecords(records: OrcaLedgerRecord[]): void {
-  const keys = new Set<string>(), tokens = new Set<string>(), requests = new Set<string>();
+  const keys = new Set<string>(), tokens = new Set<string>(), requests = new Set<string>(), trials = new Set<string>();
   const cardIds = new Set<string>(), cardReplyIds = new Set<string>();
   const byKey = new Map(records.map(record => [record.key, record]));
   for (const record of records) {
@@ -587,6 +599,10 @@ function validateRecords(records: OrcaLedgerRecord[]): void {
     requireThat(!keys.has(record.key) && !tokens.has(record.dispatchToken), 'invalid_snapshot');
     keys.add(record.key);
     tokens.add(record.dispatchToken);
+    if (record.toolTrial) {
+      requireThat(!trials.has(record.toolTrial.id), 'invalid_snapshot');
+      trials.add(record.toolTrial.id);
+    }
     if (record.dmLiveCard?.cardId) {
       const card = record.appId + '\0' + record.dmLiveCard.cardId;
       requireThat(!cardIds.has(card), 'invalid_snapshot');
@@ -964,7 +980,9 @@ export function createOrcaMessageLedger(options: {
     async recordInbound(input, allowed) {
       requireThat(input && validSource(input.source) && id(input.scopeId) && optionalId(input.orcaSessionId) &&
         typeof input.inboundText === 'string' && (!(input.dmFinalCard || input.dmLiveCard) ||
-          !input.typing && input.orcaSessionId && hasOrcaDmSource(input.source)), 'invalid_input');
+          !input.typing && input.orcaSessionId && hasOrcaDmSource(input.source)) &&
+        (input.toolTrial === undefined || validOrcaToolTrialGrant(input.toolTrial, input.inboundText) &&
+          input.dmFinalCard && input.dmLiveCard && input.source.original), 'invalid_input');
       const { appId, messageId, chatId, replyToMessageId, threadId, topicRootId, chatType, senderId, senderIdType } = input.source;
       const original = input.source.original && { ...input.source.original };
       const stopOrigin = input.source.stopOrigin && { ...input.source.stopOrigin };
@@ -973,7 +991,7 @@ export function createOrcaMessageLedger(options: {
         ...(senderId === undefined ? {} : { senderId }) };
       const key = orcaLedgerKey(appId, messageId);
       let duplicate = false;
-      const record = await transact(key, (r, at) => {
+      const record = await transact(key, (r, at, records) => {
         if (r) {
           // Redelivery retains the first source's provenance, including its absence on CP4 rows.
           const { senderIdType: _storedType, original: _storedOriginal, stopOrigin: _storedStopOrigin,
@@ -985,6 +1003,9 @@ export function createOrcaMessageLedger(options: {
           return !r.orcaSessionId && input.orcaSessionId ? change(r, at, { orcaSessionId: input.orcaSessionId }) : r;
         }
         requireThat(!allowed || allowed(input.source), 'authorization_denied');
+        // Select the first persisted source and dispatch token under the same
+        // lock that serializes identical messages with different Feishu IDs.
+        requireThat(!input.toolTrial || !records.some(entry => entry.toolTrial?.id === input.toolTrial!.id), 'authorization_denied');
         return { version: 1, key, appId, sourceMessageId: messageId,
           source: { ...source, ...(senderIdType ? { senderIdType } : {}), ...(original ? { original } : {}),
             ...(stopOrigin ? { stopOrigin } : {}) }, scopeId: input.scopeId,
@@ -992,7 +1013,8 @@ export function createOrcaMessageLedger(options: {
           status: 'received', revision: 1, createdAt: at, updatedAt: at,
           ...(input.typing && { typing: pendingReaction(at) }),
           ...(input.dmFinalCard && { dmDisplay: { oneSecond: pendingReaction(at, 'OneSecond') } }),
-          ...(input.dmLiveCard && { dmLiveCard: {} }) };
+          ...(input.dmLiveCard && { dmLiveCard: {} }),
+          ...(input.toolTrial && { toolTrial: { id: input.toolTrial.id, grantSha256: input.toolTrial.grantSha256 } }) };
       });
       return { record: needed(record), duplicate };
     },
@@ -1001,15 +1023,18 @@ export function createOrcaMessageLedger(options: {
       requireThat(r.status === 'received' && !r.stopCommand, 'invalid_state');
       requireThat(validPrepared(prepared) && equal(prepared, preparedPart(prepared)) &&
         prepared.dispatchToken === r.dispatchToken && (!r.orcaSessionId || matchesTarget(r.orcaSessionId, prepared)), 'conflict');
+      if (r.toolTrial) requireThat(!r.toolTrial.claimed && guarded &&
+        prepared.prompt === frame(r.inboundText, prepared.nonce, r.toolTrial.id), 'conflict');
       return change(r, at, { status: 'send_prepared', prepared: JSON.parse(JSON.stringify(prepared)),
         sendPreparedAt: at, sendGate: guarded ? 'prepared' : undefined, lastOutcome: undefined, nextRetryAt: undefined,
         orcaSessionId: r.orcaSessionId ?? prepared.session });
     }),
-    claimSend: (key, nonce) => update(key, (r, at) => {
+    claimSend: (key, nonce, toolTrial) => update(key, (r, at) => {
       if (r.stopRequestedBy) return r;
       requireThat(r.status === 'send_prepared' && r.sendGate === 'prepared' && !r.sendNotAdmitted &&
-        r.prepared?.nonce === nonce, 'conflict');
-      return change(r, at, { sendGate: 'started' });
+        r.prepared?.nonce === nonce && toolTrial?.id === r.toolTrial?.id &&
+        toolTrial?.grantSha256 === r.toolTrial?.grantSha256 && !r.toolTrial?.claimed, 'conflict');
+      return change(r, at, { sendGate: 'started', ...(r.toolTrial && { toolTrial: { ...r.toolTrial, claimed: true } }) });
     }),
     recordSendNotAdmitted: (key, nonce) => update(key, (r, at) => {
       requireThat(r.prepared?.nonce === nonce && r.sendGate && !r.accepted, 'conflict');
@@ -1030,9 +1055,9 @@ export function createOrcaMessageLedger(options: {
       if (last && terminalLiveFrame(last.frame) && (!live.update || live.update.applied)) return r;
       const intent = select(r);
       if (!intent) return r;
-      const { frame, thoughts } = typeof intent === 'string' ? { frame: intent, thoughts: undefined } : intent;
+      const { frame, thoughts, progress } = typeof intent === 'string' ? { frame: intent } : intent;
       const replaceUnconfirmed = live.update && !live.update.applied && live.update.sequence === replacesUnconfirmedSequence;
-      if (last?.frame === frame && equal(live.update?.thoughts, thoughts) && !replaceUnconfirmed ||
+      if (last?.frame === frame && equal(live.update?.thoughts, thoughts) && equal(live.update?.progress, progress) && !replaceUnconfirmed ||
           (frame === 'answer' && r.stopRequestedBy)) return r;
       const content = renderLiveCard(frame, r.verifiedAnswer?.text);
       requireThat(content, 'invalid_state');
@@ -1042,7 +1067,7 @@ export function createOrcaMessageLedger(options: {
       // Keep the V5 base content readable by the prior build. Thought labels
       // are rendered from this bounded extension only when invoking CardKit.
       return { ...r, dmLiveCard: live.replyId
-        ? { ...live, update: { ...payload, ...(thoughts && { thoughts }), sequence: (live.update?.sequence ?? 0) + 1 } }
+        ? { ...live, update: { ...payload, ...(thoughts && { thoughts }), ...(progress && { progress }), sequence: (live.update?.sequence ?? 0) + 1 } }
         : { ...live, initial: payload } };
     }),
     startLiveCardCall: (key, start) => safe(() => withSnapshotLock(filePath, async () => {

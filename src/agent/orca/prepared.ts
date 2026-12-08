@@ -1,5 +1,6 @@
 import type { OrcaPrepared } from './checkpoint';
 import { isRequestId } from './send';
+import { toolTrialCommand, toolTrialIdFromText } from './tool-trial';
 
 // Two spare entries in the second read let a full count-limited window grow without shifting.
 export const readLimit = 100;
@@ -60,16 +61,23 @@ export function toolSummary(entries: readonly unknown[]): string | undefined {
 
 const questionEnd = '\nEnd of question.';
 
-function framePrefix(nonce: string) {
+function framePrefix(nonce: string, trial?: string) {
   return [
     'Answer the question below. In your final reply put these exact markers on the first and last lines.',
-    'Put only your answer between the markers. Use no outer code fence or tools.',
+    trial ? [
+      'Put only your answer between the markers. Use no outer code fence.',
+      'Call one foreground shell tool exactly once with this read-only command:',
+      toolTrialCommand(trial),
+      'Wait for the tool in that call (yield_time_ms at least 15000 if available). Use no other tools and send no commentary.',
+      'After a successful read, reply with ACK- followed by the question marker. Do not include the command, path or file contents.',
+    ].join('\n') : 'Put only your answer between the markers. Use no outer code fence or tools.',
     '[bridge-reply ' + nonce + ']', '[/bridge-reply ' + nonce + ']', 'Question:', '',
   ].join('\n');
 }
 
-export function frame(text: string, nonce: string) {
-  return framePrefix(nonce) + text + questionEnd;
+export function frame(text: string, nonce: string, trial?: string) {
+  if (trial && trial !== toolTrialIdFromText(text)) throw new Error('Invalid Orca trial marker.');
+  return framePrefix(nonce, trial) + text + questionEnd;
 }
 
 function validBaseline(value: unknown): value is OrcaPrepared['baseline'] {
@@ -86,6 +94,10 @@ export function validPrepared(prepared: OrcaPrepared) {
       typeof prepared.dispatchToken !== 'string' || !prepared.dispatchToken.trim() ||
       typeof prepared.runtimeId !== 'string' || !prepared.runtimeId.trim() ||
       typeof prepared.prompt !== 'string' || !validBaseline(prepared.baseline)) return false;
+  const trial = /\nQuestion:\n(GATE3-TOOL-[a-f0-9]{32})\nEnd of question\.$/u.exec(prepared.prompt)?.[1];
+  if (trial && prepared.prompt === frame(trial, prepared.nonce, toolTrialIdFromText(trial))) {
+    return !JSON.stringify(prepared.baseline.entries).includes(prepared.nonce);
+  }
   const prefix = framePrefix(prepared.nonce);
   if (!prepared.prompt.startsWith(prefix) || !prepared.prompt.endsWith(questionEnd)) return false;
   const question = prepared.prompt.slice(prefix.length, -questionEnd.length);

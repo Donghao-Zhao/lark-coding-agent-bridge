@@ -86,6 +86,8 @@ export type OrcaRunCheckpoint = (
       onAccepted(accepted: OrcaAccepted, observationDeadline?: number): Promise<void> }
   | { mode: 'resume'; dispatchToken: string; accepted: OrcaAccepted }
 ) & {
+  /** One source-bound tooling admission or the exact marker of a stored acceptance. */
+  toolTrialId?: string;
   // A display-only observation. The adapter never awaits this callback.
   onWaitDisplay?(sample: OrcaWaitDisplay): void | Promise<void>;
   onVerified(answer: OrcaVerified): Promise<void>;

@@ -1,10 +1,12 @@
 import type { EventMap, LarkChannelOptions } from '@larksuite/channel';
+import { createHash, randomBytes } from 'node:crypto';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server, type Socket } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as homeLock from '../../../src/agent/orca/home-lock';
+import { toolTrialCommand, toolTrialFixture, toolTrialReceiptFile } from '../../../src/agent/orca/tool-trial';
 import { startChannel, type BridgeChannel } from '../../../src/bot/channel';
 import * as ledgerModule from '../../../src/bot/orca-ledger';
 import { orcaLedgerKey, orcaLedgerRootDir, type OrcaAccepted } from '../../../src/bot/orca-ledger';
@@ -19,7 +21,7 @@ import { WorkspaceStore } from '../../../src/workspace/store';
 import { allowed, appId, barrier, FeishuService, listed, message, offlineChannel, other, owner,
   readLines, type Reply } from '../../fixtures/cp4-working-reaction-channel';
 import { writeCp4OrcaAgent } from '../../helpers/cp4-orca-cli';
-import { thoughtHistory } from '../../helpers/orca-thought-history';
+import { thoughtHistory, toolHistory } from '../../helpers/orca-thought-history';
 import { createTmpProfile } from '../../helpers/tmp-profile';
 
 const { createLarkChannel } = vi.hoisted(() => ({ createLarkChannel: vi.fn() }));
@@ -36,6 +38,7 @@ let service: FeishuService;
 let fake: CardKit;
 let gates: Array<ReturnType<typeof barrier>>;
 let localOrca: { server: Server; path: string; sockets: Set<Socket> } | undefined;
+let trialFixtureDir: string | undefined;
 
 const marker = (name: string) => join(tmp.profile, name);
 const hold = (name: string) => writeFile(marker('hold-' + name), '');
@@ -104,8 +107,8 @@ class CardKit {
     const record = sourceId ? await row(sourceId) : undefined;
     const saved = record?.dmLiveCard?.update;
     expect(saved).toMatchObject({ sequence, uuid });
-    expect(card.data).toBe(record?.dmLiveCard?.update?.thoughts
-      ? renderLiveCard(saved!.frame, record.verifiedAnswer?.text, record.dmLiveCard.update.thoughts) : saved?.content);
+    const progress = saved?.progress ?? saved?.thoughts;
+    expect(card.data).toBe(progress ? renderLiveCard(saved!.frame, record?.verifiedAnswer?.text, progress) : saved?.content);
     await this.beforeUpdate?.(text, sequence);
     if (sequence <= entity.sequence) { this.stale.push(sequence); return { code: 300317 }; }
     Object.assign(entity, { sequence, text });
@@ -155,6 +158,10 @@ afterEach(async () => {
     }
     await Promise.all(['read', 'send', 'wait', 'wait-tokA', 'wait-tokB'].map(release));
     await channel?.disconnect();
+    if (trialFixtureDir) {
+      await rm(trialFixtureDir, { recursive: true, force: true });
+      trialFixtureDir = undefined;
+    }
     // Real SDK paths for unrelated sends fail closed in the replacement HTTP client.
     expect(service.events().filter(e => e.op.startsWith('fallback-') || e.op === 'unexpected-http')).toEqual([]);
   } finally {
@@ -166,12 +173,12 @@ afterEach(async () => {
   }
 });
 
-async function open(dmLiveCard = true, dmFinalCard = true, dmLiveThought?: boolean, timeoutMs = 15000) {
+async function open(dmLiveCard = true, dmFinalCard = true, dmLiveThought?: boolean, timeoutMs = 15000, allowedUsers = [allowed]) {
   const cfg = createDefaultProfileConfig({
     agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs, mentionGroups: [listed],
       dmFinalCard, dmLiveCard, dmLiveThought },
     accounts: { app: { id: appId, tenant: 'feishu', secret: 'synthetic-stage2' } },
-    access: { allowedUsers: [allowed], allowedChats: [], admins: [], requireMentionInGroup: true },
+    access: { allowedUsers, allowedChats: [], admins: [], requireMentionInGroup: true },
   });
   cfg.workspaces.default = tmp.workspace;
   const paths = resolveAppPaths({ profile: 'stage2' });
@@ -234,7 +241,7 @@ function ownReactions(id: string) {
 }
 
 async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Socket, direction: 'tail' | 'before') => Promise<unknown> | unknown,
-  version = '1.4.298', timeoutMs?: number) {
+  version = '1.4.298', timeoutMs?: number, trialText?: string) {
   vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', 'thought_answer');
   const path = await mkdtemp('/tmp/g98-');
   const endpoint = join(path, 'local.sock');
@@ -282,12 +289,135 @@ async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Sock
   await chmod(endpoint, 0o600);
   await writeFile(join(path, 'orca-runtime.json'), JSON.stringify({ runtimeId, authToken, transports: [{ kind: 'unix', endpoint }] }), { mode: 0o600 });
   await hold('wait');
-  const h = await open(true, true, true, timeoutMs);
-  await h.inject(message(id));
+  const h = await open(true, true, true, timeoutMs, trialText ? [owner] : undefined);
+  await h.inject(message(id, trialText ? { sender: owner, text: trialText } : undefined));
   const a = await accepted(id);
   await vi.waitFor(() => expect(waits(a.requestId)).toHaveLength(1), poll);
   return { ...h, a, calls, errors };
 }
+
+async function armTrial(overrides: Record<string, unknown> = {}) {
+  const id = randomBytes(16).toString('hex');
+  const text = 'GATE3-TOOL-' + id;
+  const fixture = `ORCA-READ-ONLY-FIXTURE-${randomBytes(16).toString('hex')}\n`;
+  const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+  const ticket = toolTrialReceiptFile(ledger.filePath);
+  trialFixtureDir = dirname(toolTrialFixture(id));
+  await mkdir(trialFixtureDir, { mode: 0o700 });
+  await writeFile(toolTrialFixture(id), fixture, { mode: 0o600, flag: 'wx' });
+  await mkdir(dirname(ticket), { recursive: true, mode: 0o700 });
+  const grant = { version: 1, id, pid: process.pid, armedAt: Date.now(), expiresAt: Date.now() + 60_000,
+    appId, ownerOpenId: owner, chatId: 'oc_dm_' + owner, session, messageSha256: hash(text), fixtureSha256: hash(fixture), ...overrides };
+  await writeFile(ticket, JSON.stringify(grant), { mode: 0o600, flag: 'wx' });
+  return { id, text, ticket, grant };
+}
+
+it.runIf(process.platform === 'darwin')('renders the exact one-shot tool trial in source order on the original card', async () => {
+  const trial = await armTrial();
+  const id = 'om_tool_trial', thirdRead = gate(), allowCompletion = gate();
+  let reads = 0;
+  const h = await openThought(id, async a => {
+    const revision = ++reads;
+    if (revision === 3) { thirdRead.release(); await allowCompletion.promise; }
+    return toolHistory(a, revision, revision < 3 ? 'running' : 'completed');
+  }, undefined, undefined, trial.text);
+  const ledgerTrial = (await row(id))!.toolTrial;
+  expect(ledgerTrial).toMatchObject({ id: trial.id, claimed: true });
+  expect(h.a.prompt).toContain(toolTrialCommand(trial.id));
+  await Promise.all([h.inject(message(id, { sender: owner, text: trial.text })),
+    h.inject(message('om_tool_trial_copy', { sender: owner, text: trial.text }))]);
+  expect(await row('om_tool_trial_copy')).toBeUndefined();
+  await overrideWait(h.a, { status: 'timed_out', stage: 'turn_running' });
+  await contents(id, '正在处理\nThought for 2s\n工具 · shell 运行中');
+  const runningSeq = (await row(id))?.dmLiveCard?.update?.sequence;
+  await thirdRead.promise;
+  expect((await row(id))?.dmLiveCard?.update?.sequence).toBe(runningSeq);
+  allowCompletion.release();
+  await contents(id, '正在处理\nThought for 2s\n工具 · shell 已完成 · 5s\nThought for 2s');
+  await rm(trial.ticket); // Exact accepted prompt remains sufficient for the original wait/read.
+  await release('wait');
+  const final = await delivered(id);
+  expect(final.accepted?.requestId).toBe(h.a.requestId);
+  expect(final.verifiedAnswer?.text).toBe('ACK-' + trial.text + '\n\n工具 · shell 已完成（1 次）');
+  expect(final.dmLiveCard?.update?.progress).toEqual([
+    { state: 'completed', durationMs: 2200 }, { tool: 'shell', state: 'completed', durationMs: 5902 },
+    { state: 'completed', durationMs: 2200 },
+  ]);
+  expect(await readFile(ledger.filePath, 'utf8')).not.toMatch(/PRIVATE-(HISTORY|THOUGHT|TOKEN|CALL-ID)/u);
+  expect(fake.visible(id)).not.toMatch(/PRIVATE-|运行中/u);
+  expect(h.calls.filter(method => method === 'status.get')).toHaveLength(1);
+  expect(sent()).toHaveLength(1);
+  expect(h.errors).toEqual([]);
+  await settledReactions(id);
+  await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
+}, 12000);
+
+it.runIf(process.platform === 'darwin').each(['wrong owner', 'wrong pid', 'wrong digest', 'revoked after prepare'] as const)(
+  'fails closed for a trial with %s', async mode => {
+    const trial = await armTrial(mode === 'wrong owner' ? { ownerOpenId: allowed } : mode === 'wrong pid'
+      ? { pid: process.pid + 1 } : mode === 'wrong digest' ? { messageSha256: 'a'.repeat(64) } : {});
+    const id = 'om_tool_denied';
+    if (mode === 'revoked after prepare') interceptLedger(store => {
+      const prepare = store.prepareSend;
+      store.prepareSend = async (...args) => {
+        const saved = await prepare(...args);
+        await rm(trial.ticket, { force: true });
+        return saved;
+      };
+    });
+    const h = await open(true, true, true, undefined, [owner]);
+    await h.inject(message(id, { sender: owner, text: trial.text }));
+    if (mode === 'revoked after prepare') {
+      await contents(id, '未能取得可发送的答案');
+      expect((await row(id))?.toolTrial?.claimed).toBeUndefined();
+      expect(sent()).toHaveLength(0);
+    } else {
+      await delivered(id);
+      expect((await row(id))?.toolTrial).toBeUndefined();
+      expect(sent()[0]?.prompt).toContain('Use no outer code fence or tools.');
+      expect(sent()[0]?.prompt).not.toContain(toolTrialCommand(trial.id));
+    }
+    await settledReactions(id);
+  }, 10000);
+
+it.runIf(process.platform === 'darwin')('consumes the trial before refusal and cannot arm copied messages or retry it', async () => {
+  const trial = await armTrial();
+  const ids = ['om_trial_race_a', 'om_trial_race_b'];
+  await writeFile(marker('inject-refusal'), '');
+  const h = await open(true, true, true, undefined, [owner]);
+  await Promise.all(ids.map(id => h.inject(message(id, { sender: owner, text: trial.text }))));
+  const bound = (await Promise.all(ids.map(row))).filter(r => r?.toolTrial);
+  expect(bound).toHaveLength(1);
+  const id = bound[0]!.sourceMessageId;
+  await contents(id, '未能取得可发送的答案');
+  expect((await row(id))?.toolTrial).toMatchObject({ id: trial.id, claimed: true });
+  expect((await row(id))?.accepted).toBeUndefined();
+  expect(sent()).toHaveLength(1);
+  await settledReactions(id);
+  await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
+}, 10000);
+
+it.runIf(process.platform === 'darwin')('resumes the accepted trial from its frozen prompt even after the ticket is removed', async () => {
+  const trial = await armTrial();
+  const id = 'om_tool_trial_resume';
+  let reads = 0;
+  const h = await openThought(id, a => toolHistory(a, ++reads, 'running'), undefined, 1850, trial.text);
+  await overrideWait(h.a, { status: 'timed_out', stage: 'turn_running' });
+  await contents(id, '正在处理\nThought for 2s\n工具 · shell 运行中');
+  await rm(trial.ticket);
+  await contents(id, 'Orca 已受理，当前状态待确认');
+  const deadlineReads = reads;
+  await vi.waitFor(() => expect(waits(h.a.requestId).length).toBeGreaterThanOrEqual(3), poll);
+  await release('wait');
+  const final = await delivered(id);
+  expect(reads).toBe(deadlineReads);
+  expect(final.accepted).toEqual(h.a);
+  expect(final.dmLiveCard?.update?.progress).toBeUndefined();
+  expect(final.verifiedAnswer?.text).toBe('ACK-' + trial.text + '\n\n工具 · shell 已完成（1 次）');
+  expect(sent()).toHaveLength(1);
+  await settledReactions(id);
+  await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
+}, 12000);
 
 it.runIf(process.platform === 'darwin').each(['moving head', 'disconnected read', 'source terminal'] as const)(
   'retains a proven completed Thought on the own terminal after %s', async mode => {

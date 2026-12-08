@@ -103,13 +103,14 @@ async function main() {
     const entries = read('history.json');
     if (!entries.some(entry => entry.role === 'user' && entry.text === prompt)) {
       const nonce = prompt.match(/\[bridge-reply ([a-f0-9-]+)\]/)?.[1];
-      const answer = scenario === 'long_answer' ? '答'.repeat(4_001) + '\n原句 🦀 "原样"'
+      const trial = prompt.includes('Call one foreground shell tool exactly once') && /\nQuestion:\n(GATE3-TOOL-[a-f0-9]{32})\n/u.exec(prompt)?.[1];
+      const answer = trial ? 'ACK-' + trial : scenario === 'long_answer' ? '答'.repeat(4_001) + '\n原句 🦀 "原样"'
         : scenario === 'oversize_answer' ? '答'.repeat(10_001) : prompt.includes('tokB') ? 'ACK-B' : 'ACK-A';
       const text = nonce ? `[bridge-reply ${nonce}]\n${answer}\n[/bridge-reply ${nonce}]` : answer;
       const assistant = { kind: 'message', role: 'assistant', text };
       if (scenario === 'answer_unverifiable' && /tokA/u.test(prompt)) assistant.shortened = true;
       entries.push({ kind: 'message', role: 'user', text: prompt });
-      if (scenario === 'tool_answer' || scenario === 'long_answer') entries.push({ kind: 'tool', name: 'shell', state: 'completed' });
+      if (trial || scenario === 'tool_answer' || scenario === 'long_answer') entries.push({ kind: 'tool', name: 'shell', state: 'completed' });
       entries.push(assistant);
       write('history.json', entries);
     }

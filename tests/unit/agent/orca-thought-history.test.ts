@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import type { OrcaAccepted } from '../../../src/agent/orca/checkpoint';
-import { canReadOrcaThought, projectOrcaThoughtHistory, supportsThoughtAcrossGap } from '../../../src/agent/orca/thought-history';
+import { canReadOrcaThought, followsOrcaProgress, projectOrcaThoughtHistory, supportsThoughtAcrossGap } from '../../../src/agent/orca/thought-history';
 import { canonicalizeJcs } from '../../../src/session/jcs';
-import { thoughtHistory } from '../../helpers/orca-thought-history';
+import { thoughtHistory, toolHistory } from '../../helpers/orca-thought-history';
 
 function admitted(operationId: string, prompt: string): OrcaAccepted {
   const sessionId = 'structured-a';
@@ -26,7 +26,7 @@ describe('versioned Orca Thought ownership', () => {
     expect(canReadOrcaThought({ ...a, prompt: b.prompt })).toBe(false);
     expect(canReadOrcaThought({ ...a, chat: { ...a.chat!, commandFingerprint: undefined } })).toBe(false);
     const view = projectOrcaThoughtHistory(thoughtHistory(a, 4, 'completed'), a);
-    expect(view).toMatchObject({ kind: 'own', turnId: 'codex:current-turn', thoughts: [
+    expect(view).toMatchObject({ kind: 'own', turnId: 'codex:current-turn', items: [
       { itemId: 'codex:root-reasoning', sequence: 17, revision: 4, state: 'completed', durationMs: 2200 },
     ] });
     expect(JSON.stringify(view)).not.toContain('PRIVATE-THOUGHT');
@@ -78,7 +78,7 @@ describe('versioned Orca Thought ownership', () => {
   it('keeps the plain completed label whenever the recorded time interval is unproven', () => {
     const sample = thoughtHistory(a, 4, 'completed');
     Object.assign(sample.page.items.at(-1)!.body, { completedAt: 899 });
-    expect(projectOrcaThoughtHistory(sample, a)).toMatchObject({ kind: 'own', thoughts: [
+    expect(projectOrcaThoughtHistory(sample, a)).toMatchObject({ kind: 'own', items: [
       { itemId: 'codex:root-reasoning', sequence: 17, revision: 4, state: 'completed' },
     ] });
     expect(JSON.stringify(projectOrcaThoughtHistory(sample, a))).not.toContain('durationMs');
@@ -103,5 +103,35 @@ describe('versioned Orca Thought ownership', () => {
     page.hasOlder = false;
     expect(supports(18, 18, 20)).toBe(false); // This before reaches the beginning.
     expect(supports(18, 18)).toBe(false); // The full tail reaches the beginning as well.
+  });
+
+  it('recognizes only safe tool lifecycle facts and checks the call identity across revisions', () => {
+    const source = toolHistory(a, 1, 'running');
+    const rawTool = source.page.items.at(-1)!;
+    const running = projectOrcaThoughtHistory(source, a);
+    if (running.kind !== 'own') throw new Error('Fixture must be exclusively owned');
+    const item = running.items[1]!;
+    expect(item).toMatchObject({ tool: 'shell', state: 'running', sequence: 17, sequenceIndex: 1 });
+    expect(JSON.stringify(running)).not.toMatch(/PRIVATE-HISTORY|PRIVATE-THOUGHT/u);
+    const failed = toolHistory(a, 2, 'failed');
+    expect(projectOrcaThoughtHistory(failed, a)).toMatchObject({ kind: 'own', items: [{ state: 'completed' }, { tool: 'shell', state: 'failed' }] });
+    Object.assign(failed.page.items.at(-1)!.body, { endedAs: 'interrupted' });
+    const result = projectOrcaThoughtHistory(failed, a);
+    if (result.kind !== 'own') throw new Error('Fixture must be exclusively owned');
+    expect(result.items[1]).toMatchObject({ tool: 'shell', state: 'interrupted', durationMs: 5902 });
+    expect(followsOrcaProgress(item, result.items[1])).toBe(true);
+    expect(followsOrcaProgress(result.items[1]!, item)).toBe(false);
+    expect(followsOrcaProgress(item, { ...result.items[1]!, tool: 'shell', callId: 'other' })).toBe(false);
+    Object.assign(failed.page.items.at(-1)!.body, { endedAs: 'unverifiable' });
+    const gap = projectOrcaThoughtHistory(failed, a);
+    expect(gap.kind === 'own' && gap.items).toHaveLength(1);
+    Object.assign(rawTool.body, { name: 'read', durationMs: -1 });
+    expect(projectOrcaThoughtHistory(source, a)).toMatchObject({ kind: 'own', items: [{ state: 'completed' }, { tool: 'read', state: 'running' }] });
+    source.page.items.push({ ...rawTool, itemId: 'duplicate', sequenceIndex: 2 });
+    expect(projectOrcaThoughtHistory(source, a)).toEqual({ kind: 'fenced' });
+    source.page.items.pop();
+    Object.assign(rawTool.body, { mcpIdentity: { server: 'PRIVATE-SERVER', tool: 'read' } });
+    const mcp = projectOrcaThoughtHistory(source, a);
+    expect(mcp.kind === 'own' && mcp.items).toHaveLength(1);
   });
 });

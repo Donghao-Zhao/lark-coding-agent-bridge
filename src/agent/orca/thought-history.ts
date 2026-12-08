@@ -1,11 +1,17 @@
 import type { OrcaAccepted } from './checkpoint';
+import { isDeepStrictEqual } from 'node:util';
 import { isRecord } from './prepared';
 import { validChatReceipt } from './send';
 
 export type OrcaThoughtDisplay = { state: 'running' | 'completed'; durationMs?: number };
-export type OrcaThought = OrcaThoughtDisplay & { itemId: string; sequence: number; revision: number };
+export type OrcaToolDisplay = {
+  tool: 'read' | 'shell'; state: 'running' | 'completed' | 'failed' | 'interrupted'; durationMs?: number;
+};
+export type OrcaProgressDisplay = OrcaThoughtDisplay | OrcaToolDisplay;
+type Position = { itemId: string; sequence: number; sequenceIndex?: number; revision: number };
+export type OrcaProgressItem = Position & (OrcaThoughtDisplay | OrcaToolDisplay & { callId: string });
 export type OrcaThoughtSnapshot = {
-  kind: 'own'; turnId: string; openerId: string; head: number; provider?: string; ended: boolean; thoughts: OrcaThought[];
+  kind: 'own'; turnId: string; openerId: string; head: number; provider?: string; ended: boolean; items: OrcaProgressItem[];
 };
 export type OrcaThoughtSample =
   | { kind: 'generic' }
@@ -23,12 +29,45 @@ const key = (value: unknown): value is string => typeof value === 'string' && va
 const natural = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const time = (value: unknown): value is number => natural(value) && value > 0;
 
-type Row = Record<string, unknown> & { itemId: string; sequence: number; revision: number; body: Record<string, unknown> };
+type Row = Record<string, unknown> & Position & { body: Record<string, unknown> };
 type Send = Record<string, unknown> & { clientMessageId: string; providerItemId: string | null };
 
 function readRow(row: unknown): row is Row {
   return isRecord(row) && key(row.itemId) && natural(row.sequence) && natural(row.revision) && isRecord(row.body) &&
-    key(row.body.kind);
+    key(row.body.kind) && (row.sequenceIndex === undefined || natural(row.sequenceIndex));
+}
+
+const sourceOrder = (a: Row, b: Row) => a.sequence - b.sequence || (a.sequenceIndex ?? 0) - (b.sequenceIndex ?? 0);
+export const safeOrcaToolName = (tool: unknown): tool is OrcaToolDisplay['tool'] => tool === 'read' || tool === 'shell';
+export const validOrcaToolDuration = (ms: unknown): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0;
+
+function progressItem(row: Row, body: Record<string, unknown>, hostNow: unknown): OrcaProgressItem | undefined {
+  if (row.recovered === true) return;
+  const { itemId, sequence, sequenceIndex, revision, observedAt } = row;
+  const position = { itemId, sequence, revision, ...(sequenceIndex && { sequenceIndex }) };
+  const { kind, state, completedAt, name, callId, endedAs } = row.body;
+  if (kind === 'tool-call') {
+    if (!safeOrcaToolName(name) || !key(callId) || row.body.mcpIdentity !== undefined ||
+        (state !== 'running' && state !== 'completed' && state !== 'failed') ||
+        (endedAs !== undefined && !(state === 'failed' && endedAs === 'interrupted'))) return;
+    const durationMs = row.body.durationMs;
+    return { ...position, callId, tool: name, state: endedAs === 'interrupted' ? 'interrupted' : state,
+      ...(state !== 'running' && validOrcaToolDuration(durationMs) && { durationMs }) };
+  }
+  if (kind !== 'message' || row.body.role !== 'reasoning' || row.shortened === true ||
+      (state !== 'running' && state !== 'completed')) return;
+  const durationMs = state === 'completed' && time(observedAt) && time(completedAt) && time(hostNow) &&
+    completedAt >= observedAt && completedAt <= hostNow && (!time(body.startedAt) || body.startedAt <= observedAt) &&
+    (!time(body.completedAt) || completedAt <= body.completedAt) ? completedAt - observedAt : undefined;
+  return { ...position, state, ...(durationMs === undefined ? {} : { durationMs }) };
+}
+
+export function followsOrcaProgress(previous: OrcaProgressItem, next?: OrcaProgressItem): boolean {
+  if (!next || next.itemId !== previous.itemId || next.sequence !== previous.sequence ||
+      next.sequenceIndex !== previous.sequenceIndex || next.revision < previous.revision) return false;
+  if ('tool' in previous ? !('tool' in next) || next.callId !== previous.callId || next.tool !== previous.tool : 'tool' in next) return false;
+  return next.revision === previous.revision ? isDeepStrictEqual(next, previous) :
+    previous.state === 'running' || next.state === previous.state;
 }
 
 function readSend(send: unknown): send is Send {
@@ -105,7 +144,7 @@ export function supportsThoughtAcrossGap(page: Record<string, unknown>, accepted
   }
   const rows: Row[] = page.items;
   if (new Set(rows.map(row => row.itemId)).size !== rows.length || rows.some((row, index) =>
-      row.sequence < first || row.sequence > last || index > 0 && row.sequence < rows[index - 1]!.sequence)) return false;
+      row.sequence < first || row.sequence > last || index > 0 && sourceOrder(rows[index - 1]!, row) > 0)) return false;
   const ownTurn = rows.find(row => row.itemId === previous.turnId);
   const opener = rows.find(row => row.itemId === previous.openerId);
   const current = ownTurn && turn(ownTurn);
@@ -117,16 +156,15 @@ export function supportsThoughtAcrossGap(page: Record<string, unknown>, accepted
   // exclusive request cursor (before). Deleted rows do not set window.newest.
   const from = page.hasOlder ? first : 0;
   const through = before === undefined ? head : before - 1;
-  return previous.thoughts.every(item => {
+  // Reject an alias of a previously observed tool call even on another page.
+  if (rows.some(row => row.body.kind === 'tool-call' && root(row) && scope(row)?.turnItemId === previous.turnId &&
+      previous.items.some(item => 'callId' in item && item.callId === row.body.callId && item.itemId !== row.itemId))) return false;
+  return previous.items.every(item => {
     const row = rows.find(entry => entry.itemId === item.itemId);
     if (!row) return item.sequence < from || item.sequence > through;
-    return row.sequence === item.sequence && row.revision >= item.revision && root(row) && row.shortened !== true &&
-      row.recovered !== true && row.body.kind === 'message' && row.body.role === 'reasoning' &&
-      scope(row)?.kind === 'turn' && scope(row)?.turnItemId === previous.turnId &&
-      (row.revision !== item.revision || row.body.state === item.state) &&
-      (row.body.state === 'completed' || row.body.state === 'running' && item.state === 'running') &&
-      (item.durationMs === undefined || time(row.observedAt) && time(row.body.completedAt) &&
-        row.body.completedAt - row.observedAt === item.durationMs);
+    if (!root(row) || scope(row)?.kind !== 'turn' || scope(row)?.turnItemId !== previous.turnId) return false;
+    const next = progressItem(row, latest.turn as Record<string, unknown>, page.hostNow);
+    return followsOrcaProgress(item, next) && (item.durationMs === undefined || next?.durationMs === item.durationMs);
   });
 }
 
@@ -147,7 +185,7 @@ export function projectOrcaThoughtHistory(result: unknown, accepted: OrcaAccepte
   const head = cursor.sequence;
   if (new Set(rows.map(row => row.itemId)).size !== rows.length ||
       new Set(submissions.map(send => send.clientMessageId)).size !== submissions.length ||
-      rows.some((row, index) => row.sequence > head || index > 0 && row.sequence < rows[index - 1]!.sequence)) return generic;
+      rows.some((row, index) => row.sequence > head || index > 0 && sourceOrder(rows[index - 1]!, row) > 0)) return generic;
   const handoffs = submissions.filter(send => send.queuedMessageId === chat.operationId && send.clientMessageId !== chat.operationId);
   const sends = handoffs.length ? submissions.filter(send => send.clientMessageId !== chat.operationId) : submissions;
   const liveHandoffs = handoffs.filter(send => send.dispatchState !== 'rejected');
@@ -181,19 +219,18 @@ export function projectOrcaThoughtHistory(result: unknown, accepted: OrcaAccepte
   const provider = result.providerSession;
   if (provider !== undefined && (!isRecord(provider) || !key(provider.id) ||
       (provider.key !== 'session_id' && provider.key !== 'conversation_id'))) return generic;
-  const thoughts: OrcaThought[] = [];
+  const items: OrcaProgressItem[] = [];
+  const calls = new Set<string>();
   for (const row of window) {
-    if (!root(row) || row.body.kind !== 'message' || row.body.role !== 'reasoning' ||
-        scope(row)?.kind !== 'turn' || scope(row)?.turnItemId !== turnRow.itemId) continue;
-    const { state, completedAt } = row.body;
-    if (row.recovered === true || (state !== 'running' && state !== 'completed')) continue;
-    const { itemId, sequence, revision, observedAt } = row;
-    const durationMs = state === 'completed' && time(observedAt) && time(completedAt) && time(page.hostNow) &&
-      completedAt >= observedAt && completedAt <= page.hostNow && (!time(body.startedAt) || body.startedAt <= observedAt) &&
-      (!time(body.completedAt) || completedAt <= body.completedAt) ? completedAt - observedAt : undefined;
-    thoughts.push({ itemId, sequence, revision, state, ...(durationMs === undefined ? {} : { durationMs }) });
+    if (!root(row) || scope(row)?.kind !== 'turn' || scope(row)?.turnItemId !== turnRow.itemId) continue;
+    if (row.body.kind === 'tool-call' && key(row.body.callId)) {
+      if (calls.has(row.body.callId)) return fenced;
+      calls.add(row.body.callId);
+    }
+    const item = progressItem(row, body, page.hostNow);
+    if (item) items.push(item);
   }
-  if (thoughts.length > ORCA_THOUGHT_LIMIT) return generic;
+  if (items.length > ORCA_THOUGHT_LIMIT) return generic;
   return { kind: 'own', turnId: turnRow.itemId, openerId: body.userItemId, head,
-    ...(provider && { provider: `${provider.key}:${provider.id}` }), ended: body.state === 'completed', thoughts };
+    ...(provider && { provider: `${provider.key}:${provider.id}` }), ended: body.state === 'completed', items };
 }

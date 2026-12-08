@@ -163,7 +163,7 @@ function completeMessage(entry: Entry | undefined, role: string): entry is Entry
 
 function verifiedAnswer(
   before: OrcaPrepared['baseline'], after: Awaited<ReturnType<typeof readChat>>,
-  prompt: string, start: string, end: string,
+  prompt: string, start: string, end: string, trialText?: string,
 ) {
   const prefix = after.entries.slice(0, before.entries.length);
   const suffix = after.entries.slice(before.entries.length);
@@ -183,13 +183,15 @@ function verifiedAnswer(
   const answer = reply.slice(start.length + 1, -(end.length + 1));
   if (answer.trim().length === 0) throw new Error('Orca reply frame contains no answer.');
   if (/\[\/?bridge-reply\b/i.test(answer)) throw new Error('Multiple or nested Orca reply frames.');
+  if (trialText && (answer !== 'ACK-' + trialText || tools.length !== 1 ||
+      (tools[0]?.name !== 'read' && tools[0]?.name !== 'shell'))) throw new Error('The Orca trial did not produce its exact read-only sample result.');
   const summary = toolSummary(tools);
   return summary ? answer + '\n\n' + summary : answer;
 }
 
-function validateResume(a: OrcaAccepted, token: string, session: string, id: string, text: string) {
+function validateResume(a: OrcaAccepted, token: string, session: string, id: string, text: string, trial?: string) {
   if (!validPrepared(a) || a.dispatchToken !== token || a.session !== session ||
-      a.orcaSessionId !== id || !isRequestId(a.requestId) || a.prompt !== frame(text, a.nonce) ||
+      a.orcaSessionId !== id || !isRequestId(a.requestId) || a.prompt !== frame(text, a.nonce, trial) ||
       (a.delivery !== 'admitted_submitted' && a.delivery !== 'admitted_queued') ||
       (a.chat !== undefined && !validChatReceipt(a.chat, a.prompt))) {
     throw new OrcaAskError('Incomplete or contradictory Orca acceptance evidence.', 'reconcile');
@@ -211,7 +213,7 @@ export async function askOrcaText(
   }
   const deadline = performance.now() + timeoutMs;
   const resumed = checkpoint?.mode === 'resume' ? structuredClone(checkpoint.accepted) : undefined;
-  if (checkpoint?.mode === 'resume') validateResume(resumed!, checkpoint.dispatchToken, session, id, text);
+  if (checkpoint?.mode === 'resume') validateResume(resumed!, checkpoint.dispatchToken, session, id, text, checkpoint.toolTrialId);
   const nonce = resumed?.nonce ?? randomUUID();
   if (signal?.aborted) throw new OrcaAskError('Local Orca run stopped.', resumed ? 'resume_wait' : 'not_sent', 'interrupted');
   const lock = await acquireOrcaHome(id, nonce, resumed, checkpoint?.mode === 'new' && !!checkpoint.claimSend);
@@ -277,7 +279,7 @@ export async function askOrcaText(
         throw new Error('Orca reply marker already present before send.');
       }
       const prepared: OrcaPrepared = { version: 1, dispatchToken: checkpoint?.dispatchToken ?? nonce,
-        session, nonce, prompt: frame(text, nonce), runtimeId: before.runtimeId,
+        session, nonce, prompt: frame(text, nonce, checkpoint?.toolTrialId), runtimeId: before.runtimeId,
         baseline: { entries: before.entries, limited: before.limited } };
       if (checkpoint?.mode === 'new') {
         try { await checkpoint.beforeSend(structuredClone(prepared)); }
@@ -324,7 +326,7 @@ export async function askOrcaText(
       try {
         const after = await readChat(session, id, readLimit, remaining(deadline), signal, accepted.runtimeId);
         answer = verifiedAnswer(accepted.baseline, after, accepted.prompt, '[bridge-reply ' + nonce + ']',
-          '[/bridge-reply ' + nonce + ']');
+          '[/bridge-reply ' + nonce + ']', checkpoint?.toolTrialId ? text : undefined);
         verificationError = undefined;
         break;
       } catch (err) {
