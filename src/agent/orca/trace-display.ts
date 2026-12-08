@@ -9,35 +9,42 @@ const headerValue = /(\b(?:authorization|proxy-authorization|cookie|set-cookie)\
 const shortCredentialOptions = new Set(['H', 'u', 'U', 'E', 'e']);
 const longCredentialOption = /^--(?:auth|header|proxy-header|user|proxy-user|env|env-file)$/iu;
 const singleDashCredentialAlias = new RegExp(`^-${sensitive.source}$`, 'iu');
-// Only valueless curl switches can precede another option in a short group.
-// For example, -sSu reads another option after sS, but -ooutput reads a value after o.
+// A value-taking option ends a curl short group. An unrecognized prefix does
+// not prove a value boundary. Keep scanning for credential flags and withhold
+// the whole token if that prefix makes its layout ambiguous.
+const valueTakingShortOptions = new Set([
+  'A', 'b', 'c', 'C', 'd', 'D', 'F', 'h', 'K', 'm', 'o', 'P', 'Q', 'r', 't', 'T', 'w', 'x', 'X', 'y', 'Y', 'z',
+]);
 const valuelessShortOptions = new Set([
   '#', ':', '0', '1', '2', '3', '4', '6', 'a', 'B', 'f', 'G', 'g', 'I', 'i', 'j', 'k', 'L', 'l',
   'M', 'N', 'n', 'O', 'p', 'q', 'R', 's', 'S', 'v', 'V', 'Z',
 ]);
 const withoutControls = (text: string) => text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, '');
 
-function credentialOption(raw: string): { prefix: string; attached: boolean } | undefined {
+function credentialOption(raw: string): { prefix?: string; attached: boolean } | undefined {
   const word = withoutControls(raw);
   const [option, assigned] = word.split('=', 2);
   if (option && (singleDashCredentialAlias.test(option) || /^--[\w-]+$/u.test(option) &&
       (longCredentialOption.test(option) || sensitive.test(option)))) {
     return assigned === undefined ? { prefix: option, attached: false } : { prefix: `${option}=`, attached: true };
   }
-  if (!word.startsWith('-')) return;
+  if (!word.startsWith('-') || word.startsWith('--')) return;
+  let uncertainPrefix = false;
   for (let at = 1; at < word.length; at++) {
     const flag = word[at]!;
     if (shortCredentialOptions.has(flag)) {
       const end = at + 1;
-      return { prefix: word.slice(0, word[end] === '=' ? end + 1 : end), attached: end < word.length };
+      const prefix = uncertainPrefix ? undefined : word.slice(0, word[end] === '=' ? end + 1 : end);
+      return { prefix, attached: end < word.length };
     }
-    if (!valuelessShortOptions.has(flag)) return;
+    if (valueTakingShortOptions.has(flag)) return;
+    if (!valuelessShortOptions.has(flag)) uncertainPrefix = true;
   }
 }
 
 function hasShellCredentialFlag(text: string) {
   const shell = withoutControls(text).replace(/\\\r?\n/gu, '');
-  for (const [, option] of shell.matchAll(/(?:^|[\s"'`;&|(<])(-{1,2}(?:[A-Za-z\d#:]|\\[A-Za-z\d#:])(?:[^\s"'`;&|()<>]|"[A-Za-z\d#:_-]+"|'[A-Za-z\d#:_-]+')*)/gu)) {
+  for (const [, option] of shell.matchAll(/(?:^|[\s"'`;&|(<])(-{1,2}(?:[^\s"'`;&|()<>]|"[A-Za-z\d#:_?+-]+"|'[A-Za-z\d#:_?+-]+')+)/gu)) {
     if (option && credentialOption(option.replace(/\\([A-Za-z\d#:])|["']/gu, '$1'))) return true;
   }
   return false;
@@ -75,6 +82,7 @@ function redactInput(input: unknown, depth = 0): unknown {
       const option = typeof value === 'string' ? credentialOption(value) : undefined;
       if (option) {
         redactNext = !option.attached;
+        if (option.prefix === undefined) return '[REDACTED]';
         return option.attached ? `${option.prefix}[REDACTED]` : option.prefix;
       }
       if (redactNext) { redactNext = false; return '[REDACTED]'; }

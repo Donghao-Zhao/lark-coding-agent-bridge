@@ -352,9 +352,9 @@ function executionHistory(a: OrcaAccepted, markerId: string, ended: boolean, lon
   const commands = executionTrialCommands(markerId, long);
   const output = 'PUBLIC-LONG-OUTPUT\n'.repeat(1_200);
   const credentialFixtures = new Map(long ? [
-    [2, { input: { command: 'curl -sSu fixture:SHELL-CLUSTER-SECRET https://fixture.invalid', description: 'public detail '.repeat(20) },
+    [2, { input: { command: 'curl -OJsu fixture:SHELL-CLUSTER-SECRET https://fixture.invalid', description: 'public detail '.repeat(20) },
       output: 'SHELL-CLUSTER-SECRET' }],
-    [3, { input: { argv: ['curl', '-sSUfixture:ARGV-CLUSTER-SECRET', 'https://fixture.invalid'], description: 'public detail '.repeat(20) },
+    [3, { input: { argv: ['curl', '-OJsufixture:ARGV-CLUSTER-SECRET', 'https://fixture.invalid'], description: 'public detail '.repeat(20) },
       output: 'ARGV-CLUSTER-SECRET' }],
   ] : []);
   const call = (index: number, sequence: number, sequenceIndex = 0, expand = false) => ({
