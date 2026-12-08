@@ -58,3 +58,32 @@ it('keeps other argv values while masking both joined and separated credential o
   expect(JSON.parse(trace.input!).argv).toEqual(['curl', '--oauth2-bearer', '[REDACTED]',
     '--proxy-user=[REDACTED]', '-u[REDACTED]', 'https://fixture.invalid']);
 });
+
+it.each([
+  ['-b', 'session='], ['-OJsb', 'session='], ['--cert', 'fixture.p12:'], ['--proxy-cert', 'fixture.p12:'],
+  ['--pass', ''], ['--proxy-pass', ''], ['--key', ''], ['--proxy-key', ''],
+])('redacts documented curl credentials and output in both value positions for %s', (flag, prefix) => {
+  const value = prefix + canary;
+  for (const params of [[flag, value], [flag + (flag.startsWith('--') ? '=' : '') + value]]) {
+    const shell = { command: `curl ${params.join(' ')} https://fixture.invalid` };
+    const argv = { argv: ['/usr/bin/curl', ...params, 'https://fixture.invalid'] };
+    for (const input of [shell, argv]) {
+      const trace = orcaTraceTool({ name: 'shell', state: 'completed', input, output: { head: canary } }, false);
+      expect(trace.output).toBe('[REDACTED]');
+      expect(JSON.stringify(trace)).not.toContain(canary);
+    }
+  }
+});
+
+it.each([
+  ['curl', '--proxy-cert-type', 'P12', 'https://fixture.invalid'],
+  ['git', 'checkout', '-b', 'public-branch'],
+])('keeps public configuration arguments readable', (...argv) => {
+  const command = argv.join(' ');
+  const shell = orcaTraceTool({ name: 'shell', state: 'completed', input: { command }, output: { head: 'public result' } }, false);
+  const structured = orcaTraceTool({ name: 'shell', state: 'completed', input: { argv }, output: { head: 'public result' } }, false);
+  expect(shell.command).toBe(command);
+  expect(shell.output).toBe('public result');
+  expect(JSON.parse(structured.input!).argv).toEqual(argv);
+  expect(structured.output).toBe('public result');
+});

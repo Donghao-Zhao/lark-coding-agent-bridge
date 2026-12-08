@@ -356,6 +356,10 @@ function executionHistory(a: OrcaAccepted, markerId: string, ended: boolean, lon
       output: 'SHELL-CLUSTER-SECRET' }],
     [3, { input: { argv: ['curl', '-OJsufixture:ARGV-CLUSTER-SECRET', 'https://fixture.invalid'], description: 'public detail '.repeat(20) },
       output: 'ARGV-CLUSTER-SECRET' }],
+    [4, { input: { argv: ['curl', '-OJsb', 'session=ARGV-COOKIE-SECRET', 'https://fixture.invalid'], description: 'public detail '.repeat(20) },
+      output: 'ARGV-COOKIE-SECRET' }],
+    [5, { input: { command: 'curl --proxy-cert=fixture.p12:SHELL-CERT-SECRET https://fixture.invalid', description: 'public detail '.repeat(20) },
+      output: 'SHELL-CERT-SECRET' }],
   ] : []);
   const call = (index: number, sequence: number, sequenceIndex = 0, expand = false) => ({
     itemId: `private-row-${index}`, sequence, sequenceIndex, revision: ended ? 3 : 1,
@@ -457,13 +461,13 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   await h.click(replyId, chatId, owner, detailAfter);
   expect(fake.content(id)).toContain('PUBLIC-LONG-OUTPUT');
   const redactedCalls = (await row(id))!.dmLiveCard!.completedTrace!.rows.filter(item => 'tool' in item && item.output === '[REDACTED]');
-  expect(redactedCalls).toHaveLength(2);
+  expect(redactedCalls).toHaveLength(4);
   for (const call of redactedCalls) {
     const selector = `call_${call.id}`;
     const panel = executionElements(id).find(element => element.element_id === selector)!;
     await h.click(replyId, chatId, owner, panel.elements!.find(element => element.tag === 'button')!.behaviors![0]!.value);
     expect(executionElements(id).find(element => element.element_id === selector)?.expanded).toBe(true);
-    expect(fake.content(id)).not.toMatch(/(?:ARGV|SHELL)-CLUSTER-SECRET/u);
+    expect(fake.content(id)).not.toMatch(/(?:ARGV|SHELL)-.*SECRET/u);
   }
   expect(fake.updates.every(update => !/(?:ARGV|SHELL)-.*SECRET/u.test(update.content))).toBe(true);
   expect(Buffer.byteLength(fake.content(id)!)).toBeLessThan(30_000);
