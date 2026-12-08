@@ -16,6 +16,7 @@ import type { ChatMode } from './chat-mode-cache';
 import type { OrcaLedgerRecord, OrcaLedgerSource, OrcaMessageLedger, StopNotice } from './orca-ledger';
 import { hasOrcaDmSource, matchesWaitDisplay, orcaLedgerKey, stoppedBeforeAdmission } from './orca-ledger';
 import { replyToOrcaSource } from './orca-reply';
+import { orcaCardTransport, OrcaLiveCards } from './orca-live-card';
 import { isExactOrcaStop, orcaStopReplyTarget, orcaTopicRoot } from './orca-stop-source';
 import { OrcaTyping } from './orca-typing';
 
@@ -39,6 +40,7 @@ interface DispatcherOptions {
   allowedStop?(source: OrcaLedgerSource): boolean;
   strictPolicy?(): boolean;
   dmFinalCard?(): boolean;
+  dmLiveCard?(): boolean;
 }
 
 /** One configured Home serves all the profile's IM scopes. Keep the queue
@@ -52,6 +54,7 @@ export class OrcaImDispatcher {
   private readonly ownerId = randomUUID();
   private readonly target: string;
   private readonly typing: OrcaTyping;
+  private readonly liveCards: OrcaLiveCards;
   private ready = false;
   private activation?: Promise<void>;
   private running?: Promise<void>;
@@ -65,12 +68,17 @@ export class OrcaImDispatcher {
     this.target = opts.session.slice('orca_session_id:'.length);
     this.typing = new OrcaTyping(opts.ledger, opts.channel, opts.appId, (source, r) => this.opts.allowed(source) &&
       (!this.requiresDmSource(source) || hasOrcaDmSource(source) && r.orcaSessionId === this.target), this.dmFinalCardEnabled);
+    this.liveCards = new OrcaLiveCards(opts.ledger, orcaCardTransport(opts.channel), r =>
+      this.dmLiveCardEnabled() && r.appId === opts.appId && r.orcaSessionId === this.target && opts.allowed(r.source));
   }
 
   private readonly dmFinalCardEnabled = () => this.opts.dmFinalCard?.() === true;
+  private readonly dmLiveCardEnabled = () => this.opts.dmLiveCard?.() === true;
   private requiresDmSource(source: OrcaLedgerSource): boolean {
-    return this.dmFinalCardEnabled() && source.chatType === 'p2p';
+    return source.chatType === 'p2p' && (this.dmFinalCardEnabled() || this.dmLiveCardEnabled());
   }
+
+  setCardConnected(up: boolean): void { this.liveCards.setConnected(up); }
 
   private mayAdmit(source: OrcaLedgerSource): boolean {
     if (this.requiresDmSource(source)) return hasOrcaDmSource(source) && this.opts.allowed(source);
@@ -108,13 +116,15 @@ export class OrcaImDispatcher {
       if (pause) await delay(pause);
       try {
         // Intake also checked policy. Re-check after any local intake retry
-        // so a revoked sender cannot create a Stage 1 intent while queued here.
+        // so a revoked sender cannot create a card intent while queued here.
         const checkedDm = this.requiresDmSource(source);
         if (checkedDm && (!hasOrcaDmSource(source) || !this.opts.allowed(source))) return;
         const stage = checkedDm && typing;
         const input = { source, scopeId, inboundText: msg.content, orcaSessionId: this.target,
-          ...(stage ? { dmFinalCard: true as const } : typing ? { typing: true as const } : {}) };
+          ...(stage && this.dmLiveCardEnabled() ? { dmLiveCard: true as const }
+            : stage ? { dmFinalCard: true as const } : typing ? { typing: true as const } : {}) };
         const { record, duplicate } = await this.opts.ledger.recordInbound(input, checkedDm ? this.opts.allowed : undefined);
+        if (!duplicate && record.dmLiveCard) this.liveCards.schedule(record.key);
         if (!duplicate && (record.typing || record.dmDisplay)) this.typing.wake(record.key);
         this.enqueue(record);
         this.wake();
@@ -154,6 +164,7 @@ export class OrcaImDispatcher {
           const target = await this.opts.ledger.get(command.stopCommand.targetKey);
           if (target) this.enqueue(target);
           this.typing.wake(command.stopCommand.targetKey);
+          this.liveCards.wake(command.stopCommand.targetKey);
           this.wake();
         }
         if (!command.stopCommand.ack) this.acks.add(command.key);
@@ -197,7 +208,7 @@ export class OrcaImDispatcher {
           source.appId !== appId || source.messageId !== sourceMessageId ||
           source.replyToMessageId !== sourceMessageId || !source.original ||
           (source.chatType === 'topic' && (!source.threadId || !source.topicRootId)) ||
-          record.stopRequestedBy || record.stopCommand || record.verifiedAnswer || record.outboundPreparedAt ||
+          record.stopRequestedBy || record.stopCommand || record.dmLiveCard || record.verifiedAnswer || record.outboundPreparedAt ||
           record.outboundClaim || record.sentReply || record.orcaSessionId !== this.target ||
           accepted.session !== this.opts.session || accepted.orcaSessionId !== this.target ||
           accepted.dispatchToken !== record.dispatchToken || !record.prepared || !validPrepared(accepted) ||
@@ -294,6 +305,7 @@ export class OrcaImDispatcher {
   async stop(): Promise<void> {
     this.stopSignal.abort();
     this.typing.stop();
+    this.liveCards.stop();
     clearTimeout(this.timer);
     clearTimeout(this.ackTimer);
     clearInterval(this.recoveryControlTimer);
@@ -394,6 +406,8 @@ export class OrcaImDispatcher {
         deferred = true;
         homeBlocked = true;
         continue;
+      } finally {
+        this.liveCards.wake(key);
       }
       // A later intake may have committed stop after this visit read or
       // wrote its snapshot. That intake owns a new visit even on the same key.
@@ -547,6 +561,10 @@ export class OrcaImDispatcher {
       await ledger.settleStoppedHome(record.key);
       return;
     }
+    if (record.dmLiveCard) {
+      this.liveCards.answerReady(record.key);
+      return;
+    }
     if (record.status === 'answer_verified') await ledger.prepareOutbound(record.key, this.dmFinalCardEnabled());
     const result = await ledger.withOutboundClaim(record.key, this.ownerId, async ({ record: owned }) => {
       if (this.stopSignal.signal.aborted) return { kind: 'proven_not_sent', reasonCode: 'not_sent' };
@@ -636,8 +654,11 @@ export class OrcaImDispatcher {
     if (signal.aborted) return;
     let record = initial;
     const display = record.dmDisplay ? this.typing.watch(key) : undefined;
-    const onWaitDisplay: OrcaRunCheckpoint['onWaitDisplay'] = display && (sample => {
-      if (matchesWaitDisplay(record.accepted, sample)) display.observe(sample);
+    const liveDisplay = record.dmLiveCard && this.liveCards.watch(key);
+    const onWaitDisplay: OrcaRunCheckpoint['onWaitDisplay'] = (display || liveDisplay) && (sample => {
+      if (!matchesWaitDisplay(record.accepted, sample)) return;
+      display?.observe(sample);
+      liveDisplay?.(sample);
     });
     // This callback runs under the adapter's Home lock. Once another profile
     // extends Home history, a fresh read might no longer verify this answer.
@@ -720,6 +741,7 @@ export class OrcaImDispatcher {
           if (record.status !== 'send_accepted' || record.accepted?.requestId !== accepted.requestId) {
             throw new Error('orca-acceptance-not-persisted');
           }
+          this.liveCards.wake(key);
         },
       },
     });

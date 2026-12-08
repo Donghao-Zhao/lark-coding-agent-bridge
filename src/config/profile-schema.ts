@@ -29,6 +29,8 @@ export interface OrcaConfig {
   mentionGroups?: string[];
   /** Opt in to two-phase reactions and a final card for new Orca DMs. */
   dmFinalCard?: boolean;
+  /** Opt in to a single live CardKit reply on new authorized Orca DMs. */
+  dmLiveCard?: boolean;
 }
 
 /** Creation input only. The explicit list becomes access.allowedUsers in the saved profile. */
@@ -65,10 +67,15 @@ export function normalizeOrcaConfig(input: unknown, mode?: unknown): OrcaConfig 
   if (raw.dmFinalCard !== undefined && typeof raw.dmFinalCard !== 'boolean') {
     throw new Error('orca.dmFinalCard must be a boolean.');
   }
+  if (raw.dmLiveCard !== undefined && typeof raw.dmLiveCard !== 'boolean') {
+    throw new Error('orca.dmLiveCard must be a boolean.');
+  }
+  if (raw.dmLiveCard && mode === 'team') throw new Error('orca.dmLiveCard requires a personal Orca profile.');
   return {
     session: raw.session,
     ...(raw.timeoutMs === undefined ? {} : { timeoutMs: raw.timeoutMs }),
     ...(raw.dmFinalCard === undefined ? {} : { dmFinalCard: raw.dmFinalCard }),
+    ...(raw.dmLiveCard === undefined ? {} : { dmLiveCard: raw.dmLiveCard }),
     ...access,
   };
 }

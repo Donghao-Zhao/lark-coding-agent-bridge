@@ -1,0 +1,253 @@
+import type { LarkChannel } from '@larksuite/channel';
+import type { OrcaWaitDisplay } from '../agent/orca/checkpoint';
+import { log } from '../core/logger';
+import { hasOrcaDmSource, matchesWaitDisplay, type OrcaLedgerRecord, type OrcaMessageLedger } from './orca-ledger';
+import { terminalLiveFrame, type LiveCardFrame, type LiveCardUpdate } from './orca-live-card-frames';
+
+export interface OrcaCardTransport {
+  create(content: string): Promise<string>;
+  mount(sourceMessageId: string, cardId: string, uuid: string, inThread: boolean): Promise<string>;
+  update(cardId: string, content: string, sequence: number, uuid: string): Promise<void>;
+  /** Requires evidence for replay of an identical source reply UUID. */
+  retryMount?: true;
+  /** Requires evidence that an older sequence cannot overwrite a newer one. */
+  orderedUpdates?: true;
+}
+
+export function orcaCardTransport(channel: LarkChannel): OrcaCardTransport {
+  const client = channel.rawClient;
+  const confirmedId = (code: number | undefined, id: unknown) => {
+    if (code !== 0 || typeof id !== 'string' || !id.trim()) throw new Error('orca-card-unconfirmed');
+    return id;
+  };
+  return {
+    orderedUpdates: true, // Feishu rejected a lower sequence with a fresh UUID (300317).
+    async create(content) {
+      const result = await client.cardkit.v1.card.create({ data: { type: 'card_json', data: content } });
+      return confirmedId(result.code, result.data?.card_id);
+    },
+    async mount(sourceMessageId, cardId, uuid, inThread) {
+      const result = await client.im.v1.message.reply({ path: { message_id: sourceMessageId }, data: {
+        msg_type: 'interactive', content: JSON.stringify({ type: 'card', data: { card_id: cardId } }), uuid,
+        ...(inThread && { reply_in_thread: true }),
+      } });
+      const replyId = confirmedId(result.code, result.data?.message_id);
+      if (replyId === sourceMessageId || result.data?.msg_type && result.data.msg_type !== 'interactive') {
+        throw new Error('orca-card-unconfirmed');
+      }
+      return replyId;
+    },
+    async update(cardId, content, sequence, uuid) {
+      const result = await client.cardkit.v1.card.update({ path: { card_id: cardId }, data: {
+        card: { type: 'card_json', data: content }, sequence, uuid,
+      } });
+      if (result.code !== 0) throw new Error('orca-card-unconfirmed');
+    },
+  };
+}
+
+type Job = {
+  dirty: boolean;
+  running?: Promise<void>;
+  sample?: OrcaWaitDisplay;
+  answerReady?: true;
+  progressInFlight?: true;
+  lastStartedSequence?: number;
+};
+
+function selectFrame(r: OrcaLedgerRecord, { sample, answerReady }: Job): LiveCardFrame {
+  if (r.stopRequestedBy) return 'stopped';
+  if (r.verifiedAnswer) return answerReady ? 'answer' : 'verifying';
+  if (r.status === 'failed_terminal') return 'failed';
+  if (!r.accepted) return r.status === 'uncertain' ? 'unavailable' : 'received';
+  if (sample && matchesWaitDisplay(r.accepted, sample)) {
+    if (sample.state === 'human_wait') return 'human_wait';
+    if (r.status === 'send_accepted') {
+      if (sample.state === 'waiting' && sample.stage) return sample.stage;
+      if (sample.state === 'running') return 'running';
+      if (sample.state === 'terminal') return 'verifying';
+      if (sample.state === 'unavailable') return 'accepted_unavailable';
+    }
+  }
+  return r.status === 'send_accepted' ? 'accepted' : 'accepted_unavailable';
+}
+
+type CallResult<T> = { confirmed: true; value: T } | { confirmed: false };
+function invoke<T>(call: () => Promise<T>): { pending: Promise<CallResult<T>> } {
+  try {
+    return { pending: call().then(value => ({ confirmed: true, value }), () => ({ confirmed: false })) };
+  } catch {
+    return { pending: Promise.resolve({ confirmed: false }) };
+  }
+}
+
+/** Only the receiver that inserted the row owns this delivery loop. A
+ * duplicate event or a new process cannot claim an existing card intent. */
+export class OrcaLiveCards {
+  private readonly jobs = new Map<string, Job>();
+  private connected = true;
+  private stopped = false;
+  private connectionEpoch = 0;
+
+  constructor(private readonly ledger: OrcaMessageLedger, private readonly transport: OrcaCardTransport,
+    private readonly allowed: (record: OrcaLedgerRecord) => boolean) {}
+
+  schedule(key: string) {
+    if (this.stopped || this.jobs.has(key)) return;
+    this.jobs.set(key, { dirty: true });
+    this.wake(key);
+  }
+
+  setConnected(connected: boolean) {
+    this.connected = connected;
+    if (!connected) this.connectionEpoch++;
+    for (const [key, job] of this.jobs) {
+      if (!connected) job.sample = undefined;
+      else this.wake(key);
+    }
+  }
+
+  stop() {
+    this.stopped = true;
+    this.jobs.clear();
+  }
+
+  watch(key: string) {
+    const current = this.jobs.get(key);
+    if (!current) return;
+    current.sample = undefined;
+    const epoch = this.connectionEpoch;
+    return (sample: OrcaWaitDisplay) => {
+      const job = this.jobs.get(key);
+      if (!job || !this.connected || epoch !== this.connectionEpoch) return;
+      job.sample = sample;
+      this.wake(key);
+    };
+  }
+
+  answerReady(key: string) {
+    const job = this.jobs.get(key);
+    if (!job) return;
+    job.answerReady = true;
+    this.wake(key);
+  }
+
+  wake(key: string) {
+    const job = this.jobs.get(key);
+    if (!job) return;
+    job.dirty = true;
+    if (job.running || !this.connected || this.stopped) return;
+    job.running = this.drain(key, job).catch(() => {
+      this.jobs.delete(key);
+      log.warn('orca', 'live-card-ledger-unconfirmed');
+    }).finally(() => {
+      job.running = undefined;
+      if (job.dirty) this.wake(key);
+    });
+  }
+
+  private async drain(key: string, job: Job) {
+    while (job.dirty && this.connected && !this.stopped) {
+      job.dirty = false;
+      if (await this.step(key, job) === 'done') {
+        this.jobs.delete(key);
+        return;
+      }
+    }
+  }
+
+  private canPublish(r: OrcaLedgerRecord) {
+    return this.connected && !this.stopped && !!r.dmLiveCard && hasOrcaDmSource(r.source) && this.allowed(r);
+  }
+
+  private async step(key: string, job: Job): Promise<'done' | void> {
+    const select = (r: OrcaLedgerRecord) => {
+      if (!this.canPublish(r) || r.stopRequestedBy && !r.dmLiveCard?.replyId) return;
+      const frame = selectFrame(r, job);
+      if (!job.progressInFlight || terminalLiveFrame(frame)) return frame;
+    };
+    const r = await this.ledger.prepareLiveCard(key, select);
+    const { initial, cardId, replyId, update } = r.dmLiveCard!;
+    if (!this.connected || this.stopped) return;
+    if (!this.canPublish(r) || r.stopRequestedBy && !replyId) return 'done';
+    if (!initial) return;
+
+    // Use the latest frame up to the first create invocation. After it
+    // starts, its payload remains frozen and the visible reply reuses its ID.
+    if (!cardId) {
+      const started = await this.ledger.startLiveCardCall(key, latest =>
+        select(latest) === initial.frame && latest.dmLiveCard?.initial?.uuid === initial.uuid &&
+        !latest.dmLiveCard.cardId ? invoke(() => this.transport.create(initial.content)) : undefined);
+      if (!started) { job.dirty = true; return; }
+      const result = await started.pending;
+      if (!result.confirmed) {
+        log.warn('orca', 'live-card-create-unconfirmed');
+        return 'done';
+      }
+      await this.ledger.recordLiveCardReceipt(key, { kind: 'created', uuid: initial.uuid, cardId: result.value });
+      job.dirty = true;
+      return;
+    }
+    if (!replyId) {
+      const mount = () => this.ledger.startLiveCardCall(key, latest =>
+        this.canPublish(latest) && !latest.stopRequestedBy && latest.dmLiveCard?.initial?.uuid === initial.uuid &&
+        latest.dmLiveCard.cardId === cardId && !latest.dmLiveCard.replyId
+          ? invoke(() => this.transport.mount(latest.source.replyToMessageId, cardId, initial.uuid, !!latest.source.threadId))
+          : undefined);
+      const started = await mount();
+      if (!started) return;
+      let result = await started.pending;
+      if (!result.confirmed && this.transport.retryMount) {
+        // Same source, frozen card ID and UUID. Recheck authority before replay.
+        const retry = await mount();
+        if (retry) result = await retry.pending;
+      }
+      if (!result.confirmed) {
+        log.warn('orca', 'live-card-mount-unconfirmed');
+        return 'done';
+      }
+      await this.ledger.recordLiveCardReceipt(key, { kind: 'mounted', uuid: initial.uuid, replyId: result.value });
+      if (terminalLiveFrame(initial.frame)) return 'done';
+      job.dirty = true;
+      return;
+    }
+
+    if (!update || update.applied) {
+      const shown = update?.frame ?? initial.frame;
+      if (terminalLiveFrame(shown)) return 'done';
+      return;
+    }
+    if (job.lastStartedSequence === update.sequence) return;
+    const started = await this.ledger.startLiveCardCall(key, latest =>
+      latest.dmLiveCard?.update?.uuid === update.uuid && !latest.dmLiveCard.update.applied &&
+      select(latest) === update.frame
+        ? invoke(() => this.transport.update(cardId, update.content, update.sequence, update.uuid)) : undefined);
+    if (!started) { job.dirty = true; return; }
+    job.lastStartedSequence = update.sequence;
+    const final = terminalLiveFrame(update.frame);
+    if (!final && this.transport.orderedUpdates) {
+      // Keep at most one progress call in flight, but let a terminal frame
+      // supersede it. Feishu fences the old sequence even if it arrives last.
+      job.progressInFlight = true;
+      void this.finishUpdate(key, update, started.pending).catch(() => {
+        log.warn('orca', 'live-card-ledger-unconfirmed');
+      }).finally(() => {
+        job.progressInFlight = undefined;
+        this.wake(key);
+      });
+      return;
+    }
+    if (!await this.finishUpdate(key, update, started.pending) || final) return 'done';
+    job.dirty = true;
+  }
+
+  private async finishUpdate(key: string, update: LiveCardUpdate, pending: Promise<CallResult<void>>): Promise<boolean> {
+    const result = await pending;
+    if (!result.confirmed) {
+      log.warn('orca', 'live-card-update-unconfirmed');
+      return false;
+    }
+    await this.ledger.recordLiveCardReceipt(key, { kind: 'updated', uuid: update.uuid, sequence: update.sequence });
+    return true;
+  }
+}

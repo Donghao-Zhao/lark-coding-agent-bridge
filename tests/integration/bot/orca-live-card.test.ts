@@ -1,0 +1,496 @@
+import type { EventMap, LarkChannelOptions } from '@larksuite/channel';
+import { copyFile, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { startChannel, type BridgeChannel } from '../../../src/bot/channel';
+import * as ledgerModule from '../../../src/bot/orca-ledger';
+import { orcaLedgerKey, orcaLedgerRootDir, type OrcaAccepted } from '../../../src/bot/orca-ledger';
+import { OrcaLiveCards } from '../../../src/bot/orca-live-card';
+import type { Controls } from '../../../src/commands';
+import { resolveAppPaths } from '../../../src/config/app-paths';
+import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
+import { createRuntimeAgent } from '../../../src/runtime/agent-runtime';
+import { SessionStore } from '../../../src/session/store';
+import { WorkspaceStore } from '../../../src/workspace/store';
+import { allowed, appId, barrier, FeishuService, listed, message, offlineChannel, other, owner,
+  readLines, type Reply } from '../../fixtures/cp4-working-reaction-channel';
+import { writeCp4OrcaAgent } from '../../helpers/cp4-orca-cli';
+import { createTmpProfile } from '../../helpers/tmp-profile';
+
+const { createLarkChannel } = vi.hoisted(() => ({ createLarkChannel: vi.fn() }));
+vi.mock('@larksuite/channel', async load => ({ ...await load<typeof import('@larksuite/channel')>(), createLarkChannel }));
+
+const cwd = process.cwd();
+const session = 'orca_session_id:stage2_synthetic';
+const wrapper = fileURLToPath(new URL('../../fixtures/cp4-working-reaction-cli.cjs', import.meta.url));
+const poll = { timeout: 5000, interval: 20 };
+let tmp: Awaited<ReturnType<typeof createTmpProfile>>;
+let ledger: ledgerModule.OrcaMessageLedger;
+let channel: BridgeChannel | undefined;
+let service: FeishuService;
+let fake: CardKit;
+let gates: Array<ReturnType<typeof barrier>>;
+
+const marker = (name: string) => join(tmp.profile, name);
+const hold = (name: string) => writeFile(marker('hold-' + name), '');
+const release = (name: string) => rm(marker('hold-' + name), { force: true });
+const row = (id: string) => ledger.get(orcaLedgerKey(appId, id));
+const gate = () => { const next = barrier(); gates.push(next); return next; };
+const sent = () => readLines<{ verb: string; prompt?: string }>(marker('calls.jsonl')).filter(e => e.verb === 'send');
+const waits = (requestId: string) => service.events('cli-wait').filter(e => e.requestId === requestId);
+const lease = () => join(tmp.root, '.lark-channel', 'registry', 'locks', 'orca-ask', 'stage2_synthetic.lock');
+const textOf = (content: string) => JSON.parse(content).body.elements[0].text.content as string;
+const contents = async (id: string, text: string) => vi.waitFor(() => expect(fake.visible(id)).toBe(text), poll);
+const body = (label = 'A') => `ACK-${label}\n\n工具 · shell 已完成（1 次）`;
+
+class CardKit {
+  readonly entities = new Map<string, { text: string; sequence: number }>();
+  readonly mounted = new Map<string, Array<{ cardId: string; replyId: string }>>();
+  readonly creates: string[] = [];
+  readonly mounts: Reply[] = [];
+  readonly updates: Array<{ cardId: string; text: string; sequence: number; uuid: string }> = [];
+  readonly stale: number[] = [];
+  readonly lostMount = new Set<string>();
+  readonly mountReceipt = new Map<string, Promise<void>>();
+  createCode = 0;
+  answerUpdateCode = 0;
+  beforeUpdate?: (text: string) => Promise<void> | undefined;
+
+  create = async (req: { data: { type: string; data: string } }) => {
+    const { type, data } = req.data;
+    expect(type).toBe('card_json');
+    const text = textOf(data);
+    expect((await ledger.listRecoverable()).some(r => r.dmLiveCard?.initial?.content === data)).toBe(true);
+    this.creates.push(text);
+    const cardId = 'card_' + this.creates.length;
+    this.entities.set(cardId, { text, sequence: 0 });
+    return { code: this.createCode, data: { card_id: cardId } };
+  };
+
+  mount = async (req: Reply) => {
+    this.mounts.push(req);
+    const id = req.path.message_id;
+    const cardId = JSON.parse(req.data.content).data.card_id as string;
+    expect(req.data.msg_type).toBe('interactive');
+    expect(req.data.content).toBe(JSON.stringify({ type: 'card', data: { card_id: cardId } }));
+    const frozen = (await row(id))?.dmLiveCard;
+    expect(frozen?.initial?.uuid).toBe(req.data.uuid);
+    expect(frozen?.cardId).toBe(cardId);
+    const replyId = 'om_visible_' + id;
+    this.mounted.set(id, [...this.mounted.get(id) ?? [], { cardId, replyId }]);
+    await this.mountReceipt.get(id);
+    if (this.lostMount.has(id)) throw new Error('synthetic lost mount receipt after side effect');
+    return { code: 0, data: { message_id: replyId } };
+  };
+
+  update = async (req: { path: { card_id: string }; data: {
+    card: { type: string; data: string }; sequence: number; uuid: string;
+  } }) => {
+    const cardId = req.path.card_id;
+    const entity = this.entities.get(cardId)!;
+    const { card, sequence, uuid } = req.data;
+    expect(card.type).toBe('card_json');
+    const text = textOf(card.data);
+    this.updates.push({ cardId, text, sequence, uuid });
+    const sourceId = [...this.mounted].find(([, mounts]) => mounts.some(m => m.cardId === cardId))?.[0];
+    const saved = sourceId && (await row(sourceId))?.dmLiveCard?.update;
+    expect(saved).toMatchObject({ sequence, uuid, content: card.data });
+    await this.beforeUpdate?.(text);
+    if (sequence <= entity.sequence) { this.stale.push(sequence); return { code: 300317 }; }
+    Object.assign(entity, { sequence, text });
+    return { code: text === body() ? this.answerUpdateCode : 0 };
+  };
+
+  visible(id: string) {
+    return this.entities.get(this.mounted.get(id)?.at(-1)?.cardId ?? '')?.text;
+  }
+}
+
+beforeEach(async () => {
+  tmp = await createTmpProfile('orca-stage2-');
+  vi.stubEnv('HOME', tmp.root);
+  vi.stubEnv('USERPROFILE', tmp.root);
+  vi.stubEnv('LARK_CHANNEL_HOME', join(tmp.root, 'bridge'));
+  vi.stubEnv('CP4_FAKE_ORCA_DIR', tmp.profile);
+  vi.stubEnv('ORCA_CLI_COMMAND', process.execPath);
+  vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', 'tool_answer');
+  const paths = resolveAppPaths({ profile: 'stage2' });
+  ledger = ledgerModule.createOrcaMessageLedger({ rootDir: orcaLedgerRootDir(paths.rootDir, appId) });
+  service = new FeishuService(tmp.profile, async id => !!await row(id));
+  fake = new CardKit();
+  gates = [];
+  await writeCp4OrcaAgent(tmp.root);
+  await rename(join(tmp.root, 'agent'), join(tmp.root, 'cp4-agent.cjs'));
+  await Promise.all([
+    copyFile(wrapper, join(tmp.root, 'agent')), mkdir(paths.profileDir, { recursive: true }),
+    writeFile(marker('scenario.json'), JSON.stringify({ session, scenario: 'tool_answer' })),
+    writeFile(marker('receipts.json'), '{}'),
+    writeFile(marker('history.json'), JSON.stringify([{ kind: 'message', role: 'assistant', text: 'ready' }])),
+  ]);
+  process.chdir(tmp.root);
+});
+
+afterEach(async () => {
+  try {
+    for (const barrier of gates) barrier.release();
+    await Promise.all(['read', 'send', 'wait', 'wait-tokA', 'wait-tokB'].map(release));
+    await channel?.disconnect();
+    // Real SDK paths for unrelated sends fail closed in the replacement HTTP client.
+    expect(service.events().filter(e => e.op.startsWith('fallback-') || e.op === 'unexpected-http')).toEqual([]);
+  } finally {
+    channel = undefined;
+    process.chdir(cwd);
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await tmp.cleanup();
+  }
+});
+
+async function open(dmLiveCard = true) {
+  const cfg = createDefaultProfileConfig({
+    agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs: 15000, mentionGroups: [listed],
+      dmFinalCard: true, dmLiveCard },
+    accounts: { app: { id: appId, tenant: 'feishu', secret: 'synthetic-stage2' } },
+    access: { allowedUsers: [allowed], allowedChats: [], admins: [], requireMentionInGroup: true },
+  });
+  cfg.workspaces.default = tmp.workspace;
+  const paths = resolveAppPaths({ profile: 'stage2' });
+  const controls: Controls = { cfg, profileConfig: cfg, profile: paths.profile, configPath: paths.configFile,
+    processId: 'stage2', botOwnerId: owner, ownerRefreshState: 'unknown',
+    async refreshOwner() {}, async exit() {}, async restart() {} };
+  let transport!: ReturnType<typeof offlineChannel>;
+  let handlers: Partial<EventMap>;
+  createLarkChannel.mockImplementationOnce((opts: LarkChannelOptions) => {
+    transport = offlineChannel(opts, service);
+    const { channel: stub } = transport;
+    const on = stub.on;
+    stub.on = options => { handlers = options; return on(options); };
+    Object.assign(stub.rawClient, { cardkit: { v1: { card: { create: fake.create, update: fake.update } } } });
+    stub.rawClient.im.v1.message.reply = req => req.data.msg_type === 'interactive' &&
+      JSON.parse(req.data.content).type === 'card' ? fake.mount(req as Reply) : service.reply(req as Reply);
+    return stub;
+  });
+  channel = await startChannel({ cfg, controls, appPaths: paths, agent: createRuntimeAgent(cfg, paths),
+    sessions: new SessionStore(paths.sessionsFile), workspaces: new WorkspaceStore(paths.workspacesFile) });
+  return { cfg, inject: transport.inject, reconnect: () => { handlers.reconnecting?.(); handlers.reconnected?.(); } };
+}
+
+async function accepted(id: string) {
+  await vi.waitFor(async () => expect((await row(id))?.status).toBe('send_accepted'), poll);
+  return (await row(id))!.accepted!;
+}
+
+async function overrideWait(a: OrcaAccepted, result: Record<string, unknown>, code = 2, runtime = a.runtimeId) {
+  const n = waits(a.requestId).length;
+  await writeFile(marker('override-wait.json'), JSON.stringify({ code, wanted: a.requestId, holdAfter: true,
+    wire: { ok: true, _meta: { runtimeId: runtime },
+      result: { requestId: a.requestId, orcaSessionId: a.orcaSessionId, ...result } } }));
+  await release('wait');
+  await vi.waitFor(() => expect(waits(a.requestId)).toHaveLength(n + 1), poll);
+}
+
+async function delivered(id: string) {
+  await vi.waitFor(async () => expect((await row(id))?.sentReply?.feishuMessageId).toBe('om_visible_' + id), poll);
+  const outcome = (await row(id))!;
+  expect(outcome.status).toBe('outbound_sent');
+  expect(fake.mounted.get(id)).toHaveLength(1);
+  expect(service.events('reply', id)).toHaveLength(0);
+  return outcome;
+}
+
+function interceptLedger(edit: (store: ledgerModule.OrcaMessageLedger) => void) {
+  const original = ledgerModule.createOrcaMessageLedger;
+  vi.spyOn(ledgerModule, 'createOrcaMessageLedger').mockImplementationOnce(options => {
+    const store = original(options);
+    edit(store);
+    return store;
+  });
+}
+
+it('opens authorized sources at intake and coalesces trustworthy progress on the same reply', async () => {
+  await hold('read');
+  await hold('wait');
+  const { inject } = await open();
+  const aId = 'om_live_a', bId = 'om_live_b';
+  await inject(message(aId));
+  await inject(message(aId));
+  await inject(message('om_denied', { sender: other }));
+  await inject(message('om_wrong_app'), 'cli_other_app');
+  await inject(message(bId, { text: 'tokB' }));
+  await contents(aId, '已收到，准备处理');
+  await contents(bId, '已收到，准备处理');
+  expect(await row('om_denied')).toBeUndefined();
+  expect(await row('om_wrong_app')).toBeUndefined();
+  expect(sent()).toHaveLength(0);
+  expect(fake.mounts).toHaveLength(2);
+  expect(service.events('add')).toHaveLength(0);
+  await release('read');
+  const a = await accepted(aId);
+  await vi.waitFor(() => expect(waits(a.requestId)).toHaveLength(1), poll);
+  expect(waits(a.requestId)[0]?.timeoutSeconds).toBe(1);
+  await contents(aId, 'Orca 已受理');
+  await overrideWait(a, { status: 'timed_out', stage: 'queued' });
+  await contents(aId, '已排队');
+  await overrideWait(a, { status: 'timed_out', stage: 'submitted' });
+  await contents(aId, '已提交');
+  await overrideWait(a, { status: 'timed_out', stage: 'turn_running' });
+  await contents(aId, '正在处理');
+  expect(waits(a.requestId).at(-1)?.timeoutSeconds).toBe(3);
+  const n = fake.updates.length;
+  await overrideWait(a, { status: 'timed_out', stage: 'turn_running' });
+  expect(fake.updates).toHaveLength(n);
+  expect((await row(bId))?.status).toBe('received');
+  expect(sent()).toHaveLength(1);
+  await release('wait');
+  await delivered(aId);
+  await delivered(bId);
+  expect(fake.visible(aId)).toBe(body());
+  expect(fake.visible(bId)).toBe(body('B'));
+  expect(sent()).toHaveLength(2);
+}, 15000);
+
+it.each([
+  ['slow-read', [1, 12], 'Orca 已受理，当前状态待确认'],
+  ['permission', [1, 3, 12], '等待人工处理'],
+  ['question', [1, 3, 12], '等待人工处理'],
+] as const)('keeps the ordinary confirmation budget after %s', async (kind, seconds, visible) => {
+  await writeFile(marker('independent-window.json'), JSON.stringify({ kind }));
+  const id = 'om_confirm';
+  const { inject } = await open();
+  await inject(message(id));
+  const a = await accepted(id);
+  for (const [i, n] of seconds.entries()) {
+    await vi.waitFor(() => expect(waits(a.requestId).at(i)?.timeoutSeconds).toBe(n), poll);
+    if (i === seconds.length - 1) await contents(id, visible);
+    await release('wait');
+  }
+  await delivered(id);
+  expect(fake.visible(id)).toBe(body());
+  expect(sent()).toHaveLength(1);
+  expect(waits(a.requestId)).toHaveLength(seconds.length);
+}, 12000);
+
+it('rereads a fast verified answer before first create and mounts the answer frame directly', async () => {
+  const id = 'om_fast';
+  const reached = gate(), allowCreate = gate();
+  interceptLedger(store => {
+    const start = store.startLiveCardCall;
+    let held = false;
+    store.startLiveCardCall = async (...args) => {
+      if (!held) { held = true; reached.release(); await allowCreate.promise; }
+      return start(...args);
+    };
+  });
+  const ready = vi.spyOn(OrcaLiveCards.prototype, 'answerReady');
+  const { inject } = await open();
+  await inject(message(id));
+  await reached.promise;
+  expect((await row(id))?.dmLiveCard?.initial?.frame).toBe('received');
+  await vi.waitFor(() => expect(ready).toHaveBeenCalledWith(orcaLedgerKey(appId, id)), poll);
+  await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(fake.creates).toHaveLength(0);
+  allowCreate.release();
+  await delivered(id);
+  expect(fake.creates).toEqual([body()]);
+  expect(fake.updates).toEqual([]);
+  expect(sent()).toHaveLength(1);
+});
+
+it('allows the answer to overtake an in-flight progress write and rejects that late lower sequence', async () => {
+  const id = 'om_late', stalled = gate(), finishStale = gate();
+  fake.beforeUpdate = text => {
+    if (text === '正在处理') { stalled.release(); return finishStale.promise; }
+  };
+  await hold('wait');
+  const { inject } = await open();
+  await inject(message(id));
+  const a = await accepted(id);
+  await contents(id, 'Orca 已受理');
+  await vi.waitFor(() => expect(waits(a.requestId)).toHaveLength(1), poll);
+  await overrideWait(a, { status: 'timed_out', stage: 'turn_running' });
+  await stalled.promise;
+  await release('wait');
+  const final = (await delivered(id)).dmLiveCard!.update!;
+  expect(fake.visible(id)).toBe(body());
+  expect(fake.updates.at(-1)?.sequence).toBe(final.sequence);
+  finishStale.release();
+  await vi.waitFor(() => expect(fake.stale).toHaveLength(1), poll);
+  expect(fake.stale[0]).toBeLessThan(final.sequence);
+  expect(fake.visible(id)).toBe(body());
+  expect((await row(id))?.dmLiveCard?.update).toEqual(final);
+}, 12000);
+
+it('keeps a lost mount receipt pending without a second visible reply, even after restart', async () => {
+  const id = 'om_unknown', bId = 'om_after';
+  const ack = gate();
+  fake.mountReceipt.set(id, ack.promise);
+  fake.lostMount.add(id);
+  let h = await open();
+  await h.inject(message(id));
+  await vi.waitFor(() => expect(fake.mounted.get(id)).toHaveLength(1), poll);
+  await h.inject(message(bId, { text: 'tokB' }));
+  await delivered(bId);
+  expect((await row(id))?.status).toBe('answer_verified');
+  expect((await row(id))?.dmLiveCard?.replyId).toBeUndefined();
+  expect((await row(id))?.dmLiveCard?.cardId).toBeDefined();
+  await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
+  ack.release();
+  await h.inject(message(id));
+  await channel?.disconnect();
+  // Stage 1 remains available for new intake, while a previous live intent is fenced.
+  h = await open(false);
+  await h.inject(message(id));
+  await h.inject(message(bId, { text: 'tokB' }));
+  await h.inject(message('om_legacy_after', { text: 'tokC' }));
+  await vi.waitFor(async () => expect((await row('om_legacy_after'))?.status).toBe('outbound_sent'), poll);
+  await vi.waitFor(async () => expect((await row('om_legacy_after'))?.dmDisplay?.oneSecond.phase).toBe('settled'), poll);
+  expect((await row('om_legacy_after'))?.outboundCard).toBeDefined();
+  expect((await row(id))?.sentReply).toBeUndefined();
+  expect(fake.mounts.filter(r => r.path.message_id === id)).toHaveLength(1);
+  expect(fake.mounts.filter(r => r.path.message_id === bId)).toHaveLength(1);
+  expect(fake.updates.some(r => r.cardId === fake.mounted.get(id)?.[0]?.cardId)).toBe(false);
+  expect(service.events('reply', id)).toHaveLength(0);
+  expect(sent()).toHaveLength(3);
+}, 15000);
+
+it('records no mount or delivery if create returns a card ID with a failing business code', async () => {
+  const id = 'om_create_unknown';
+  fake.createCode = 300000;
+  const { inject } = await open();
+  await inject(message(id));
+  await vi.waitFor(async () => expect((await row(id))?.status).toBe('answer_verified'), poll);
+  expect(fake.creates).toHaveLength(1);
+  expect(fake.mounts).toHaveLength(0);
+  const saved = (await row(id))!.dmLiveCard!;
+  expect(saved.initial).toBeDefined();
+  expect(saved.cardId).toBeUndefined();
+  expect((await row(id))?.sentReply).toBeUndefined();
+});
+
+it('keeps a final update unconfirmed when Feishu only reports duplicate UUID use', async () => {
+  const id = 'om_update_unknown';
+  fake.answerUpdateCode = 200770;
+  await hold('wait');
+  const { inject } = await open();
+  await inject(message(id));
+  await contents(id, 'Orca 已受理');
+  await release('wait');
+  await contents(id, body()); // The replacement service applied it, but the bridge lacks a successful receipt.
+  await inject(message(id));
+  const saved = (await row(id))!;
+  expect(saved.status).toBe('answer_verified');
+  expect(saved.sentReply).toBeUndefined();
+  expect(saved.dmLiveCard?.update?.frame).toBe('answer');
+  expect(saved.dmLiveCard?.update?.applied).toBeUndefined();
+  expect(fake.updates.filter(r => r.text === body())).toHaveLength(1);
+  expect(fake.mounted.get(id)).toHaveLength(1);
+});
+
+it('reads a prior V3 final-card delivery and never opens a live card for its redelivery', async () => {
+  const legacyId = 'om_stage1_delivered', liveId = 'om_stage2_new';
+  let h = await open(false);
+  await h.inject(message(legacyId));
+  await vi.waitFor(async () => {
+    const saved = await row(legacyId);
+    expect(saved?.sentReply?.feishuMessageId).toBe('om_out_' + legacyId);
+    expect(saved?.dmDisplay?.oneSecond.phase).toBe('settled');
+  }, poll);
+  expect(JSON.parse(await readFile(ledger.filePath, 'utf8')).version).toBe(3);
+  await channel?.disconnect();
+  h = await open();
+  await h.inject(message(legacyId));
+  await h.inject(message(liveId, { text: 'tokB' }));
+  await delivered(liveId);
+  expect(JSON.parse(await readFile(ledger.filePath, 'utf8')).version).toBe(4);
+  expect((await row(legacyId))?.dmLiveCard).toBeUndefined();
+  expect(service.events('reply', legacyId)).toHaveLength(1);
+  expect(fake.mounts.map(req => req.path.message_id)).toEqual([liveId]);
+  expect(sent()).toHaveLength(2);
+}, 12000);
+
+it('finishes a mounted initial frame with stop if its mount receipt arrives after stop', async () => {
+  const id = 'om_stop_during_mount', ack = gate();
+  fake.mountReceipt.set(id, ack.promise);
+  await hold('wait');
+  const ready = vi.spyOn(OrcaLiveCards.prototype, 'answerReady');
+  const { inject } = await open();
+  await inject(message(id));
+  await vi.waitFor(() => expect(fake.mounted.get(id)).toHaveLength(1), poll);
+  await release('wait');
+  await vi.waitFor(() => expect(ready).toHaveBeenCalledWith(orcaLedgerKey(appId, id)), poll);
+  const stopMsg = message('om_stop_pending_mount', { text: '/stop' });
+  stopMsg.message.parent_id = id;
+  await inject(stopMsg);
+  ack.release();
+  await contents(id, '已停止发送答案');
+  await vi.waitFor(async () => expect((await row(id))?.dmLiveCard?.update?.applied).toBe(true), poll);
+  expect(fake.creates).toHaveLength(1);
+  expect(fake.mounts).toHaveLength(1);
+  expect(fake.updates.map(r => r.text)).toEqual(['已停止发送答案']);
+  expect((await row(id))?.sentReply).toBeUndefined();
+  expect(sent()).toHaveLength(1);
+}, 12000);
+
+it.each(['stop', 'revocation'] as const)('rechecks %s after an answer intent is frozen', async mode => {
+  const id = 'om_fenced', frozen = gate(), unpause = gate();
+  let held = false;
+  interceptLedger(store => {
+    const start = store.startLiveCardCall;
+    store.startLiveCardCall = async (key, call) => {
+      if (!held && (await store.get(key))?.dmLiveCard?.update?.frame === 'answer') {
+        held = true;
+        frozen.release();
+        await unpause.promise;
+      }
+      return start(key, call);
+    };
+  });
+  await hold('wait');
+  const h = await open();
+  await h.inject(message(id));
+  await contents(id, 'Orca 已受理');
+  const stopMsg = message('om_command', { text: '/stop' });
+  stopMsg.message.parent_id = id;
+  await release('wait');
+  await frozen.promise;
+  if (mode === 'stop') {
+    await h.inject(stopMsg);
+    expect((await row(id))?.stopRequestedBy).toBe(orcaLedgerKey(appId, 'om_command'));
+  } else h.cfg.access.allowedUsers = [];
+  unpause.release();
+  if (mode === 'stop') {
+    await contents(id, '已停止发送答案');
+    await vi.waitFor(() => expect(service.events('reply', 'om_command')).toHaveLength(1), poll);
+  } else {
+    // A second, permitted business turn proves the revoked job is no longer
+    // holding the Home or blocking current delivery work.
+    h.cfg.access.allowedUsers = [other];
+    await h.inject(message('om_new_allowed', { sender: other, text: 'tokB' }));
+    await delivered('om_new_allowed');
+  }
+  expect(fake.mounted.get(id)).toHaveLength(1);
+  expect(fake.creates).not.toContain(body());
+  expect(fake.updates.some(r => r.text === body())).toBe(false);
+  expect((await row(id))?.sentReply).toBeUndefined();
+}, 12000);
+
+it('withdraws old connection progress samples and leaves the original wait running', async () => {
+  const id = 'om_reconnect';
+  await hold('wait');
+  const h = await open();
+  await h.inject(message(id));
+  await contents(id, 'Orca 已受理');
+  const a = await accepted(id);
+  await vi.waitFor(() => expect(waits(a.requestId)).toHaveLength(1), poll);
+  await overrideWait(a, { status: 'timed_out', stage: 'turn_running' });
+  await contents(id, '正在处理');
+  h.reconnect();
+  await contents(id, 'Orca 已受理');
+  await overrideWait(a, { status: 'timed_out', stage: 'queued' });
+  expect(fake.updates.some(r => r.text === '已排队')).toBe(false);
+  await release('wait');
+  await delivered(id);
+  expect(sent()).toHaveLength(1);
+  expect(fake.visible(id)).toBe(body());
+}, 12000);

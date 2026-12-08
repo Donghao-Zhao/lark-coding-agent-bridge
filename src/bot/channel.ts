@@ -307,6 +307,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     },
     strictPolicy: () => controls.profileConfig.orca?.mentionGroups !== undefined,
     dmFinalCard: () => controls.profileConfig.orca?.dmFinalCard === true,
+    dmLiveCard: () => controls.profileConfig.mode === 'personal' && controls.profileConfig.orca?.dmLiveCard === true,
   }) : undefined;
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 
@@ -442,6 +443,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       }).catch((err) => log.fail('comment', err));
     },
     reconnecting: () => {
+      orca?.setCardConnected(false);
       consecutiveReconnects++;
       log.warn('ws', 'reconnecting', { consecutive: consecutiveReconnects });
       reportMetric('ws_reconnect', 1, { kind: 'ws' });
@@ -453,6 +455,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       }
     },
     reconnected: () => {
+      orca?.setCardConnected(true);
       if (consecutiveReconnects > 1) {
         log.info('ws', 'recovered', { afterAttempts: consecutiveReconnects });
       } else {
@@ -785,7 +788,9 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const botOpenId = channel.botIdentity?.openId;
   const provenance = deps.orca ? originalImSource(msg, botOpenId) : undefined;
   const trusted = provenance?.appId === deps.appId ? provenance : undefined;
-  if (deps.orca && controls.profileConfig.orca?.dmFinalCard === true && msg.chatType === 'p2p' && !trusted) return;
+  const orcaPolicy = controls.profileConfig.orca;
+  const liveDm = controls.profileConfig.mode === 'personal' && orcaPolicy?.dmLiveCard === true;
+  if (deps.orca && (liveDm || orcaPolicy?.dmFinalCard === true) && msg.chatType === 'p2p' && !trusted) return;
   const original = strict ? trusted : undefined;
   const accessDecision = imAccess(controls, {
     appId: deps.appId, chatType: msg.chatType, chatId: msg.chatId, senderId: msg.senderId, senderIdType, original,
@@ -824,7 +829,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
 
   // Resolve scope (and underlying chat mode) once at intake — every
   // downstream consumer keys off these.
-  const resolvedMode = await chatModeCache.resolve(channel, msg.chatId);
+  const resolvedMode = deps.orca && liveDm && trusted?.chatType === 'p2p'
+    ? 'p2p' : await chatModeCache.resolve(channel, msg.chatId);
   // Feishu delivers a sizable fraction of topic-group message events without a
   // `thread_id` (notably the message that opens a new topic). We route topic
   // replies (`replyInThread`) and isolate per-topic session scope off it, so a

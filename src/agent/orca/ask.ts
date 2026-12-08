@@ -17,7 +17,7 @@ const runningRefreshSeconds = 3;
 // A confirmed human blocker differs from the local observation deadline.
 // Preserve the existing answer-reconciliation disposition for it.
 class OrcaHumanWaitError extends Error {
-  constructor() { super('Orca wait requires human input.'); }
+  constructor(readonly observed = false) { super('Orca wait requires human input.'); }
 }
 
 async function observe(args: string[], timeoutMs: number, signal?: AbortSignal) {
@@ -78,11 +78,15 @@ async function waitForTerminal(
   onDisplay?: OrcaRunCheckpoint['onWaitDisplay'],
 ): Promise<OrcaTerminal> {
   let previousDisplay: OrcaWaitDisplay['state'] | undefined;
+  let previousStage: OrcaWaitDisplay['stage'];
   let confirming = false;
-  const display = (state: OrcaWaitDisplay['state']) => {
-    if (!onDisplay || previousDisplay === state) return;
+  const display = (state: OrcaWaitDisplay['state'], stage?: OrcaWaitDisplay['stage']) => {
+    if (!onDisplay || previousDisplay === state && previousStage === stage) return;
     previousDisplay = state;
-    try { void Promise.resolve(onDisplay({ requestId, orcaSessionId: id, runtimeId, state })).catch(() => {}); }
+    previousStage = stage;
+    const identity = { requestId, orcaSessionId: id, runtimeId };
+    const sample: OrcaWaitDisplay = state === 'waiting' ? { ...identity, state, stage } : { ...identity, state };
+    try { void Promise.resolve(onDisplay(sample)).catch(() => {}); }
     catch { /* Display work cannot change the wait disposition. */ }
   };
   try {
@@ -109,6 +113,7 @@ async function waitForTerminal(
             confirming = true;
             continue;
           }
+          throw new OrcaHumanWaitError(true);
         }
         throw new OrcaHumanWaitError();
       }
@@ -123,23 +128,25 @@ async function waitForTerminal(
       if (wait.code === 0 && r.status === 'done' && r.stage === undefined && r.reason === undefined &&
           (r.turn === 'own' || r.turn === 'shared') &&
           (r.outcome === 'success' || r.outcome === 'failure' || r.outcome === 'cancellation')) {
-        display('terminal');
+        display(r.turn === 'own' && r.outcome === 'success' ? 'terminal' : 'unavailable');
         return { requestId, orcaSessionId: id, runtimeId, status: 'done', turn: r.turn, outcome: r.outcome };
       }
       if (wait.code === 1 && r.status === 'refused' && r.stage === undefined && r.turn === undefined && r.outcome === undefined &&
           (r.reason === 'rejected_before_turn' || r.reason === 'send_refused')) {
-        display('terminal');
+        display('unavailable');
         return { requestId, orcaSessionId: id, runtimeId, status: 'refused', reason: r.reason };
       }
       if (waiting) {
-        display(r.reason !== undefined ? 'unavailable' : r.stage === 'turn_running' ? 'running' : 'waiting');
+        if (r.reason !== undefined) display('unavailable');
+        else if (r.stage === 'turn_running') display('running');
+        else display('waiting', r.stage === 'queued' ? 'queued' : 'submitted');
         confirming = false;
         continue;
       }
       throw new Error('Orca wait did not establish a successful own turn.');
     }
   } catch (error) {
-    display('unavailable');
+    if (!(error instanceof OrcaHumanWaitError && error.observed)) display('unavailable');
     throw error;
   }
 }

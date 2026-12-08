@@ -36,12 +36,12 @@ export interface OrcaVerified {
   orcaSessionId: string;
 }
 
-export interface OrcaWaitDisplay {
+export type OrcaWaitDisplay = {
   requestId: string;
   orcaSessionId: string;
   runtimeId: string;
-  state: 'waiting' | 'running' | 'human_wait' | 'terminal' | 'unavailable';
-}
+} & ({ state: 'waiting'; stage?: 'queued' | 'submitted' } |
+  { state: 'running' | 'human_wait' | 'terminal' | 'unavailable'; stage?: never });
 
 export type OrcaTerminal = {
   requestId: string;
