@@ -14,6 +14,12 @@ const ordinaryWaitSeconds = 12;
 const firstRunningSampleSeconds = 1;
 const runningRefreshSeconds = 3;
 
+// A confirmed human blocker differs from the local observation deadline.
+// Preserve the existing answer-reconciliation disposition for it.
+class OrcaHumanWaitError extends Error {
+  constructor() { super('Orca wait requires human input.'); }
+}
+
 async function observe(args: string[], timeoutMs: number, signal?: AbortSignal) {
   return new Promise<{ code: number; runtimeId: string; result: Record<string, unknown> }>((resolve, reject) => {
     execFile(process.env.ORCA_CLI_COMMAND || 'orca', ['agent', ...args, ...localTarget],
@@ -72,6 +78,7 @@ async function waitForTerminal(
   onDisplay?: OrcaRunCheckpoint['onWaitDisplay'],
 ): Promise<OrcaTerminal> {
   let previousDisplay: OrcaWaitDisplay['state'] | undefined;
+  let confirming = false;
   const display = (state: OrcaWaitDisplay['state']) => {
     if (!onDisplay || previousDisplay === state) return;
     previousDisplay = state;
@@ -84,7 +91,8 @@ async function waitForTerminal(
       // The CLI only reports a nonterminal stage when the wait slice expires.
       // Sample promptly until this request is observed running, then use
       // fewer calls while still checking for human blocking and termination.
-      const seconds = Math.min(waitSliceSeconds(!!onDisplay, previousDisplay), Math.ceil(budget / 1000));
+      const seconds = Math.min(waitSliceSeconds(!!onDisplay && !confirming, previousDisplay), Math.ceil(budget / 1000));
+      const displaySlice = !!onDisplay && !confirming && seconds < ordinaryWaitSeconds;
       const wait = await observe(['wait', requestId, `--timeout=${seconds}`], Math.min(budget, seconds * 1000 + 10_000), signal);
       const r = wait.result;
       if (wait.runtimeId !== runtimeId || r.orcaSessionId !== id || r.requestId !== requestId) {
@@ -97,8 +105,20 @@ async function waitForTerminal(
         if (waiting && r.reason === undefined && r.stage === 'turn_running' &&
             (r.blockedOn === 'permission' || r.blockedOn === 'question')) {
           display('human_wait');
+          if (displaySlice && performance.now() < deadline) {
+            confirming = true;
+            continue;
+          }
         }
-        throw new Error('Orca wait requires human input.');
+        throw new OrcaHumanWaitError();
+      }
+      if (wait.code === 1 && r.status === 'unproven' && r.reason === 'unread' && r.stage === undefined &&
+          r.turn === undefined && r.outcome === undefined && displaySlice) {
+        // The shorter slice can exhaust Orca's receipt/journal read budget.
+        // Give the same accepted request the original business wait window.
+        display('unavailable');
+        confirming = true;
+        continue;
       }
       if (wait.code === 0 && r.status === 'done' && r.stage === undefined && r.reason === undefined &&
           (r.turn === 'own' || r.turn === 'shared') &&
@@ -113,6 +133,7 @@ async function waitForTerminal(
       }
       if (waiting) {
         display(r.reason !== undefined ? 'unavailable' : r.stage === 'turn_running' ? 'running' : 'waiting');
+        confirming = false;
         continue;
       }
       throw new Error('Orca wait did not establish a successful own turn.');
@@ -353,7 +374,7 @@ export async function askOrcaText(
       disposition = 'not_sent';
     }
     const stopped = signal?.aborted;
-    const timedOut = !stopped && performance.now() >= deadline;
+    const timedOut = !stopped && !(err instanceof OrcaHumanWaitError) && performance.now() >= deadline;
     if (disposition === 'resume_wait') {
       if (!stopped && !timedOut) disposition = 'reconcile';
       else release = false;

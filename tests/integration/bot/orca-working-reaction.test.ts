@@ -323,6 +323,107 @@ describe('Orca DM final card', () => {
     checkBodies(id); checkSends('tokA');
   });
 
+  it.each(['slow-read', 'permission', 'question'] as const)('keeps the original business wait for independent replay %s', async kind => {
+    const id = 'om_independent_window', h = await start(id);
+    expectedAdds.push([id, 'OneSecond']);
+    const requestId = h.accepted.requestId, lease = await readlink(leaseLink());
+    await writeFile(marker('independent-window.json'), JSON.stringify({ kind }));
+    await release('hold-wait');
+    if (kind !== 'slow-read') {
+      expectedAdds.push([id, 'Typing']);
+      await vi.waitFor(() => expect(marks(id)).toEqual(['Typing']), poll);
+      await release('hold-wait');
+    }
+    await vi.waitFor(() => expect(waitCalls(requestId).at(-1)?.timeoutSeconds).toBe(12), poll);
+    if (kind !== 'slow-read') await settled(id);
+    expect(marks(id)).toEqual(kind === 'slow-read' ? ['OneSecond'] : []);
+    expect((await row(id))?.status).toBe('send_accepted');
+    expect(await readlink(leaseLink())).toBe(lease);
+    expect(replyRequest(id)).toEqual([]);
+    await h.inject(message(id));
+    await release('hold-wait');
+    await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+    const committed = (await row(id))!;
+    expect(committed.accepted?.requestId).toBe(requestId);
+    expect(committed.verifiedAnswer).toMatchObject({ requestId, text: 'ACK-A' });
+    const [reply] = replyRequest(id);
+    expect(reply?.path.message_id).toBe(id);
+    expect(reply?.data.msg_type).toBe('interactive');
+    expect(JSON.parse(reply!.data.content).body.elements[0].text.content).toBe('ACK-A');
+    await settled(id);
+    await expect(readlink(leaseLink())).rejects.toMatchObject({ code: 'ENOENT' });
+    const trace = readLines(marker('independent-window.jsonl'));
+    expect(trace).toEqual(kind === 'slow-read' ? [
+      { seconds: 1, until: 1000, status: 'unproven', reason: 'unread' }, { seconds: 12, until: 1400, status: 'done' },
+    ] : [
+      { seconds: 1, until: 1000, status: 'timed_out', stage: 'turn_running' },
+      { seconds: 3, until: 4000, status: 'timed_out', stage: 'turn_running', blockedOn: kind },
+      { seconds: 12, until: 7000, status: 'done' },
+    ]);
+    console.info('WAIT-REPLAY ' + JSON.stringify({ kind, trace, requestId, status: committed.status, finalCards: replyRequest(id).length }));
+    checkBodies(id); checkSends('tokA');
+  }, 16_000);
+
+  it.each(['unread', 'fenced', 'runtime', 'request'] as const)('keeps %s conservative around confirmation', async kind => {
+    const id = 'om_invalid_confirmation', h = await start(id), a = h.accepted;
+    expectedAdds.push([id, 'OneSecond']);
+    const lease = await readlink(leaseLink());
+    if (kind !== 'fenced') {
+      await overrideWait(a, 1, { status: 'unproven', reason: 'unread' }, { holdAfter: true });
+      await release('hold-wait');
+      await vi.waitFor(() => expect(waitCalls(a.requestId).map(e => e.timeoutSeconds)).toEqual([1, 12]), poll);
+    }
+    await overrideWait(a, kind === 'fenced' || kind === 'unread' ? 1 : 0, kind === 'fenced'
+      ? { status: 'fenced', reason: 'context_replaced' }
+      : kind === 'unread' ? { status: 'unproven', reason: 'unread' }
+        : { status: 'done', turn: 'own', outcome: 'success', ...(kind === 'request' && { requestId: undefined }) },
+      kind === 'runtime' ? { runtimeId: 'unexpected-runtime' } : {});
+    await release('hold-wait');
+    await vi.waitFor(async () => expect((await row(id))?.uncertainty?.phase).toBe('answer'), poll);
+    expect(waitCalls(a.requestId).map(e => e.timeoutSeconds)).toEqual(kind === 'fenced' ? [1] : [1, 12]);
+    expect(await readlink(leaseLink())).toBe(lease);
+    expect(replyRequest(id)).toEqual([]);
+    await settled(id);
+    checkSends('tokA');
+  }, 16_000);
+
+  it.each(['stop', 'reconnect'] as const)('preserves %s while the original wait confirms a human blocker', async event => {
+    const id = 'om_confirm_handoff', h = await start(id), a = h.accepted;
+    expectedAdds.push([id, 'OneSecond'], [id, 'Typing']);
+    await sample(a, 'turn_running');
+    await vi.waitFor(() => expect(marks(id)).toEqual(['Typing']), poll);
+    await overrideWait(a, 2, { status: 'timed_out', stage: 'turn_running', blockedOn: 'question' }, { holdAfter: true });
+    await release('hold-wait');
+    await vi.waitFor(() => expect(waitCalls(a.requestId).map(e => e.timeoutSeconds)).toEqual([1, 3, 12]), poll);
+    await settled(id);
+    const lease = await readlink(leaseLink());
+    const command = 'om_confirm_stop';
+    if (event === 'stop') {
+      await h.inject(stopMessage(command, id));
+      expect((await row(id))?.stopRequestedBy).toBe(orcaLedgerKey(appId, command));
+    } else {
+      await stop();
+      await stageOpen();
+      await vi.waitFor(() => expect(waitCalls(a.requestId).map(e => e.timeoutSeconds)).toEqual([1, 3, 12, 1]), poll);
+      expect(await readlink(leaseLink())).toBe(lease);
+    }
+    expect((await row(id))?.accepted?.requestId).toBe(a.requestId);
+    expect(replyRequest(id)).toEqual([]);
+    await release('hold-wait');
+    if (event === 'stop') {
+      await vi.waitFor(async () => expect((await row(id))?.stoppedTerminal?.requestId).toBe(a.requestId), poll);
+      await until('reply', command);
+      expect(replyRequest(id)).toEqual([]);
+      checkBodies(command);
+    } else {
+      await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+      expect(replyRequest(id).map(r => r.data.msg_type)).toEqual(['interactive']);
+      checkBodies(id);
+    }
+    await vi.waitFor(() => expect(readlink(leaseLink())).rejects.toMatchObject({ code: 'ENOENT' }), poll);
+    checkSends('tokA');
+  }, 16_000);
+
   it('requires raw App, human sender, chat and message identity even on an enabled non-strict profile', async () => {
     const h = await open(15_000, [allowed], null, false, true);
     const raw = message('om_disagrees_raw');
@@ -408,6 +509,7 @@ describe('Orca DM final card', () => {
       : { status: 'timed_out', stage: 'turn_running', blockedOn: kind });
     await release('hold-wait');
     await vi.waitFor(async () => expect((await row(id))?.uncertainty?.phase).toBe('answer'), poll);
+    expect(waitCalls(h.accepted.requestId).map(e => e.timeoutSeconds)).toEqual(kind === 'shared' ? [1, 3] : [1, 3, 12]);
     await settled(id);
     // The last durable sample accompanies an external intent. A blocked
     // display observation invalidates the live visit without a snapshot.

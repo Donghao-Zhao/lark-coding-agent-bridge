@@ -27,8 +27,31 @@ function barrier() {
 }
 
 async function main() {
-  record({ op: 'cli-' + verb, prompt, requestId });
+  const timeoutSeconds = verb === 'wait' ? Number(process.argv.find(arg => arg.startsWith('--timeout='))?.slice(10)) : undefined;
+  record({ op: 'cli-' + verb, prompt, requestId, timeoutSeconds });
   await barrier();
+  if (verb === 'wait' && fs.existsSync(file('independent-window.json'))) {
+    const { kind } = JSON.parse(fs.readFileSync(file('independent-window.json'), 'utf8'));
+    const trace = file('independent-window.jsonl');
+    const previous = fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse).at(-1) : undefined;
+    const until = (previous?.until ?? 0) + 1000 * timeoutSeconds;
+    const completeAt = kind === 'slow-read' ? 1400 : 7000;
+    const { session } = JSON.parse(fs.readFileSync(file('scenario.json'), 'utf8'));
+    const orcaSessionId = session.slice('orca_session_id:'.length);
+    if (until >= completeAt) {
+      fs.appendFileSync(trace, JSON.stringify({ seconds: timeoutSeconds, until: completeAt, status: 'done' }) + '\n');
+      return require('./cp4-agent.cjs');
+    }
+    const blockedOn = until >= 2000 && until < 5000 ? kind : undefined;
+    const result = kind === 'slow-read' ? { status: 'unproven', reason: 'unread' }
+      : { status: 'timed_out', stage: 'turn_running', ...(blockedOn && { blockedOn }) };
+    fs.appendFileSync(trace, JSON.stringify({ seconds: timeoutSeconds, until, ...result }) + '\n');
+    fs.writeFileSync(file('hold-wait'), '');
+    console.log(JSON.stringify({ ok: true, _meta: { runtimeId: 'cp4-local-runtime' },
+      result: { requestId, orcaSessionId, ...result } }));
+    process.exitCode = kind === 'slow-read' ? 1 : 2;
+    return;
+  }
   if (verb === 'send' && fs.existsSync(file('inject-refusal'))) {
     const { session } = JSON.parse(fs.readFileSync(file('scenario.json'), 'utf8'));
     fs.appendFileSync(file('calls.jsonl'), JSON.stringify({ verb, session, prompt, refused: true }) + '\n');

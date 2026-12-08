@@ -39,7 +39,7 @@ interface MessageLookup {
 export interface Audit {
   op: string; id?: string; rid?: string; api?: string; emoji?: string; operator?: Operator;
   persisted?: boolean; request?: Reply; page?: string; next?: string; resultIds?: string[];
-  prompt?: string; requestId?: string; reason?: string;
+  prompt?: string; requestId?: string; reason?: string; timeoutSeconds?: number;
 }
 export function readLines<T>(path: string): T[] {
   return existsSync(path) ? readFileSync(path, 'utf8').trimEnd().split('\n').filter(Boolean).map(s => JSON.parse(s)) : [];
