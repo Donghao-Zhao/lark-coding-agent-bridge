@@ -59,15 +59,52 @@ function hasShellCredentialFlag(text: string, curl = false) {
 }
 
 export const ORCA_TRACE_TEXT_LIMIT = 32_768;
+const redacted = '[REDACTED]';
+const maxRedactionDepth = 12;
+const sensitiveField = (key: string) => sensitive.test(key) || /^(?:env|environment|headers)$/iu.test(key);
+type KnownValues = { values: Set<string>; characters: number; incomplete?: true };
+type RedactionContext = { curl?: boolean; known?: KnownValues; echoes?: RegExp };
 
-export function redactOrcaTraceText(text: string, curl = false): string {
+function rememberSensitiveValues(known: KnownValues | undefined, value: unknown, depth: number): void {
+  if (!known || known.incomplete) return;
+  if (depth > maxRedactionDepth) { known.incomplete = true; return; }
+  if (Array.isArray(value) || isRecord(value)) {
+    for (const entry of Object.values(value)) rememberSensitiveValues(known, entry, depth + 1);
+    return;
+  }
+  if (typeof value !== 'string' && typeof value !== 'number') return;
+  const text = String(value);
+  if (!text.trim()) return;
+  for (const literal of [text, withoutControls(text).trim(), JSON.stringify(text).slice(1, -1)]) {
+    if (!literal || known.values.has(literal)) continue;
+    if (known.values.size >= 128 || known.characters + literal.length > ORCA_TRACE_TEXT_LIMIT) {
+      known.incomplete = true;
+      return;
+    }
+    known.values.add(literal);
+    known.characters += literal.length;
+  }
+}
+
+function echoPattern(known: KnownValues): RegExp | undefined {
+  if (!known.values.size || known.incomplete) return;
+  const literals = [...known.values].sort((a, b) => b.length - a.length);
+  return new RegExp(literals.map(literal => literal.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')).join('|'), 'gu');
+}
+
+function maskEchoes(text: string, echoes?: RegExp) {
+  return echoes ? text.replace(echoes, redacted) : text;
+}
+
+export function redactOrcaTraceText(text: string, curl = false, echoes?: RegExp): string {
   const visible = withoutControls(text);
   // Free-form shell text can combine quoting, attached values and expansion.
   // Keep the provenance and tool status while withholding the sensitive text.
   if (hasShellCredentialFlag(visible, curl)) return '[REDACTED]';
-  return redactDiagnosticText(visible.replace(privateKey, '[REDACTED]').replace(headerValue, '$1[REDACTED]')
+  const labelled = visible.replace(privateKey, '[REDACTED]').replace(headerValue, '$1[REDACTED]')
     .replace(sensitiveValue, '$1[REDACTED]').replace(credentialFormat, '[REDACTED]')
-    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+:[^\s/@]+@/giu, '$1[REDACTED]@'));
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+:[^\s/@]+@/giu, '$1[REDACTED]@');
+  return redactDiagnosticText(maskEchoes(labelled, echoes));
 }
 
 export function orcaToolInput(input: unknown): unknown {
@@ -78,29 +115,40 @@ export function orcaToolInput(input: unknown): unknown {
   return input;
 }
 
-function redactInput(input: unknown, depth = 0, curl = false): unknown {
-  if (depth > 12) return '[内容超出显示层级]';
+function redactInput(input: unknown, context: RedactionContext, depth = 0): unknown {
+  if (depth > maxRedactionDepth) return '[内容超出显示层级]';
   if (typeof input === 'string') {
     const parsed = orcaToolInput(input);
-    return parsed === input ? redactOrcaTraceText(input, curl) : redactInput(parsed, depth + 1, curl);
+    return parsed === input ? redactOrcaTraceText(input, context.curl, context.echoes) : redactInput(parsed, context, depth + 1);
   }
   if (Array.isArray(input)) {
-    const curlOptions = curl || hasCurlArgv(input);
+    const curl = context.curl || hasCurlArgv(input);
+    const next = { ...context, curl };
     let redactNext = false;
     return input.map(value => {
-      const option = typeof value === 'string' ? credentialOption(value, curlOptions) : undefined;
+      const option = typeof value === 'string' ? credentialOption(value, curl) : undefined;
       if (option) {
         redactNext = !option.attached;
-        if (option.prefix === undefined) return '[REDACTED]';
-        return option.attached ? `${option.prefix}[REDACTED]` : option.prefix;
+        if (option.prefix === undefined) return redacted;
+        const prefix = maskEchoes(option.prefix, context.echoes);
+        return option.attached ? prefix + redacted : prefix;
       }
-      if (redactNext) { redactNext = false; return '[REDACTED]'; }
-      return redactInput(value, depth + 1, curlOptions);
+      if (redactNext) { redactNext = false; return redacted; }
+      return redactInput(value, next, depth + 1);
     });
   }
+  if (typeof input === 'number') {
+    const text = String(input);
+    const masked = maskEchoes(text, context.echoes);
+    return masked === text ? input : masked;
+  }
   if (!isRecord(input)) return input;
-  return Object.fromEntries(Object.entries(input).map(([key, value]) => [redactOrcaTraceText(key),
-    sensitive.test(key) || /^(?:env|environment|headers)$/iu.test(key) ? '[REDACTED]' : redactInput(value, depth + 1, curl)]));
+  return Object.fromEntries(Object.entries(input).map(([key, value]) => {
+    const visibleKey = redactOrcaTraceText(key, false, context.echoes);
+    if (!sensitiveField(key)) return [visibleKey, redactInput(value, context, depth + 1)];
+    rememberSensitiveValues(context.known, value, depth + 1);
+    return [visibleKey, redacted];
+  }));
 }
 
 // Keep the 1.4.298 command names and its classified Codex shell rows. MCP and
@@ -109,21 +157,48 @@ const commands = new Set(['bash', 'shell', 'powershell', 'terminal', 'execute', 
   'run_shell_command', 'shell_command', 'exec_command', 'run_terminal_cmd', 'run_terminal_command', 'exec', 'local_shell']);
 const classified = new Set(['read', 'search', 'list']);
 
-function visibleText(value: unknown, curl = false): string | undefined {
+function visibleText(value: unknown, context: RedactionContext = {}): string | undefined {
   if (value === undefined || value === null) return;
-  return typeof value === 'string' ? redactOrcaTraceText(value, curl) : JSON.stringify(redactInput(value, 0, curl), null, 2);
+  return typeof value === 'string' ? redactOrcaTraceText(value, context.curl, context.echoes) :
+    JSON.stringify(redactInput(value, context), null, 2);
 }
 
-function hasCredentialArguments(input: unknown, curl: boolean) {
-  // Top-level argument vectors describe the command. Other nested parameter
-  // values are sanitized as metadata without hiding an unrelated tool result.
-  const fields = isRecord(input) ? [input.argv, input.args, input.arguments] : [input];
+const sensitiveSourceValue = /\.(?:env|netrc|npmrc)\b|\bid_(?:rsa|ed25519)\b|\$\{?\w*(?:SECRET|TOKEN|PASSWORD|API_KEY)\w*\}?/iu;
+const printenvWord = /(?:^|[\s"'`;&|(<])(?:[^\s"'`;&|()<>]+[/\\])?printenv(?:\.exe)?(?=$|[\s"'`;&|()<>])/iu;
+const standaloneEnvWord = /(?:^|[\s"'`;&|(<])(?:[^\s"'`;&|()<>]+[/\\])?(?:env|set)(?:\.exe)?["'`]?[ \t]*(?=$|[\r\n;&|)>])/iu;
+
+function hasSensitiveShellSource(text: string, curl: boolean) {
+  const command = withoutControls(text).replace(/\\\r?\n/gu, '');
+  return sensitiveSourceValue.test(command) || printenvWord.test(command) || standaloneEnvWord.test(command) ||
+    hasShellCredentialFlag(command, curl);
+}
+
+function hasSensitiveArgv(args: unknown[], curl: boolean) {
+  const curlOptions = curl || hasCurlArgv(args);
+  const programName = (value: unknown) => typeof value === 'string' ?
+    withoutControls(value).split(/[/\\]/u).at(-1)?.toLowerCase().replace(/\.exe$/u, '') : undefined;
+  const executable = programName(args[0]);
+  if (executable === 'printenv' || args.length === 1 && (executable === 'env' || executable === 'set')) return true;
+  if (executable && /^(?:env|sudo|command|exec|time|nohup)$/u.test(executable) &&
+      args.slice(1).some(value => programName(value) === 'printenv')) return true;
+  return args.some(value => {
+    if (typeof value !== 'string') return false;
+    const argument = withoutControls(value);
+    return sensitiveSourceValue.test(argument) || /\s/u.test(argument.trim()) && hasSensitiveShellSource(argument, curlOptions) ||
+      credentialOption(argument, curlOptions) !== undefined || hasShellCredentialFlag(argument, curlOptions);
+  });
+}
+
+function hasSensitiveExecutionSource(input: unknown, command: string | undefined, curl: boolean, shellParameters: boolean) {
+  const sourceCommands = isRecord(input) ? [input.command, input.cmd] : [command];
+  if (sourceCommands.some(value => typeof value === 'string' && hasSensitiveShellSource(value, curl))) return true;
+  // A vector describes executable input. Other structured tool parameters
+  // are data unless a command or command tool supplies the shell context.
+  const fields = isRecord(input) ? [input.argv, input.args, input.arguments] : Array.isArray(input) ? [input] : [];
   return fields.some(field => {
-    const args = orcaToolInput(field);
-    if (!Array.isArray(args)) return typeof args === 'string' && hasShellCredentialFlag(args, curl);
-    const curlOptions = curl || hasCurlArgv(args);
-    return args.some(value => typeof value === 'string' &&
-      (credentialOption(value, curlOptions) !== undefined || hasShellCredentialFlag(value, curlOptions)));
+    const argv = orcaToolInput(field);
+    return Array.isArray(argv) ? hasSensitiveArgv(argv, curl) :
+      shellParameters && typeof argv === 'string' && hasSensitiveShellSource(argv, curl);
   });
 }
 
@@ -135,11 +210,13 @@ export function orcaTraceTool(body: Record<string, unknown>, shortened: boolean)
   const category = body.mcpIdentity !== undefined || name.startsWith('mcp__') || name === 'monitor' ? 'tool' :
     commands.has(name) || classified.has(name) && command ? 'command' : 'tool';
   const curl = !!command && hasCurlWord(withoutControls(command));
-  const visibleInput = visibleText(input, curl);
-  const output = isRecord(body.output) && typeof body.output.head === 'string' ? body.output : undefined;
-  const secretSource = /(?:^|[|;&]\s*|\s)(?:printenv|env\s*$|set\s*$)|\.(?:env|netrc|npmrc)\b|\bid_(?:rsa|ed25519)\b|\$\{?\w*(?:SECRET|TOKEN|PASSWORD|API_KEY)\w*\}?/iu;
-  const outputText = output && (secretSource.test(command ?? '') || hasShellCredentialFlag(command ?? '', curl) || hasCredentialArguments(input, curl))
-    ? '[REDACTED]' : output && visibleText(orcaToolInput(output.head));
+  const known: KnownValues = { values: new Set(), characters: 0 };
+  const visibleInput = visibleText(input, { curl, known });
+  const output = isRecord(body.output) && typeof body.output.head === 'string' ?
+    { head: body.output.head, truncated: body.output.truncated } : undefined;
+  const echoes = echoPattern(known);
+  const outputText = output && (known.incomplete || hasSensitiveExecutionSource(input, command, curl, !!command || category === 'command'))
+    ? redacted : output && visibleText(orcaToolInput(output.head), { echoes });
   const clipped = (value?: string) => value === undefined ? undefined : Array.from(value).length > ORCA_TRACE_TEXT_LIMIT;
   const cap = (value: string) => Array.from(value).slice(0, ORCA_TRACE_TEXT_LIMIT).join('');
   const visibleCommand = command && redactOrcaTraceText(command);

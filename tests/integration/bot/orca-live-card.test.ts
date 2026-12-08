@@ -360,6 +360,10 @@ function executionHistory(a: OrcaAccepted, markerId: string, ended: boolean, lon
       output: 'ARGV-COOKIE-SECRET' }],
     [5, { input: { command: 'curl --proxy-cert=fixture.p12:SHELL-CERT-SECRET https://fixture.invalid', description: 'public detail '.repeat(20) },
       output: 'SHELL-CERT-SECRET' }],
+    [6, { input: { args: ['/usr/bin/printenv', 'DEMO_API_KEY'], description: 'public detail '.repeat(20) },
+      output: 'SOURCE-ARGV-SECRET' }],
+    [9, { input: { api_key: 'MCP-ECHO-SECRET', description: 'public detail '.repeat(20) },
+      output: JSON.stringify({ content: 'Public synthetic fetch_doc body. This line echoed MCP-ECHO-SECRET.' }) }],
   ] : []);
   const call = (index: number, sequence: number, sequenceIndex = 0, expand = false) => ({
     itemId: `private-row-${index}`, sequence, sequenceIndex, revision: ended ? 3 : 1,
@@ -436,7 +440,7 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   expect(h.calls.filter(method => method === 'agentSession.item')).toHaveLength(1);
   expect((await row(id))?.dmLiveCard?.completedTrace?.rows).toHaveLength(11);
   expect((await row(id))?.dmLiveCard?.completedTrace?.rows[1]).toMatchObject({ output: finalSource.output });
-  expect(await readFile(ledger.filePath, 'utf8')).not.toMatch(/INPUT-SECRET|OUTPUT-SECRET|(?:ARGV|SHELL)-.*SECRET|private-(row|call)/u);
+  expect(await readFile(ledger.filePath, 'utf8')).not.toMatch(/INPUT-SECRET|OUTPUT-SECRET|(?:ARGV|SHELL|SOURCE|MCP)-.*SECRET|private-(row|call)/u);
   await h.click(replyId, chatId, owner, originalButton);
   expect(executionElements(id).find(e => e.element_id === originalDetailId)?.expanded).toBe(true);
   expect(fake.content(id)).not.toMatch(/INPUT-SECRET|OUTPUT-SECRET|(?:ARGV|SHELL)-.*SECRET/u);
@@ -444,6 +448,11 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   await h.click(replyId, chatId, owner, firstNext);
   expect(fake.content(id)).toContain('工具 · feishu-cn/fetch_doc');
   expect(fake.content(id)).not.toContain('PUBLIC-LONG-OUTPUT');
+  const document = (await row(id))!.dmLiveCard!.completedTrace!.rows.find(item => 'tool' in item && item.tool === 'feishu-cn/fetch_doc')!;
+  const documentPanel = executionElements(id).find(element => element.element_id === `call_${document.id}`)!;
+  await h.click(replyId, chatId, owner, documentPanel.elements!.find(element => element.tag === 'button')!.behaviors![0]!.value);
+  expect(fake.content(id)).toContain('Public synthetic fetch_doc body. This line echoed [REDACTED].');
+  expect(fake.content(id)).not.toContain('MCP-ECHO-SECRET');
   await h.click(replyId, chatId, owner, actionValue(id, '上一页记录')!);
   const shown = (await row(id))!.dmLiveCard!.viewSequence;
   await h.act({ messageId: replyId, chatId, operator: { openId: owner }, action: { tag: 'button', value: firstNext },
@@ -461,7 +470,7 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   await h.click(replyId, chatId, owner, detailAfter);
   expect(fake.content(id)).toContain('PUBLIC-LONG-OUTPUT');
   const redactedCalls = (await row(id))!.dmLiveCard!.completedTrace!.rows.filter(item => 'tool' in item && item.output === '[REDACTED]');
-  expect(redactedCalls).toHaveLength(4);
+  expect(redactedCalls).toHaveLength(5);
   for (const call of redactedCalls) {
     const selector = `call_${call.id}`;
     const panel = executionElements(id).find(element => element.element_id === selector)!;
@@ -469,7 +478,7 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
     expect(executionElements(id).find(element => element.element_id === selector)?.expanded).toBe(true);
     expect(fake.content(id)).not.toMatch(/(?:ARGV|SHELL)-.*SECRET/u);
   }
-  expect(fake.updates.every(update => !/(?:ARGV|SHELL)-.*SECRET/u.test(update.content))).toBe(true);
+  expect(fake.updates.every(update => !/(?:ARGV|SHELL|SOURCE|MCP)-.*SECRET/u.test(update.content))).toBe(true);
   expect(Buffer.byteLength(fake.content(id)!)).toBeLessThan(30_000);
   expect(executionElements(id).find(e => e.element_id === 'final_answer')?.text?.content).toBe(answer);
   expect(fake.mounted.get(id)).toHaveLength(1);

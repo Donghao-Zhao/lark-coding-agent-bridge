@@ -78,6 +78,7 @@ it.each([
 it.each([
   ['curl', '--proxy-cert-type', 'P12', 'https://fixture.invalid'],
   ['git', 'checkout', '-b', 'public-branch'],
+  ['/usr/bin/env', '/bin/echo', 'public sample'],
 ])('keeps public configuration arguments readable', (...argv) => {
   const command = argv.join(' ');
   const shell = orcaTraceTool({ name: 'shell', state: 'completed', input: { command }, output: { head: 'public result' } }, false);
@@ -87,3 +88,61 @@ it.each([
   expect(JSON.parse(structured.input!).argv).toEqual(argv);
   expect(structured.output).toBe('public result');
 });
+
+it.each([
+  { command: 'printenv DEMO_API_KEY' },
+  { command: '/usr/bin/printenv DEMO_API_KEY' },
+  { cmd: '"/usr/bin/printenv" DEMO_API_KEY' },
+  '/usr/bin/printenv DEMO_API_KEY',
+  { argv: ['/usr/bin/printenv', 'DEMO_API_KEY'] },
+  { argv: ['/bin/cat', '/fixture/.netrc'] },
+  { args: ['/bin/cat', '/fixture/.netrc'] },
+  { arguments: '["/usr/bin/printenv", "DEMO_API_KEY"]' },
+  { command: '/bin/echo public sample', cmd: '/bin/cat /fixture/.netrc' },
+  { argv: ['/usr/bin/env'] },
+  { argv: ['/usr/bin/env', '/usr/bin/printenv', 'DEMO_API_KEY'] },
+])('withholds outputs of known credential sources across execution representations', input => {
+  const trace = orcaTraceTool({ name: 'shell', state: 'completed', input, output: { head: canary } }, false);
+  expect(trace.output).toBe('[REDACTED]');
+  expect(JSON.stringify(trace)).not.toContain(canary);
+});
+
+it.each(['plain', 'json', 'unicode-escaped JSON'] as const)('masks a known structured credential echoed in %s output', format => {
+  const value = 'EXAMPLE-LOCAL-109-KEY"\\edge';
+  const published = 'public before ' + value + ' public after';
+  const wire = format === 'plain' ? published : JSON.stringify({ content: published, other: 'public detail' });
+  const raw = format === 'unicode-escaped JSON' ? wire.replace('EXAMPLE', '\\u0045XAMPLE') : wire;
+  const trace = orcaTraceTool({ name: 'mcp__fixture__read', state: 'completed', input: { params: { api_key: value } },
+    output: { head: raw } }, false);
+  expect(trace.input).not.toContain('EXAMPLE-LOCAL-109-KEY');
+  expect(trace.output).not.toContain('EXAMPLE-LOCAL-109-KEY');
+  const visible = 'public before [REDACTED] public after';
+  if (format === 'plain') expect(trace.output).toBe(visible);
+  else expect(JSON.parse(trace.output!)).toEqual({ content: visible, other: 'public detail' });
+});
+
+it('retains a public fetch_doc body and only masks the known identifier when it is echoed', () => {
+  const content = 'Public synthetic document about /usr/bin/printenv and .netrc examples. ' + canary;
+  const trace = orcaTraceTool({ name: 'feishu-cn/fetch_doc', mcpIdentity: { tool: 'fetch_doc' }, state: 'completed',
+    input: { arguments: { doc_id: canary, query: 'examples about .netrc' } }, output: { head: JSON.stringify({ content }) } }, false);
+  expect(trace.category).toBe('tool');
+  expect(JSON.parse(trace.output!)).toEqual({ content: content.replace(canary, '[REDACTED]') });
+});
+
+it('continues displaying public output when program names or options are plain data', () => {
+  const cases = [
+    { name: 'shell', input: { argv: ['/bin/echo', '/usr/bin/printenv'] } },
+    { name: 'feishu-cn/fetch_doc', input: { arguments: 'A document about curl --proxy-user and .netrc.' } },
+  ];
+  for (const call of cases) {
+    const trace = orcaTraceTool({ ...call, state: 'completed', output: { head: 'public result' } }, false);
+    expect(trace.output).toBe('public result');
+  }
+});
+
+it.each(['api_key=LABELLED-SECRET public result', '{"api_key":"LABELLED-SECRET", "content":"public result"}'])(
+  'keeps other credential labels effective when they contain a known value', head => {
+    const trace = orcaTraceTool({ name: 'mcp__fixture__read', state: 'completed', input: { password: 'key' }, output: { head } }, false);
+    expect(trace.output).not.toContain('LABELLED-SECRET');
+    expect(trace.output).toContain('public result');
+  });
