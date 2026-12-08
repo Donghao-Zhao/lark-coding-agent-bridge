@@ -59,7 +59,7 @@ class CardKit {
   readonly mounted = new Map<string, Array<{ cardId: string; replyId: string }>>();
   readonly creates: string[] = [];
   readonly mounts: Reply[] = [];
-  readonly updates: Array<{ cardId: string; text: string; sequence: number; uuid: string }> = [];
+  readonly updates: Array<{ cardId: string; text: string; content: string; sequence: number; uuid: string }> = [];
   readonly stale: number[] = [];
   readonly lostMount = new Set<string>();
   readonly mountReceipt = new Map<string, Promise<void>>();
@@ -105,7 +105,7 @@ class CardKit {
     const { card, sequence, uuid } = req.data;
     expect(card.type).toBe('card_json');
     const text = textOf(card.data);
-    this.updates.push({ cardId, text, sequence, uuid });
+    this.updates.push({ cardId, text, content: card.data, sequence, uuid });
     const sourceId = [...this.mounted].find(([, mounts]) => mounts.some(m => m.cardId === cardId))?.[0];
     const record = sourceId ? await row(sourceId) : undefined;
     const saved = record?.dmLiveCard?.update;
@@ -359,7 +359,10 @@ function executionHistory(a: OrcaAccepted, markerId: string, ended: boolean, lon
       state: ended ? 'completed' : 'running',
       input: { command: commands[index], description: 'synthetic flag '.repeat(index === 0 ? 50 : 1),
         nested: { clientSecret: 'INPUT-SECRET', boundary: '<at id="all">sample</at>',
-          argv: ['sample-tool', '--token', 'ARGV-SECRET', '-H', 'ARGV-HEADER-SECRET', '--api-key=ARGV-EQUALS-SECRET'] } },
+          argv: ['sample-tool', '--token', 'ARGV-SECRET', '-H', 'ARGV-HEADER-SECRET', '--api-key=ARGV-EQUALS-SECRET',
+            '--oauth2-bearer', 'ARGV-OAUTH-SECRET'],
+          shellArgs: ['curl -ufixture:SHELL-USER-SECRET https://fixture.invalid',
+            'curl --proxy-user fixture:SHELL-PROXY-SECRET https://fixture.invalid'] } },
       ...(ended && { durationMs: index === 0 ? 1_200 : 10,
         output: { head: long && index === 1 ? expand ? output : output.slice(0, 16_384) : 'token=OUTPUT-SECRET\nsynthetic output',
           truncated: long && index === 1 && !expand } }) },
@@ -422,10 +425,10 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   expect(h.calls.filter(method => method === 'agentSession.item')).toHaveLength(1);
   expect((await row(id))?.dmLiveCard?.completedTrace?.rows).toHaveLength(11);
   expect((await row(id))?.dmLiveCard?.completedTrace?.rows[1]).toMatchObject({ output: finalSource.output });
-  expect(await readFile(ledger.filePath, 'utf8')).not.toMatch(/INPUT-SECRET|OUTPUT-SECRET|ARGV-.*SECRET|private-(row|call)/u);
+  expect(await readFile(ledger.filePath, 'utf8')).not.toMatch(/INPUT-SECRET|OUTPUT-SECRET|(?:ARGV|SHELL)-.*SECRET|private-(row|call)/u);
   await h.click(replyId, chatId, owner, originalButton);
   expect(executionElements(id).find(e => e.element_id === originalDetailId)?.expanded).toBe(true);
-  expect(fake.content(id)).not.toMatch(/INPUT-SECRET|OUTPUT-SECRET|ARGV-.*SECRET/u);
+  expect(fake.content(id)).not.toMatch(/INPUT-SECRET|OUTPUT-SECRET|(?:ARGV|SHELL)-.*SECRET/u);
   const firstNext = actionValue(id, '下一页记录')!;
   await h.click(replyId, chatId, owner, firstNext);
   expect(fake.content(id)).toContain('工具 · feishu-cn/fetch_doc');
@@ -446,12 +449,72 @@ it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer b
   expect(detailAfter).toBeDefined();
   await h.click(replyId, chatId, owner, detailAfter);
   expect(fake.content(id)).toContain('PUBLIC-LONG-OUTPUT');
+  expect(fake.updates.every(update => !/(?:ARGV|SHELL)-.*SECRET/u.test(update.content))).toBe(true);
   expect(Buffer.byteLength(fake.content(id)!)).toBeLessThan(30_000);
   expect(executionElements(id).find(e => e.element_id === 'final_answer')?.text?.content).toBe(answer);
   expect(fake.mounted.get(id)).toHaveLength(1);
   expect(sent()).toHaveLength(1);
   expect(h.errors).toEqual([]);
 }, 12_000);
+
+it.runIf(process.platform === 'darwin').each(['interaction rejection', 'unknown before apply', 'lost success receipt', 'twice unknown', 'revoked'] as const)(
+  'keeps pagination usable and ordered after %s on the same SDK callback path', async failure => {
+    const trial = await armTrial({ nativeTool: 'feishu-cn/fetch_doc', nativeDocId: 'TestingExistingDoc123456' }, 'long');
+    const id = 'om_execution_page_replay';
+    let ending = false;
+    let source!: ReturnType<typeof executionHistory>;
+    const h = await openThought(id, a => {
+      source = executionHistory(a, trial.id, ending, true);
+      return source.result;
+    }, undefined, undefined, trial.text, () => ({ item: source.expandedItem }));
+    ending = true;
+    await release('wait');
+    const final = await delivered(id);
+    await vi.waitFor(() => expect(fake.visible(id)).toContain('9 条命令 · 1 次工具'), poll);
+    const value = actionValue(id, '下一页记录')!;
+    const reply = final.dmLiveCard!.replyId!;
+    const chat = 'oc_dm_' + owner;
+    const before = fake.updates.length;
+    const firstEvent = 'ev_first_page';
+    if (failure === 'interaction rejection') {
+      fake.beforeUpdate = async () => {
+        fake.beforeUpdate = undefined;
+        throw Object.assign(new Error('synthetic interaction rejection'), { response: { data: { code: 200810 } } });
+      };
+    } else if (failure === 'lost success receipt') {
+      fake.afterUpdate = async () => { fake.afterUpdate = undefined; throw new Error('synthetic lost receipt'); };
+    } else {
+      fake.beforeUpdate = async () => {
+        if (failure !== 'twice unknown') fake.beforeUpdate = undefined;
+        throw new Error('synthetic request outcome unknown');
+      };
+    }
+    await h.click(reply, chat, owner, value, appId, firstEvent);
+    const first = fake.updates[before]!;
+    expect((await row(id))?.dmLiveCard?.viewWrite).toMatchObject({ sequence: first.sequence, uuid: first.uuid,
+      outcome: failure === 'interaction rejection' ? 'interaction_busy' : 'unknown' });
+    if (failure === 'interaction rejection') {
+      await vi.waitFor(() => expect(fake.updates).toHaveLength(before + 2), poll);
+      expect(fake.updates[before + 1]!.sequence).toBeGreaterThan(first.sequence);
+      expect(fake.updates[before + 1]!.uuid).not.toBe(first.uuid);
+    } else {
+      await h.click(reply, chat, owner, value, appId, firstEvent);
+      expect(fake.updates).toHaveLength(before + 1);
+      if (failure === 'revoked') h.controls.ownerRefreshState = 'failed';
+      await h.click(reply, chat, owner, value, appId, 'ev_second_page');
+      expect(fake.updates).toHaveLength(before + (failure === 'revoked' ? 1 : 2));
+      if (failure !== 'revoked') expect(fake.updates[before + 1]).toEqual(first);
+    }
+    if (failure !== 'twice unknown' && failure !== 'revoked') {
+      await vi.waitFor(() => expect(fake.content(id)).toContain('工具 · feishu-cn/fetch_doc'), poll);
+      expect(executionElements(id).find(e => e.element_id === 'final_answer')?.text?.content).toBe(final.verifiedAnswer?.text);
+    } else expect(fake.content(id)).not.toContain('工具 · feishu-cn/fetch_doc');
+    await h.click(reply, chat, owner, value, appId, 'ev_third_page');
+    expect(fake.updates).toHaveLength(before + (failure === 'revoked' ? 1 : 2));
+    expect(fake.mounted.get(id)).toHaveLength(1);
+    expect(sent()).toHaveLength(1);
+    expect(h.errors).toEqual([]);
+  }, 12_000);
 
 it.runIf(process.platform === 'darwin')('refuses a missing, revoked, or unverified execution grant without widening the request', async () => {
   const trial = await armTrial({ nativeTool: 'list_mcp_resources' }, 'execution');
@@ -550,6 +613,37 @@ it('binds an ordinary explicit /tools request to the original owner and keeps ne
   expect(sent()[1]?.prompt).toContain('Use no outer code fence or tools.');
   expect(sent()[1]?.prompt).not.toContain('owner explicitly enabled');
 }, 12_000);
+
+it.each(['matching', 'different nonce', 'duplicate prior nonce', 'changed adjacent baseline'] as const)(
+  'checks the exact /tools answer when a full post-read restores older history (%s)', async mode => {
+    const old = Array.from({ length: 60 }, (_, index) => ({ kind: 'message', role: 'assistant', text: `baseline-${index}` }));
+    await writeFile(marker('history.json'), JSON.stringify(old));
+    await hold('wait');
+    const h = await open(true, true, true, undefined, [owner]);
+    const id = 'om_execution_complete_window';
+    await h.inject(message(id, { sender: owner, text: '/tools read the synthetic fixture' }));
+    const receipt = await accepted(id);
+    expect(receipt.baseline).toEqual({ entries: old.slice(-50), limited: true });
+    const nonce = mode === 'different nonce' ? '99999999-9999-4999-8999-999999999999' : receipt.nonce;
+    if (mode === 'duplicate prior nonce') old[0]!.text = `[bridge-reply ${receipt.nonce}]`;
+    if (mode === 'changed adjacent baseline') old[59]!.text = 'changed adjacent baseline';
+    await writeFile(marker('history.json'), JSON.stringify([...old,
+      { kind: 'message', role: 'user', text: receipt.prompt }, { kind: 'tool', name: 'shell', state: 'completed' },
+      { kind: 'message', role: 'assistant', text: `[bridge-reply ${nonce}]\nACK-A\n[/bridge-reply ${nonce}]` },
+    ]));
+    await release('wait');
+    if (mode === 'matching') {
+      const result = await delivered(id);
+      expect(result.verifiedAnswer).toMatchObject({ requestId: receipt.requestId, text: 'ACK-A' });
+    } else {
+      await vi.waitFor(async () => expect((await row(id))?.terminalFailure?.reasonCode).toBe('answer_unverifiable'), poll);
+      expect((await row(id))?.verifiedAnswer).toBeUndefined();
+      expect((await row(id))?.sentReply).toBeUndefined();
+    }
+    const reads = readLines<{ verb: string; limit: number; entries: number }>(marker('calls.jsonl')).filter(call => call.verb === 'read');
+    expect(reads.map(({ entries, limit }) => [entries, limit])).toEqual([[60, 50], ...reads.slice(1).map(() => [63, 100])]);
+    expect(sent()).toHaveLength(1);
+  }, 12_000);
 
 it.runIf(process.platform === 'darwin').each(['other profile', 'unnamed ticket', 'unnamed running profile'] as const)(
   'does not bind a tool trial with %s on the same App, root, Home and PID', async mode => {

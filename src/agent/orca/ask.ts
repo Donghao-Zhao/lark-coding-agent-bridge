@@ -165,8 +165,10 @@ function completeMessage(entry: Entry | undefined, role: string): entry is Entry
 
 function verifiedAnswer(
   before: OrcaPrepared['baseline'], after: Awaited<ReturnType<typeof readChat>>,
-  prompt: string, start: string, end: string, trialText?: string, trialNative?: OrcaTrialNative, toolOptIn?: true,
+  prompt: string, nonce: string, trialText?: string, trialNative?: OrcaTrialNative, toolOptIn?: true,
 ) {
+  const start = '[bridge-reply ' + nonce + ']';
+  const end = '[/bridge-reply ' + nonce + ']';
   const toolRequest = !!trialNative || !!toolOptIn;
   const placements = toolRequest ? after.entries.flatMap((entry, index) => completeMessage(entry, 'user') && entry.text === prompt ? [index] : []) : [];
   const boundary = toolRequest && placements.length === 1 ? placements[0]! : before.entries.length;
@@ -181,10 +183,12 @@ function verifiedAnswer(
   const tools = interior.filter(entry => !approvals.includes(entry));
   // Both reads end at newest. With an omitted prefix, require the ENTIRE baseline to survive.
   // A new byte limit that evicts even one old entry fails closed.
+  const restoredPrefix = toolRequest && before.limited && !after.limited && older > 0;
   const shortenedTool = toolRequest && !before.limited && after.limited && tools.some(entry => entry.shortened === true);
-  if (toolRequest && (placements.length !== 1 || older < 0 || older > 0 && !before.limited ||
+  if (toolRequest && (placements.length !== 1 || older < 0 ||
+      older > 0 && (!before.limited || JSON.stringify(after.entries.slice(0, older)).includes(nonce)) ||
       tools.length > maxToolEntries || approvals.length > maxToolEntries) ||
-      !isDeepStrictEqual(before.entries, prefix) || before.limited !== after.limited && !shortenedTool ||
+      !isDeepStrictEqual(before.entries, prefix) || before.limited !== after.limited && !restoredPrefix && !shortenedTool ||
       suffix.length < 2 || !completeMessage(user, 'user') || user.text !== prompt ||
       !tools.every(entry => validCompletedTool(entry, toolRequest, !!toolOptIn)) || !completeMessage(assistant, 'assistant')) {
     throw new Error('Orca read window changed or lost the exact user and complete final answer.');
@@ -372,8 +376,8 @@ export async function askOrcaText(
     for (let attempt = 0; attempt < attempts; attempt++) {
       try {
         const after = await readChat(session, id, readLimit, remaining(deadline), signal, accepted.runtimeId);
-        answer = verifiedAnswer(accepted.baseline, after, accepted.prompt, '[bridge-reply ' + nonce + ']',
-          '[/bridge-reply ' + nonce + ']', checkpoint?.toolTrialId ? text : undefined, nativeTool, toolOptIn);
+        answer = verifiedAnswer(accepted.baseline, after, accepted.prompt, nonce,
+          checkpoint?.toolTrialId ? text : undefined, nativeTool, toolOptIn);
         verificationError = undefined;
         break;
       } catch (err) {

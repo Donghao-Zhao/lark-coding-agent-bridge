@@ -14,7 +14,7 @@ import { orcaCardToken, orcaCardViewProof, validOrcaCardTrace, type OrcaCardGest
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
 import { renderLiveCard, terminalLiveFrame, validLiveCardProgress, validLiveCardThoughts, type LiveCardFrame, type LiveCardIntent, type LiveCardPayload,
-  type OrcaLiveCardState } from './orca-live-card-frames';
+  type LiveCardViewWrite, type OrcaLiveCardState } from './orca-live-card-frames';
 import { renderOrcaFinalCard, type OrcaFinalCard } from './orca-reply';
 
 export type OrcaLedgerStatus =
@@ -140,6 +140,13 @@ export interface OrcaLedgerRecord {
 
 export const orcaRecordTrial = (r: OrcaLedgerRecord) => r.executionTrial ?? r.toolTrial;
 
+type LiveCardViewGesture = OrcaCardGesture & {
+  eventId: string;
+  render(record: OrcaLedgerRecord, sequence: number): string | undefined;
+  afterInteraction?: true;
+};
+type LiveCardViewOutcome = NonNullable<LiveCardViewWrite['outcome']> | 'confirmed' | 'refused';
+
 export type OrcaOutboundAttempt =
   | { kind: 'sent'; feishuMessageId: string }
   | { kind: 'proven_not_sent'; reasonCode: string }
@@ -209,7 +216,8 @@ export interface OrcaMessageLedger {
   findLiveCard(appId: string, replyId: string): Promise<OrcaLedgerRecord | undefined>;
   prepareLiveCard(key: string, select: SelectLiveCardFrame, replacesUnconfirmedSequence?: number): Promise<OrcaLedgerRecord>;
   reserveLiveCardView(key: string, select: (record: OrcaLedgerRecord) => boolean,
-    completedTrace?: OrcaCardTrace, gesture?: OrcaCardGesture): Promise<OrcaLedgerRecord | undefined>;
+    completedTrace?: OrcaCardTrace, gesture?: LiveCardViewGesture): Promise<OrcaLedgerRecord | undefined>;
+  recordLiveCardViewOutcome(key: string, write: LiveCardViewWrite, outcome: LiveCardViewOutcome): Promise<OrcaLedgerRecord>;
   startLiveCardCall<T>(key: string, start: (record: OrcaLedgerRecord) => { pending: Promise<T> } | undefined):
     Promise<{ pending: Promise<T> } | undefined>;
   recordLiveCardReceipt(key: string, receipt: LiveCardReceipt): Promise<OrcaLedgerRecord>;
@@ -447,13 +455,20 @@ function validLiveCard(r: OrcaLedgerRecord, live: OrcaLiveCardState): boolean {
     typeof p.content === 'string' && p.content === renderLiveCard(p.frame, text);
   if (!live || !hasOrcaDmSource(r.source) || !r.orcaSessionId || (!r.dmDisplay && r.typing) || r.stopCommand ||
       r.outboundCard || r.outboundClaim || r.outboundPreparedAt !== undefined) return false;
-  const { initial, cardId, replyId, update } = live;
+  const { initial, cardId, replyId, update, viewWrite } = live;
   const displaysProgress = r.accepted?.chat && update && ['running', 'verifying', 'answer'].includes(update.frame);
   if (!(optionalId(cardId) && optionalId(replyId)) || cardId && !initial || replyId && !cardId ||
       initial !== undefined && !valid(initial) ||
       live.viewSequence !== undefined && (!replyId || !integer(live.viewSequence) || live.viewSequence < 1) ||
       live.seenViews !== undefined && (!live.viewSequence || !Array.isArray(live.seenViews) || live.seenViews.length > 64 ||
-        new Set(live.seenViews).size !== live.seenViews.length || live.seenViews.some(proof => !/^[a-f0-9]{24}$/u.test(proof))) ||
+        new Set(live.seenViews).size !== live.seenViews.length || live.seenViews.some(proof => typeof proof !== 'string' || !/^[a-f0-9]{24}$/u.test(proof))) ||
+      viewWrite !== undefined && (!object(viewWrite) || viewWrite.sequence !== live.viewSequence ||
+        !Object.keys(viewWrite).every(key => ['sequence', 'uuid', 'payloadSha256', 'proof', 'eventSha256', 'retried', 'outcome'].includes(key)) ||
+        !uuid(viewWrite.uuid) || viewWrite.uuid === r.dispatchToken || viewWrite.uuid === initial?.uuid || viewWrite.uuid === update?.uuid ||
+        typeof viewWrite.payloadSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(viewWrite.payloadSha256) ||
+        typeof viewWrite.eventSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(viewWrite.eventSha256) ||
+        !live.seenViews?.includes(viewWrite.proof) || viewWrite.retried !== undefined && viewWrite.retried !== true ||
+        viewWrite.outcome !== undefined && (viewWrite.retried || !['interaction_busy', 'unknown'].includes(viewWrite.outcome))) ||
       live.completedTrace !== undefined && (!r.sentReply || !r.accepted?.chat || !live.viewSequence ||
         !validOrcaCardTrace(live.completedTrace) || live.completedTrace.rows.some(row => row.state === 'running')) ||
       update !== undefined && (!replyId || !initial || terminalLiveFrame(initial.frame) ||
@@ -1132,7 +1147,7 @@ export function createOrcaMessageLedger(options: {
       // Keep the V5 base content readable by the prior build. Thought labels
       // are rendered from this bounded extension only when invoking CardKit.
       return { ...r, dmLiveCard: live.replyId
-        ? { ...live, update: { ...payload, ...(thoughts && { thoughts }), ...(progress && { progress }),
+        ? { ...live, viewWrite: undefined, update: { ...payload, ...(thoughts && { thoughts }), ...(progress && { progress }),
           ...(execution && { execution }), ...(trace && { trace }), sequence: Math.max(live.update?.sequence ?? 0, live.viewSequence ?? 0) + 1 } }
         : { ...live, initial: payload } };
     }),
@@ -1142,10 +1157,42 @@ export function createOrcaMessageLedger(options: {
       if (!live?.replyId || r.stopRequestedBy || live.update && !live.update.applied || !select(r) ||
           completedTrace && (!r.sentReply || equal(completedTrace, live.completedTrace ?? live.update?.trace))) return;
       const sequence = Math.max(live.update?.sequence ?? 0, live.viewSequence ?? 0);
-      if (gesture && (gesture.version > sequence || sequence - gesture.version > 64 ||
-          gesture.proof !== orcaCardViewProof(r.dispatchToken, gesture.view, gesture.version) || live.seenViews?.includes(gesture.proof))) return;
-      return { ...r, dmLiveCard: { ...live, viewSequence: sequence + 1, ...(completedTrace && { completedTrace }),
-        ...(gesture && { seenViews: [...(live.seenViews ?? []).slice(-63), gesture.proof] }) } };
+      if (!gesture) return { ...r, dmLiveCard: { ...live, viewWrite: undefined, viewSequence: sequence + 1,
+        ...(completedTrace && { completedTrace }) } };
+      if (gesture.version > sequence || sequence - gesture.version > 64 ||
+          gesture.proof !== orcaCardViewProof(r.dispatchToken, gesture.view, gesture.version) ||
+          !/^[A-Za-z0-9_-]{1,128}$/u.test(gesture.eventId)) return;
+      const eventSha256 = hash(gesture.eventId);
+      if (live.seenViews?.includes(gesture.proof)) {
+        const write = live.viewWrite;
+        if (!write?.outcome || write.retried || write.proof !== gesture.proof || write.sequence !== sequence ||
+            (gesture.afterInteraction ? write.outcome !== 'interaction_busy' || write.eventSha256 !== eventSha256 :
+              write.eventSha256 === eventSha256)) return;
+        const content = gesture.render(r, sequence);
+        if (!content || hash(content) !== write.payloadSha256) return;
+        // An unknown receipt can only replay the exact idempotent request.
+        // CardKit's interaction rejection proves the earlier write did not apply.
+        const { outcome, ...attempt } = write;
+        if (outcome === 'unknown') {
+          return { ...r, dmLiveCard: { ...live, viewWrite: { ...attempt, retried: true } } };
+        }
+        const replacement = gesture.render(r, sequence + 1);
+        if (!replacement) return;
+        return { ...r, dmLiveCard: { ...live, viewSequence: sequence + 1, viewWrite: { ...attempt, sequence: sequence + 1,
+          uuid: randomUUID(), payloadSha256: hash(replacement), retried: true } } };
+      }
+      if (gesture.afterInteraction) return;
+      const content = gesture.render(r, sequence + 1);
+      if (!content) return;
+      const viewWrite = { sequence: sequence + 1, uuid: randomUUID(), proof: gesture.proof, eventSha256, payloadSha256: hash(content) };
+      return { ...r, dmLiveCard: { ...live, viewSequence: viewWrite.sequence, viewWrite,
+        seenViews: [...(live.seenViews ?? []).slice(-63), gesture.proof] } };
+    }),
+    recordLiveCardViewOutcome: (key, write, outcome) => update(key, r => {
+      const current = r.dmLiveCard?.viewWrite;
+      if (!current || current.uuid !== write.uuid || current.sequence !== write.sequence || current.retried !== write.retried || current.outcome) return r;
+      const viewWrite = !current.retried && (outcome === 'interaction_busy' || outcome === 'unknown') ? { ...current, outcome } : undefined;
+      return { ...r, dmLiveCard: { ...r.dmLiveCard, viewWrite } };
     }),
     startLiveCardCall: (key, start) => safe(() => withSnapshotLock(filePath, async () => {
       const record = needed(await get(key));

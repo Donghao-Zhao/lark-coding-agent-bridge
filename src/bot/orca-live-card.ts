@@ -1,9 +1,10 @@
 import type { LarkChannel } from '@larksuite/channel';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { OrcaAccepted, OrcaWaitDisplay } from '../agent/orca/checkpoint';
+import { isRecord } from '../agent/orca/prepared';
 import { canReadOrcaThought, followsOrcaProgress, safeOrcaToolName, type OrcaProgressDisplay, type OrcaProgressItem,
   type OrcaThoughtSample, type OrcaThoughtSnapshot }
   from '../agent/orca/thought-history';
@@ -20,6 +21,17 @@ export interface OrcaCardTransport {
   retryMount?: true;
   /** Requires evidence that an older sequence cannot overwrite a newer one. */
   orderedUpdates?: true;
+  /** CardKit documents that the same UUID can apply a batch only once. */
+  replayView?: true;
+}
+
+type ViewResult = 'confirmed' | 'interaction_busy' | 'refused' | 'unknown';
+class CardUpdateFailure extends Error {
+  constructor(readonly outcome: Exclude<ViewResult, 'confirmed'>) { super('orca-card-unconfirmed'); }
+}
+const cardRejections = new Set([10002, 200220, 200740, 200750, 200770, 200860, 300301, 300302, 300303, 300305, 300307, 300311, 300317]);
+function cardUpdateFailure(code: unknown) {
+  return new CardUpdateFailure(code === 200810 ? 'interaction_busy' : typeof code === 'number' && cardRejections.has(code) ? 'refused' : 'unknown');
 }
 
 export function orcaCardTransport(channel: LarkChannel): OrcaCardTransport {
@@ -30,6 +42,7 @@ export function orcaCardTransport(channel: LarkChannel): OrcaCardTransport {
   };
   return {
     orderedUpdates: true, // Feishu rejected a lower sequence with a fresh UUID (300317).
+    replayView: true,
     async create(content) {
       const result = await client.cardkit.v1.card.create({ data: { type: 'card_json', data: content } });
       return confirmedId(result.code, result.data?.card_id);
@@ -48,8 +61,11 @@ export function orcaCardTransport(channel: LarkChannel): OrcaCardTransport {
     async update(cardId, content, sequence, uuid) {
       const result = await client.cardkit.v1.card.update({ path: { card_id: cardId }, data: {
         card: { type: 'card_json', data: content }, sequence, uuid,
-      } });
-      if (result.code !== 0) throw new Error('orca-card-unconfirmed');
+      } }).catch((error: unknown) => {
+        const response = isRecord(error) && isRecord(error.response) ? error.response : undefined;
+        throw cardUpdateFailure(isRecord(response?.data) ? response.data.code : undefined);
+      });
+      if (result.code !== 0) throw cardUpdateFailure(result.code);
     },
   };
 }
@@ -333,26 +349,45 @@ export class OrcaLiveCards {
   }
 
   async showView(record: OrcaLedgerRecord, view: OrcaCardView, current: (record: OrcaLedgerRecord) => boolean,
-    completedTrace?: OrcaCardTrace, gesture?: OrcaCardGesture) {
+    completedTrace?: OrcaCardTrace, gesture?: OrcaCardGesture & { eventId: string }, afterInteraction?: true): Promise<boolean> {
     const epoch = this.connectionEpoch;
     const eligible = (r: OrcaLedgerRecord) => epoch === this.connectionEpoch && this.canPublish(r) &&
       this.executionEligible?.(r) === true && current(r) && !r.stopRequestedBy;
-    const render = (r: OrcaLedgerRecord) => {
+    const render = (r: OrcaLedgerRecord, sequence: number) => {
       const live = r.dmLiveCard;
       const update = live?.update;
       if (!live?.cardId || update && (!update.applied || !update.execution) || !live.initial) return;
       return renderOrcaExecutionCard(update?.frame ?? live.initial.frame, r.verifiedAnswer?.text, completedTrace ?? live.completedTrace ?? update?.trace,
-        orcaCardToken(r.dispatchToken, r.appId, r.sourceMessageId), view, Math.max(live.viewSequence ?? 0, update?.sequence ?? 0), r.dispatchToken);
+        orcaCardToken(r.dispatchToken, r.appId, r.sourceMessageId), view, sequence, r.dispatchToken);
     };
-    const reserved = await this.ledger.reserveLiveCardView(record.key, r => eligible(r) && !!render(r), completedTrace, gesture);
+    const reserved = await this.ledger.reserveLiveCardView(record.key, eligible, completedTrace,
+      gesture && { ...gesture, render, afterInteraction });
     if (!reserved) return false;
-    const sequence = reserved.dmLiveCard!.viewSequence!;
-    const started = await this.ledger.startLiveCardCall(record.key, r => {
-      if (!eligible(r) || r.dmLiveCard?.viewSequence !== sequence || (r.dmLiveCard.update?.sequence ?? 0) >= sequence) return;
-      const content = render(r);
-      if (content) return invoke(() => this.transport.update(r.dmLiveCard!.cardId!, content, sequence, randomUUID()));
+    const { viewSequence: sequence, viewWrite } = reserved.dmLiveCard!;
+    const started = await this.ledger.startLiveCardCall<ViewResult>(record.key, r => {
+      if (!eligible(r) || sequence === undefined || r.dmLiveCard?.viewSequence !== sequence ||
+          (r.dmLiveCard.update?.sequence ?? 0) >= sequence || !isDeepStrictEqual(r.dmLiveCard.viewWrite, viewWrite)) return;
+      const content = render(r, sequence);
+      if (!content || viewWrite && createHash('sha256').update(content).digest('hex') !== viewWrite.payloadSha256) return;
+      const update = async (): Promise<ViewResult> => {
+        try {
+          await this.transport.update(r.dmLiveCard!.cardId!, content, sequence, viewWrite?.uuid ?? randomUUID());
+          return 'confirmed';
+        } catch (error) { return error instanceof CardUpdateFailure ? error.outcome : 'unknown'; }
+      };
+      return { pending: update() };
     });
-    return started !== undefined && (await started.pending).confirmed;
+    const outcome = started ? await started.pending : 'refused';
+    if (!viewWrite) return outcome === 'confirmed';
+    await this.ledger.recordLiveCardViewOutcome(record.key, viewWrite, outcome === 'unknown' && !this.transport.replayView ? 'refused' : outcome);
+    if (outcome === 'interaction_busy' && gesture && !viewWrite.retried) {
+      // 200810 explicitly rejects a write while the original callback is open.
+      // Give the callback time to return before using the one ordered retry.
+      void delay(400, undefined, { ref: false }).then(() => {
+        if (epoch === this.connectionEpoch) return this.showView(record, view, current, undefined, gesture, true);
+      }).catch(() => log.warn('orca', 'live-card-view-retry-unconfirmed'));
+    }
+    return outcome === 'confirmed';
   }
 
   private async step(key: string, job: Job): Promise<'done' | void> {

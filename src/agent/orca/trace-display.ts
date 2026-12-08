@@ -1,21 +1,33 @@
 import { redactDiagnosticText } from '../../core/logger';
 import { isRecord } from './prepared';
 
-const sensitive = /(?:password|passwd|secret|token|credential|authorization|cookie|api[_-]?key|private[_-]?key|client[_-]?key|access[_-]?key|session[_-]?key|doc[_-]?id)/iu;
-const sensitiveValue = new RegExp(`((?:[-\\w]*${sensitive.source}[-\\w]*|--header|--user|(?:^|\\s)-[H_u])["']?\\s*(?:[=:]\\s*|\\s+))(?:(?:"(?:\\\\.|[^"\\\\\\r\\n])*")|(?:'(?:\\\\.|[^'\\\\\\r\\n])*')|[^\\s,;&}]+)`, 'giu');
+const sensitive = /(?:password|passwd|secret|token|credential|authorization|cookie|oauth2?[_-]?bearer|proxy[_-]?user|api[_-]?key|private[_-]?key|client[_-]?key|access[_-]?key|session[_-]?key|doc[_-]?id)/iu;
+const sensitiveValue = new RegExp(`([-\\w]*${sensitive.source}[-\\w]*["']?\\s*(?:[=:]\\s*|\\s+))(?:(?:"(?:\\\\.|[^"\\\\\\r\\n])*")|(?:'(?:\\\\.|[^'\\\\\\r\\n])*')|[^\\s,;&}]+)`, 'giu');
 const credentialFormat = /\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/gu;
 const privateKey = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gu;
 const headerValue = /(\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*)[^\r\n]+/giu;
-const shortCredentialOption = /^-[HuEe]$/u;
+const shortCredentialOption = /^-[HuUEe]$/u;
 const credentialOption = /^--(?:auth|header|proxy-header|user|proxy-user|env|env-file)$/iu;
+const credentialFlag = (option: string) => shortCredentialOption.test(option) || credentialOption.test(option) ||
+  /^--?[\w-]+$/u.test(option) && sensitive.test(option);
+
+function hasShellCredentialFlag(text: string) {
+  for (const [, option] of text.matchAll(/(?:^|[\s"'`;&|(<])(--[A-Za-z][\w-]*|-[HuUEe])/gu)) {
+    if (option && credentialFlag(option)) return true;
+  }
+  return false;
+}
 
 export const ORCA_TRACE_TEXT_LIMIT = 32_768;
 
 export function redactOrcaTraceText(text: string): string {
-  return redactDiagnosticText(text.replace(privateKey, '[REDACTED]').replace(headerValue, '$1[REDACTED]')
+  const visible = text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, '');
+  // Free-form shell text can combine quoting, attached values and expansion.
+  // Keep the provenance and tool status while withholding the sensitive text.
+  if (hasShellCredentialFlag(visible)) return '[REDACTED]';
+  return redactDiagnosticText(visible.replace(privateKey, '[REDACTED]').replace(headerValue, '$1[REDACTED]')
     .replace(sensitiveValue, '$1[REDACTED]').replace(credentialFormat, '[REDACTED]')
-    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+:[^\s/@]+@/giu, '$1[REDACTED]@')
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, ''));
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+:[^\s/@]+@/giu, '$1[REDACTED]@'));
 }
 
 export function orcaToolInput(input: unknown): unknown {
@@ -37,11 +49,11 @@ function redactInput(input: unknown, depth = 0): unknown {
     return input.map(value => {
       if (typeof value === 'string') {
         const [option, assigned] = value.split('=', 2);
-        if (option && (shortCredentialOption.test(option) || credentialOption.test(option) || /^--?[\w-]+$/u.test(option) && sensitive.test(option))) {
+        if (option && credentialFlag(option)) {
           redactNext = assigned === undefined;
           return redactNext ? option : `${option}=[REDACTED]`;
         }
-        if (/^-[HuEe]./u.test(value)) return `${value.slice(0, 2)}[REDACTED]`;
+        if (/^-[HuUEe]./u.test(value)) return `${value.slice(0, 2)}[REDACTED]`;
       }
       if (redactNext) { redactNext = false; return '[REDACTED]'; }
       return redactInput(value, depth + 1);
@@ -73,7 +85,8 @@ export function orcaTraceTool(body: Record<string, unknown>, shortened: boolean)
   const visibleInput = visibleText(input);
   const output = isRecord(body.output) && typeof body.output.head === 'string' ? body.output : undefined;
   const secretSource = /(?:^|[|;&]\s*|\s)(?:printenv|env\s*$|set\s*$)|\.(?:env|netrc|npmrc)\b|\bid_(?:rsa|ed25519)\b|\$\{?\w*(?:SECRET|TOKEN|PASSWORD|API_KEY)\w*\}?/iu;
-  const outputText = output && secretSource.test(command ?? '') ? '[REDACTED]' : output && visibleText(orcaToolInput(output.head));
+  const outputText = output && (secretSource.test(command ?? '') || hasShellCredentialFlag(command ?? ''))
+    ? '[REDACTED]' : output && visibleText(orcaToolInput(output.head));
   const clipped = (value?: string) => value === undefined ? undefined : Array.from(value).length > ORCA_TRACE_TEXT_LIMIT;
   const cap = (value: string) => Array.from(value).slice(0, ORCA_TRACE_TEXT_LIMIT).join('');
   const visibleCommand = command && redactOrcaTraceText(command);

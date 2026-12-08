@@ -22,6 +22,10 @@ export type LiveCardPayload = { frame: LiveCardFrame; content: string; uuid: str
 type LiveCardProgress = { thoughts?: OrcaThoughtDisplay[]; progress?: OrcaProgressDisplay[]; trace?: OrcaCardTrace; execution?: true };
 export type LiveCardUpdate = LiveCardPayload & LiveCardProgress & { sequence: number; applied?: true };
 export type LiveCardIntent = LiveCardProgress & { frame: LiveCardFrame };
+export type LiveCardViewWrite = {
+  sequence: number; uuid: string; payloadSha256: string; proof: string; eventSha256: string;
+  retried?: true; outcome?: 'interaction_busy' | 'unknown';
+};
 export interface OrcaLiveCardState {
   initial?: LiveCardPayload;
   cardId?: string;
@@ -29,6 +33,7 @@ export interface OrcaLiveCardState {
   update?: LiveCardUpdate;
   viewSequence?: number;
   seenViews?: string[];
+  viewWrite?: LiveCardViewWrite;
   completedTrace?: OrcaCardTrace;
 }
 

@@ -192,6 +192,7 @@ export class OrcaImDispatcher {
     if (this.stopSignal.signal.aborted || evt.action.tag !== 'button' || !isRecord(evt.raw) || evt.raw.app_id !== this.opts.appId) return;
     const action = readOrcaCardAction(evt.action.value);
     if (!action) return;
+    const eventId = evt.raw.event_id;
     const toast = (content: string) => ({ toast: { type: 'info', content } });
     const current = (record: OrcaLedgerRecord) => !this.stopSignal.signal.aborted && this.executionEligible(record) &&
       record.appId === this.opts.appId && record.orcaSessionId === this.target && hasOrcaDmSource(record.source) &&
@@ -201,8 +202,11 @@ export class OrcaImDispatcher {
     const run = async () => {
       const record = await this.opts.ledger.findLiveCard(this.opts.appId, evt.messageId);
       if (!record || !current(record)) return toast('当前无法操作这张卡片。');
-      if ('view' in action) return await this.liveCards.showView(record, action.view, current, undefined, action)
-        ? undefined : toast('执行记录正在刷新，请稍后再试。');
+      if ('view' in action) {
+        if (typeof eventId !== 'string') return;
+        return await this.liveCards.showView(record, action.view, current, undefined, { ...action, eventId })
+          ? undefined : toast('执行记录正在刷新，请稍后再试。');
+      }
       if (!this.allowedStop(record.source)) return toast('当前无法操作这张卡片。');
       if (record.sentReply) return toast(stopNotices.already_sent);
       const messageId = 'orca_card_stop_' + createHash('sha256').update(record.key).digest('hex');
