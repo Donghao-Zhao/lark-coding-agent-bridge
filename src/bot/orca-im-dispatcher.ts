@@ -9,6 +9,7 @@ import {
   releaseVerifiedOrcaHome, type OrcaRunCheckpoint, type OrcaTerminal,
 } from '../agent/orca/checkpoint';
 import { acquireOrcaHome } from '../agent/orca/home-lock';
+import { createOrcaThoughtReader } from '../agent/orca/thought-local';
 import { frame, validPrepared } from '../agent/orca/prepared';
 import { claimNextOrcaAnswerRecoveryRequest, finishOrcaAnswerRecoveryRequest } from './orca-recovery-control';
 import { log } from '../core/logger';
@@ -41,6 +42,7 @@ interface DispatcherOptions {
   strictPolicy?(): boolean;
   dmFinalCard?(): boolean;
   dmLiveCard?(): boolean;
+  dmLiveThought?(): boolean;
 }
 
 /** One configured Home serves all the profile's IM scopes. Keep the queue
@@ -69,7 +71,8 @@ export class OrcaImDispatcher {
     this.typing = new OrcaTyping(opts.ledger, opts.channel, opts.appId, (source, r) => this.opts.allowed(source) &&
       (!this.requiresDmSource(source) || hasOrcaDmSource(source) && r.orcaSessionId === this.target), this.dmFinalCardEnabled);
     this.liveCards = new OrcaLiveCards(opts.ledger, orcaCardTransport(opts.channel), r =>
-      this.dmLiveCardEnabled() && r.appId === opts.appId && r.orcaSessionId === this.target && opts.allowed(r.source));
+      this.dmLiveCardEnabled() && r.appId === opts.appId && r.orcaSessionId === this.target && opts.allowed(r.source),
+    { enabled: () => opts.dmLiveThought?.() === true, read: createOrcaThoughtReader() });
   }
 
   private readonly dmFinalCardEnabled = () => this.opts.dmFinalCard?.() === true;
@@ -166,6 +169,7 @@ export class OrcaImDispatcher {
         }, replyTarget, this.allowedStop);
         if (!command?.stopCommand) return;
         if (command.stopCommand.targetKey) {
+          this.liveCards.endThought(command.stopCommand.targetKey, false);
           const target = await this.opts.ledger.get(command.stopCommand.targetKey);
           if (target) this.enqueue(target);
           this.typing.wake(command.stopCommand.targetKey);
@@ -668,6 +672,7 @@ export class OrcaImDispatcher {
     // This callback runs under the adapter's Home lock. Once another profile
     // extends Home history, a fresh read might no longer verify this answer.
     const onVerified = async (answer: { text: string; requestId: string; orcaSessionId: string }) => {
+      this.liveCards.endThought(key, true);
       const current = await ledger.get(key);
       record = current?.status === 'uncertain' && current.uncertainty?.phase === 'answer'
         ? await ledger.resolveVerifiedAnswer(key, answer)
@@ -687,6 +692,7 @@ export class OrcaImDispatcher {
     };
     const onBodylessTerminal: NonNullable<OrcaRunCheckpoint['onBodylessTerminal']> = async (proof, persistHomeProof) => {
       if (!record.accepted || !isBodylessTerminalProof(record.accepted, proof)) return false;
+      this.liveCards.endThought(key, false);
       await persistHomeProof();
       const current = await ledger.get(key);
       if (!current?.accepted || current.accepted.requestId !== proof.requestId ||
@@ -697,6 +703,7 @@ export class OrcaImDispatcher {
     };
     const onAnswerUnverifiable: NonNullable<OrcaRunCheckpoint['onAnswerUnverifiable']> = async (proof, persistHomeProof) => {
       if (!hasOwnSuccessfulTurn(proof)) return false;
+      this.liveCards.endThought(key, false);
       const current = await ledger.get(key);
       if (current?.stopRequestedBy) return onTerminal(proof, persistHomeProof);
       if (!current?.accepted || current.accepted.requestId !== proof.requestId ||
@@ -746,6 +753,8 @@ export class OrcaImDispatcher {
           if (record.status !== 'send_accepted' || record.accepted?.requestId !== accepted.requestId) {
             throw new Error('orca-acceptance-not-persisted');
           }
+          const admitted = record;
+          void Promise.resolve().then(() => this.liveCards.observeThought(admitted)).catch(() => {});
           this.liveCards.wake(key);
         },
       },
@@ -772,6 +781,7 @@ export class OrcaImDispatcher {
     // example, cancellation after beforeSend but before invoking the CLI).
     if (signal.aborted && !disposition) return;
     if (disposition === 'target_busy' || (disposition === 'resume_wait' && record.accepted)) return 'defer';
+    this.liveCards.endThought(key, false);
     if (record.sendNotAdmitted && disposition !== 'not_sent') return 'defer';
     const phase = record.accepted ? 'answer' : 'send';
     if (!record.accepted && (disposition === 'not_sent' || record.status === 'received' && disposition === 'reconcile')) {

@@ -31,6 +31,8 @@ export interface OrcaConfig {
   dmFinalCard?: boolean;
   /** Opt in to a single live CardKit reply on new authorized Orca DMs. */
   dmLiveCard?: boolean;
+  /** Show Orca Thought status on authorized personal live cards. */
+  dmLiveThought?: boolean;
 }
 
 /** Creation input only. The explicit list becomes access.allowedUsers in the saved profile. */
@@ -71,11 +73,18 @@ export function normalizeOrcaConfig(input: unknown, mode?: unknown): OrcaConfig 
     throw new Error('orca.dmLiveCard must be a boolean.');
   }
   if (raw.dmLiveCard && mode === 'team') throw new Error('orca.dmLiveCard requires a personal Orca profile.');
+  if (raw.dmLiveThought !== undefined && typeof raw.dmLiveThought !== 'boolean') {
+    throw new Error('orca.dmLiveThought must be a boolean.');
+  }
+  if (raw.dmLiveThought && (!raw.dmLiveCard || mode === 'team')) {
+    throw new Error('orca.dmLiveThought requires a personal Orca profile with dmLiveCard.');
+  }
   return {
     session: raw.session,
     ...(raw.timeoutMs === undefined ? {} : { timeoutMs: raw.timeoutMs }),
     ...(raw.dmFinalCard === undefined ? {} : { dmFinalCard: raw.dmFinalCard }),
     ...(raw.dmLiveCard === undefined ? {} : { dmLiveCard: raw.dmLiveCard }),
+    ...(raw.dmLiveThought === undefined ? {} : { dmLiveThought: raw.dmLiveThought }),
     ...access,
   };
 }

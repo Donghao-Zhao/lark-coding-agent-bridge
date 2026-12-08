@@ -308,6 +308,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     strictPolicy: () => controls.profileConfig.orca?.mentionGroups !== undefined,
     dmFinalCard: () => controls.profileConfig.orca?.dmFinalCard === true,
     dmLiveCard: () => controls.profileConfig.mode === 'personal' && controls.profileConfig.orca?.dmLiveCard === true,
+    dmLiveThought: () => controls.profileConfig.orca?.dmLiveThought === true,
   }) : undefined;
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 

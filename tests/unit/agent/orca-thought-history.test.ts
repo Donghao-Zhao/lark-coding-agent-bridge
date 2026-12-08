@@ -1,0 +1,86 @@
+import { createHash } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import type { OrcaAccepted } from '../../../src/agent/orca/checkpoint';
+import { canReadOrcaThought, projectOrcaThoughtHistory } from '../../../src/agent/orca/thought-history';
+import { canonicalizeJcs } from '../../../src/session/jcs';
+import { thoughtHistory } from '../../helpers/orca-thought-history';
+
+function admitted(operationId: string, prompt: string): OrcaAccepted {
+  const sessionId = 'structured-a';
+  const payload = { method: 'agentSession.send', sessionId,
+    fields: { body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: prompt }] } } };
+  return { version: 1, dispatchToken: operationId, runtimeId: 'runtime-a', orcaSessionId: 'public-home-a',
+    requestId: operationId, prompt, session: 'orca_session_id:public-home-a', nonce: operationId,
+    baseline: { entries: [], limited: false }, delivery: 'admitted_submitted', chat: {
+      sessionId, operationId, epoch: 'epoch-a', fence: 2, commandFingerprint: 'b'.repeat(64),
+      fingerprint: createHash('sha256').update(canonicalizeJcs(payload)).digest('hex'),
+    } };
+}
+
+describe('versioned Orca Thought ownership', () => {
+  const a = admitted('request-a', 'source A');
+  const b = admitted('request-b', 'source B');
+
+  it('binds source receipts and produces only stable root reasoning metadata', () => {
+    expect(canReadOrcaThought(a)).toBe(true);
+    expect(canReadOrcaThought({ ...a, prompt: b.prompt })).toBe(false);
+    expect(canReadOrcaThought({ ...a, chat: { ...a.chat!, commandFingerprint: undefined } })).toBe(false);
+    const view = projectOrcaThoughtHistory(thoughtHistory(a, 4, 'completed'), a);
+    expect(view).toMatchObject({ kind: 'own', turnId: 'codex:current-turn', thoughts: [
+      { itemId: 'codex:root-reasoning', sequence: 17, revision: 4, state: 'completed', durationMs: 2200 },
+    ] });
+    expect(JSON.stringify(view)).not.toContain('PRIVATE-THOUGHT');
+    expect(projectOrcaThoughtHistory(thoughtHistory(a, 4, 'completed'), b)).toEqual({ kind: 'generic' });
+    expect(projectOrcaThoughtHistory(thoughtHistory(b, 2, 'running'), a)).toEqual({ kind: 'generic' });
+    const edited = thoughtHistory(a, 4, 'completed');
+    edited.page.submissions[0]!.payloadFingerprint = b.chat!.fingerprint;
+    expect(projectOrcaThoughtHistory(edited, a)).toEqual({ kind: 'fenced' });
+  });
+
+  it('accepts the exact queued handoff and rejects a source edit', () => {
+    const sample = thoughtHistory(a, 3, 'running');
+    const handoff = 'resolved-agent-operation';
+    const submission = { ...sample.page.submissions[0]!, clientMessageId: handoff, queuedMessageId: a.chat!.operationId };
+    sample.page.submissions = [submission];
+    sample.page.items[2]!.itemId = 'orca:' + handoff;
+    sample.page.latestTurn.turn.userItemId = 'orca:' + handoff;
+    expect(projectOrcaThoughtHistory(sample, a).kind).toBe('own');
+    submission.payloadFingerprint = b.chat!.fingerprint;
+    expect(projectOrcaThoughtHistory(sample, a).kind).toBe('fenced');
+  });
+
+  it('rejects a shared handoff, provider steer and a manual input in the same root turn', () => {
+    const sample = thoughtHistory(a, 3, 'running');
+    const shared = { ...thoughtHistory(b, 3, 'running').page.submissions[0]!,
+      answeredInTurn: { turnItemId: sample.page.latestTurn.itemId, via: 'steer' } };
+    sample.page.submissions.push(shared);
+    expect(projectOrcaThoughtHistory(sample, a).kind).toBe('fenced');
+    sample.page.submissions.pop();
+    Object.assign(sample.page.latestTurn.turn, { steered: true });
+    expect(projectOrcaThoughtHistory(sample, a).kind).toBe('fenced');
+    delete (sample.page.latestTurn.turn as { steered?: boolean }).steered;
+    sample.page.items.push({ ...sample.page.items[2]!, itemId: 'manual', sequence: 18 });
+    expect(projectOrcaThoughtHistory(sample, a).kind).toBe('fenced');
+  });
+
+  it('rejects a truncated page even when it still contains the opener and previous settled turn', () => {
+    const sample = thoughtHistory(a, 4, 'completed');
+    expect(projectOrcaThoughtHistory(sample, { ...a, chat: { ...a.chat!, epoch: 'other' } }).kind).toBe('fenced');
+    expect(projectOrcaThoughtHistory(sample, { ...a, chat: { ...a.chat!, sessionId: 'other' } }).kind).toBe('fenced');
+    expect(projectOrcaThoughtHistory({ ...sample, ok: false }, a).kind).toBe('generic');
+    sample.page.hasOlder = true;
+    expect(projectOrcaThoughtHistory(sample, a).kind).toBe('generic');
+    sample.page.hasOlder = false;
+    sample.page.items.splice(2, 1);
+    expect(projectOrcaThoughtHistory(sample, a).kind).toBe('generic');
+  });
+
+  it('keeps the plain completed label whenever the recorded time interval is unproven', () => {
+    const sample = thoughtHistory(a, 4, 'completed');
+    Object.assign(sample.page.items.at(-1)!.body, { completedAt: 899 });
+    expect(projectOrcaThoughtHistory(sample, a)).toMatchObject({ kind: 'own', thoughts: [
+      { itemId: 'codex:root-reasoning', sequence: 17, revision: 4, state: 'completed' },
+    ] });
+    expect(JSON.stringify(projectOrcaThoughtHistory(sample, a))).not.toContain('durationMs');
+  });
+});

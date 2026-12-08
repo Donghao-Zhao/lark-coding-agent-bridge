@@ -2,7 +2,7 @@
 // One local CLI invocation per process. Only the synthetic scenario directory is shared.
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const dir = process.env.CP4_FAKE_ORCA_DIR;
@@ -62,8 +62,16 @@ async function main() {
         message: 'synthetic send error',
       } }, 1);
     }
+    let chat;
+    if (scenario === 'thought_answer') {
+      const sessionId = 'synthetic-structured-home';
+      const payload = JSON.stringify({ fields: { body: { blocks: [{ text: prompt, type: 'text' }], kind: 'message', role: 'user' } },
+        method: 'agentSession.send', sessionId });
+      chat = { sessionId, operationId: 'agent-send-' + requestId, epoch: 'synthetic-epoch', fence: 2,
+        fingerprint: createHash('sha256').update(payload).digest('hex'), commandFingerprint: 'a'.repeat(64) };
+    }
     return ok({ status: 'accepted', receipt: { kind: 'chat', requestId, orcaSessionId,
-      delivery: 'admitted_submitted' } });
+      delivery: 'admitted_submitted', ...(chat && { chat }) } });
   }
   if (verb === 'wait') {
     const requestId = args[0];

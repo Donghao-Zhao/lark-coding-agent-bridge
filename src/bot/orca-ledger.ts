@@ -9,7 +9,7 @@ import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof
 import { validateOrcaSession, validateOrcaText } from '../agent/orca/send';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
-import { renderLiveCard, terminalLiveFrame, type LiveCardFrame, type LiveCardPayload,
+import { renderLiveCard, terminalLiveFrame, validLiveCardThoughts, type LiveCardFrame, type LiveCardIntent, type LiveCardPayload,
   type OrcaLiveCardState } from './orca-live-card-frames';
 import { renderOrcaFinalCard, type OrcaFinalCard } from './orca-reply';
 
@@ -164,7 +164,7 @@ type Inbound = {
   source: OrcaLedgerSource; scopeId: string; inboundText: string; orcaSessionId?: string; typing?: true;
   dmFinalCard?: true; dmLiveCard?: true;
 };
-type SelectLiveCardFrame = (record: OrcaLedgerRecord) => LiveCardFrame | undefined;
+type SelectLiveCardFrame = (record: OrcaLedgerRecord) => LiveCardFrame | LiveCardIntent | undefined;
 type LiveCardReceipt =
   | { kind: 'created'; uuid: string; cardId: string }
   | { kind: 'mounted'; uuid: string; replyId: string }
@@ -436,7 +436,9 @@ function validLiveCard(r: OrcaLedgerRecord, live: OrcaLiveCardState): boolean {
   if (!(optionalId(cardId) && optionalId(replyId)) || cardId && !initial || replyId && !cardId ||
       initial !== undefined && !valid(initial) ||
       update !== undefined && (!replyId || !initial || terminalLiveFrame(initial.frame) ||
-        !valid(update) || update.uuid === initial.uuid || !integer(update.sequence) || update.sequence < 1 ||
+        !valid(update) || update.thoughts !== undefined && (!r.accepted?.chat ||
+          !['running', 'verifying', 'answer'].includes(update.frame) || !validLiveCardThoughts(update.thoughts)) ||
+        update.uuid === initial.uuid || !integer(update.sequence) || update.sequence < 1 ||
         update.applied !== undefined && update.applied !== true)) return false;
   const answerShown = !!replyId && (initial?.frame === 'answer' || update?.frame === 'answer' && update.applied === true);
   return answerShown ? r.sentReply?.feishuMessageId === replyId : !r.sentReply;
@@ -1026,16 +1028,21 @@ export function createOrcaMessageLedger(options: {
       if (r.sentReply || live.cardId && !live.replyId) return r;
       const last = live.update ?? live.initial;
       if (last && terminalLiveFrame(last.frame) && (!live.update || live.update.applied)) return r;
-      const frame = select(r);
+      const intent = select(r);
+      if (!intent) return r;
+      const { frame, thoughts } = typeof intent === 'string' ? { frame: intent, thoughts: undefined } : intent;
       const replaceUnconfirmed = live.update && !live.update.applied && live.update.sequence === replacesUnconfirmedSequence;
-      if (!frame || last?.frame === frame && !replaceUnconfirmed || (frame === 'answer' && r.stopRequestedBy)) return r;
+      if (last?.frame === frame && equal(live.update?.thoughts, thoughts) && !replaceUnconfirmed ||
+          (frame === 'answer' && r.stopRequestedBy)) return r;
       const content = renderLiveCard(frame, r.verifiedAnswer?.text);
       requireThat(content, 'invalid_state');
       const payload = { frame, content, uuid: randomUUID() };
       // Display writes don't change the business revision used by acceptance
       // and Home cleanup. Only a confirmed answer delivery changes that status.
+      // Keep the V5 base content readable by the prior build. Thought labels
+      // are rendered from this bounded extension only when invoking CardKit.
       return { ...r, dmLiveCard: live.replyId
-        ? { ...live, update: { ...payload, sequence: (live.update?.sequence ?? 0) + 1 } }
+        ? { ...live, update: { ...payload, ...(thoughts && { thoughts }), sequence: (live.update?.sequence ?? 0) + 1 } }
         : { ...live, initial: payload } };
     }),
     startLiveCardCall: (key, start) => safe(() => withSnapshotLock(filePath, async () => {
