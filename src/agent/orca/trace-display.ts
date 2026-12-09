@@ -116,7 +116,10 @@ export function orcaToolInput(input: unknown): unknown {
 }
 
 function redactInput(input: unknown, context: RedactionContext, depth = 0): unknown {
-  if (depth > maxRedactionDepth) return '[内容超出显示层级]';
+  if (depth > maxRedactionDepth) {
+    if (context.known) context.known.incomplete = true;
+    return '[内容超出显示层级]';
+  }
   if (typeof input === 'string') {
     const parsed = orcaToolInput(input);
     return parsed === input ? redactOrcaTraceText(input, context.curl, context.echoes) : redactInput(parsed, context, depth + 1);
@@ -264,6 +267,16 @@ function hasSensitiveExecutionSource(input: unknown, command: string | undefined
   });
 }
 
+function boundedInputHead(input: unknown) {
+  return isRecord(input) && input.truncated === true && typeof input.head === 'string' &&
+    typeof input.byteLength === 'number' && Number.isSafeInteger(input.byteLength) && input.byteLength >= 0 &&
+    typeof input.digest === 'string' && /^[a-f0-9]{64}$/u.test(input.digest);
+}
+
+function structuredTextPrefix(text: string) {
+  return /^\s*(?:\{\s*(?:"|$)|\[\s*(?:["{\[\d-]|true|false|null|$))/u.test(text);
+}
+
 export function orcaTraceTool(body: Record<string, unknown>, shortened: boolean) {
   const input = orcaToolInput(body.input);
   const name = (body.name as string).trim().toLowerCase();
@@ -272,21 +285,30 @@ export function orcaTraceTool(body: Record<string, unknown>, shortened: boolean)
   const category = body.mcpIdentity !== undefined || name.startsWith('mcp__') || name === 'monitor' ? 'tool' :
     commands.has(name) || classified.has(name) && command ? 'command' : 'tool';
   const curl = !!command && hasCurlWord(withoutControls(command));
+  // A bounded JSON head may cut through a credential value or omit the input
+  // from which a tool echoes one. Its wrapper is display metadata.
+  const inputHead = boundedInputHead(input) || typeof input === 'string' && structuredTextPrefix(input);
   const known: KnownValues = { values: new Set(), characters: 0 };
-  const visibleInput = visibleText(input, { curl, known });
+  const inputText = inputHead ? undefined : visibleText(input, { curl, known });
   const output = isRecord(body.output) && typeof body.output.head === 'string' ?
     { head: body.output.head, truncated: body.output.truncated } : undefined;
   const echoes = echoPattern(known);
-  const outputText = output && (known.incomplete || hasSensitiveExecutionSource(input, command, curl, !!command || category === 'command'))
-    ? redacted : output && visibleText(orcaToolInput(output.head), { echoes });
+  const outputValue = output && orcaToolInput(output.head);
+  const incompleteOutput = !!output && (body.state === 'running' || shortened || output.truncated === true) &&
+    typeof outputValue === 'string' && structuredTextPrefix(outputValue);
+  const outputText = output && (inputHead || incompleteOutput || known.incomplete ||
+    hasSensitiveExecutionSource(input, command, curl, !!command || category === 'command'))
+    ? redacted : visibleText(outputValue, { echoes });
   const clipped = (value?: string) => value === undefined ? undefined : Array.from(value).length > ORCA_TRACE_TEXT_LIMIT;
   const cap = (value: string) => Array.from(value).slice(0, ORCA_TRACE_TEXT_LIMIT).join('');
-  const visibleCommand = command && redactOrcaTraceText(command);
+  const visibleCommand = !inputHead && command ? known.incomplete ? redacted : redactOrcaTraceText(command, curl, echoes) : undefined;
+  const visibleInput = inputText === undefined ? undefined : known.incomplete ? redacted :
+    echoes ? visibleText(input, { curl, echoes }) : inputText;
   return { category: category as 'command' | 'tool',
     ...(category === 'command' && visibleCommand && { command: cap(visibleCommand) }),
     ...(visibleInput !== undefined && { input: cap(visibleInput) }),
     ...(outputText !== undefined && { output: cap(outputText) }),
     ...(body.state === 'failed' && typeof body.exitCode === 'number' && Number.isSafeInteger(body.exitCode) && { exitCode: body.exitCode }),
-    ...(shortened || output?.truncated === true || clipped(visibleCommand) || clipped(visibleInput) || clipped(outputText) ? { partial: true as const } : {}),
+    ...(shortened || inputHead || output?.truncated === true || clipped(visibleCommand) || clipped(visibleInput) || clipped(outputText) ? { partial: true as const } : {}),
   };
 }

@@ -28,6 +28,17 @@ type Method = 'status.get' | 'agentSession.history' | 'agentSession.item' | 'age
 class RuntimeFence extends Error {}
 class InterruptedHistoryRead extends Error {}
 
+function discardHistoryMessageContent(result: unknown) {
+  if (!isRecord(result) || !isRecord(result.page) || !Array.isArray(result.page.items)) return;
+  for (const item of result.page.items) {
+    if (!isRecord(item) || !isRecord(item.body) || item.body.kind !== 'message') continue;
+    // Placement uses the row identity and role. Progress uses lifecycle, so
+    // message blocks need not survive transport parsing or accumulate by page.
+    const { kind, role, state, completedAt } = item.body;
+    item.body = { kind, role, state, completedAt };
+  }
+}
+
 async function privateDir(path: string, uid: number) {
   const stat = await lstat(path);
   return stat.uid === uid && stat.isDirectory() && (stat.mode & 0o077) === 0;
@@ -126,6 +137,7 @@ function localRpc(endpoint: Endpoint, method: Method, signal: AbortSignal, optio
           return typeof code === 'string' && /^(?:method_not_supported|method_not_found|runtime_source_.*|permission_denied|forbidden|unauthorized)$/.test(code)
             ? finish(new RuntimeFence()) : unavailable();
         }
+        if (method === 'agentSession.history') discardHistoryMessageContent(frame.result);
         return finish(undefined, frame.result);
       }
     });

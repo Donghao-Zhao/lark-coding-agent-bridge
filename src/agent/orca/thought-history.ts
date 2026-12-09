@@ -45,6 +45,7 @@ function readRow(row: unknown): row is Row {
 }
 
 const sourceOrder = (a: Row, b: Row) => a.sequence - b.sequence || (a.sequenceIndex ?? 0) - (b.sequenceIndex ?? 0);
+const reasoningRow = (row: Row) => row.body.kind === 'message' && row.body.role === 'reasoning';
 export const safeOrcaToolName = (tool: unknown): tool is OrcaToolDisplay['tool'] => tool === 'read' || tool === 'shell';
 export const validOrcaToolDuration = (ms: unknown): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0;
 
@@ -65,7 +66,9 @@ function progressItem(row: Row, body: Record<string, unknown>, hostNow: unknown,
       ...(endedAs === 'unverifiable' && { partial: true as const }),
       ...(state !== 'running' && validOrcaToolDuration(durationMs) && { durationMs }) };
   }
-  if (kind !== 'message' || row.body.role !== 'reasoning' || row.shortened === true ||
+  // Orca 1.4.298 folds provider summaries and reasoning text into the same
+  // blocks. Only the lifecycle fields are usable here, even on shortened rows.
+  if (!reasoningRow(row) || !rich && row.shortened === true ||
       (state !== 'running' && state !== 'completed')) return;
   const durationMs = state === 'completed' && time(observedAt) && time(completedAt) && time(hostNow) &&
     completedAt >= observedAt && completedAt <= hostNow && (!time(body.startedAt) || body.startedAt <= observedAt) &&
@@ -284,7 +287,8 @@ export function projectOrcaThoughtHistory(result: unknown, accepted: OrcaAccepte
   const window = rows.slice(previous + 1);
   const ours = window.find(row => openerIds.has(row.itemId) && root(row) && row.body.kind === 'message' && row.body.role === 'user');
   if (!ours || typeof body.userItemId !== 'string' || !openerIds.has(body.userItemId) ||
-      window.some(row => root(row) && row.shortened === true && row.body.kind !== 'tool-call')) return generic;
+      window.some(row => root(row) && row.shortened === true && row.body.kind !== 'tool-call' &&
+        !(rich && reasoningRow(row)))) return generic;
   if (ours.recovered === true || window.some(row => root(row) && row.body.kind === 'message' && row.body.role === 'user' &&
       !openerIds.has(row.itemId)) || !soleInput(rows, sends, own, turnIndex, turnRow.itemId, previous)) return fenced;
   if (trial) {

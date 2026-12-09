@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import type { OrcaAccepted } from '../../../src/agent/orca/checkpoint';
-import { canReadOrcaThought, followsOrcaProgress, projectOrcaThoughtHistory, supportsThoughtAcrossGap } from '../../../src/agent/orca/thought-history';
+import { canReadOrcaThought, expandOrcaTraceItem, followsOrcaProgress, projectOrcaThoughtHistory, supportsThoughtAcrossGap } from '../../../src/agent/orca/thought-history';
 import { canonicalizeJcs } from '../../../src/session/jcs';
 import { thoughtHistory, toolHistory } from '../../helpers/orca-thought-history';
 
@@ -35,6 +35,24 @@ describe('versioned Orca Thought ownership', () => {
     const edited = thoughtHistory(a, 4, 'completed');
     edited.page.submissions[0]!.payloadFingerprint = b.chat!.fingerprint;
     expect(projectOrcaThoughtHistory(edited, a)).toEqual({ kind: 'fenced' });
+  });
+
+  it.each([false, true])('projects only reasoning metadata even with lookalike public fields (shortened=%s)', shortened => {
+    const source = toolHistory(a, 1, 'running');
+    const reasoning = source.page.items.find(row => row.itemId === 'codex:root-reasoning')!;
+    Object.assign(reasoning, { shortened, summary: 'PRIVATE-ROW-SUMMARY' });
+    Object.assign(reasoning.body, {
+      summary: 'PRIVATE-SUMMARY', reasoningSummary: 'PRIVATE-REASONING-SUMMARY',
+      publicSummary: 'PRIVATE-PUBLIC-SUMMARY', visibility: 'public',
+    });
+    const sample = projectOrcaThoughtHistory(source, a, true);
+    if (sample.kind !== 'own') throw new Error('Fixture must be exclusively owned');
+    expect(sample.items[0]).toEqual({ itemId: reasoning.itemId, sequence: 17, revision: 4, state: 'completed', durationMs: 2200 });
+    const call = sample.items[1]!;
+    expect(call).toMatchObject({ category: 'command', tool: 'shell', state: 'running' });
+    expect(expandOrcaTraceItem({ item: { ...reasoning, ...call } }, sample.turnId, call)).toBeUndefined();
+    expect(sample).not.toHaveProperty('summary');
+    expect(JSON.stringify(sample)).not.toMatch(/PRIVATE-(?:THOUGHT|.*SUMMARY)/u);
   });
 
   it('accepts the exact queued handoff and rejects a source edit', () => {

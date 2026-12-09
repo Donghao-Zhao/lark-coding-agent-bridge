@@ -152,3 +152,32 @@ it.each(['api_key=LABELLED-SECRET public result', '{"api_key":"LABELLED-SECRET",
     expect(trace.output).not.toContain('LABELLED-SECRET');
     expect(trace.output).toContain('public result');
   });
+
+it('withholds a bounded argument head and the output it could have exposed', () => {
+  const trace = orcaTraceTool({ name: 'shell', state: 'running', input: {
+    head: '{"headers":["' + canary, byteLength: 20_000, digest: 'a'.repeat(64), truncated: true,
+  }, output: { head: 'result ' + canary, byteLength: 25, digest: 'b'.repeat(64), truncated: false } }, false);
+  expect(trace).toEqual({ category: 'command', output: '[REDACTED]', partial: true });
+});
+
+it('withholds an incomplete structured output head before it loses field context', () => {
+  const input = { command: 'printf example' };
+  const output = { head: '{"headers":["' + canary, byteLength: 48_000, digest: 'b'.repeat(64), truncated: true };
+  const trace = orcaTraceTool({ name: 'shell', state: 'completed', input, output }, true);
+  expect(trace).toMatchObject({ command: input.command, output: '[REDACTED]', partial: true });
+  expect(JSON.stringify(trace)).not.toContain(canary);
+  const log = orcaTraceTool({ name: 'shell', state: 'running', input, output: { ...output, head: '[INFO] job started' } }, false);
+  expect(log.output).toBe('[INFO] job started');
+});
+
+it('masks a credential echoed into command text, other arguments and output', () => {
+  const trace = orcaTraceTool({ name: 'shell', state: 'completed',
+    input: { command: 'printf ' + canary, environment: { DEMO: canary }, description: 'fixture ' + canary },
+    output: { head: 'printed ' + canary } }, false);
+  expect(trace.command).toBe('printf [REDACTED]');
+  expect(JSON.parse(trace.input!)).toEqual({
+    command: 'printf [REDACTED]', environment: '[REDACTED]', description: 'fixture [REDACTED]',
+  });
+  expect(trace.output).toBe('printed [REDACTED]');
+  expect(JSON.stringify(trace)).not.toContain(canary);
+});

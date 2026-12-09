@@ -86,13 +86,18 @@ function button(token: string, label: string, view: OrcaCardView | undefined, ve
   } }] };
 }
 
-function chunks(value: string, maxJsonBytes: number): string[] {
+function chunks(value: string, maxJsonBytes: number, maxPages = Infinity): string[] {
   const pages: string[] = [];
   let page = '', size = 0;
   for (const character of value) {
     // The card JSON goes in a string field of the CardKit request.
     const bytes = Buffer.byteLength(JSON.stringify(JSON.stringify(character).slice(1, -1))) - 2;
-    if (size + bytes > maxJsonBytes) { pages.push(page); page = ''; size = 0; }
+    if (size + bytes > maxJsonBytes) {
+      pages.push(page);
+      if (pages.length === maxPages) return pages;
+      page = '';
+      size = 0;
+    }
     page += character;
     size += bytes;
   }
@@ -104,6 +109,16 @@ function timeLabel(ms: number): string {
   return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
 }
 
+function preview(value: string, maxJsonBytes: number): string {
+  const first = chunks(value, maxJsonBytes, 1)[0] ?? '';
+  return first === value ? first : first + '…';
+}
+
+function callTitle(row: OrcaTraceCall): string {
+  const timing = row.durationMs === undefined ? '' : ` · ${timeLabel(row.durationMs)}`;
+  return `${row.category === 'command' ? '命令' : '工具'} · ${preview(row.tool, 96)} · ${states[row.state]}${timing}`;
+}
+
 function callDetail(row: OrcaTraceCall): string {
   return [`名称 ${row.tool}`, row.command && `命令\n${row.command}`, row.input && `参数\n${row.input}`,
     row.exitCode !== undefined && `退出码 ${row.exitCode}`,
@@ -113,15 +128,19 @@ function callDetail(row: OrcaTraceCall): string {
 }
 
 export function renderOrcaExecutionCard(frame: LiveCardFrame, answer: string | undefined, trace: OrcaCardTrace | undefined,
-  token: string, view: OrcaCardView = { page: 0 }, version = 0, signingKey = token): string | undefined {
+  token: string, view?: OrcaCardView, version = 0, signingKey = token): string | undefined {
+  // A reserved callback may already have a persisted hash of its view.
+  const livePreview = view === undefined && (frame === 'running' || frame === 'verifying');
+  view ??= { page: 0 };
   const running = !terminalLiveFrame(frame);
   const phase = frame === 'answer' ? '已完成' : liveCardLabels[frame];
   const rows = trace?.rows ?? [];
   const commands = rows.filter(row => 'tool' in row && row.category === 'command').length;
   const other = rows.filter(row => 'tool' in row && row.category === 'tool').length;
   const maxPage = Math.max(0, Math.ceil(rows.length / perPage) - 1);
-  if (view.entry !== undefined) {
-    const index = rows.findIndex(row => 'tool' in row && row.id === view.entry);
+  const entry = view.entry;
+  if (entry !== undefined) {
+    const index = rows.findIndex(row => 'tool' in row && row.id === entry);
     if (index < 0) return;
     view = { ...view, page: Math.floor(index / perPage) };
   }
@@ -131,6 +150,16 @@ export function renderOrcaExecutionCard(frame: LiveCardFrame, answer: string | u
   const elements: object[] = [text(phase + elapsed + counts, 'run_phase')];
   const control = (label: string, view?: OrcaCardView) => button(token, label, view, version, signingKey);
   if (running) elements.push(control('停答'));
+  if (livePreview) {
+    const calls = rows.filter((row): row is OrcaTraceCall & { id: string } => 'tool' in row).reverse();
+    for (const category of ['command', 'tool'] as const) {
+      const latest = calls.find(row => row.category === category && row.state === 'running') ??
+        calls.find(row => row.category === category);
+      if (!latest) continue;
+      const detail = category === 'command' ? latest.command ?? latest.input : latest.output ?? latest.input;
+      elements.push(text(callTitle(latest) + (detail ? '\n' + preview(detail.trim(), 240) : ''), `latest_${category}`));
+    }
+  }
   const answerPages = frame === 'answer' && answer ? chunks(answer, 16_000) : [];
   const answerIndex = view.answer ?? 0;
   if (answerIndex > 0 && answerIndex >= answerPages.length) return;
@@ -145,21 +174,23 @@ export function renderOrcaExecutionCard(frame: LiveCardFrame, answer: string | u
     if (!trace.complete) summary.push(text(running ? '显示当前可确认的记录。' : '仅显示已取得并核实的记录。'));
     const first = view.page * perPage;
     for (const row of rows.slice(first, first + perPage)) {
-      const timing = row.durationMs === undefined ? '' : ` · ${timeLabel(row.durationMs)}`;
-      if (!('tool' in row)) { summary.push(text(row.state === 'running' ? '思考中' : `Thought${timing}`, `t_${row.id}`)); continue; }
+      if (!('tool' in row)) {
+        const timing = row.durationMs === undefined ? '' : ` · ${timeLabel(row.durationMs)}`;
+        summary.push(text(row.state === 'running' ? '思考中' : `Thought${timing}`, `t_${row.id}`));
+        continue;
+      }
       const entry = row.id;
-      const names = chunks(row.tool, 96);
-      const title = `${row.category === 'command' ? '命令' : '工具'} · ${names[0]}${names.length > 1 ? '…' : ''} · ${states[row.state]}${timing}`;
+      const title = callTitle(row);
       const details = chunks(callDetail(row), 3_600);
       const selected = view.entry === entry;
       const chunk = selected ? view.chunk ?? 0 : 0;
       if (chunk >= details.length) return;
-      const preview = chunks(details[0]!, 240)[0]!;
-      const content = [text(selected ? details[chunk]! : preview)];
+      const detailPreview = chunks(details[0]!, 240, 1)[0]!;
+      const content = [text(selected ? details[chunk]! : detailPreview)];
       if (selected) {
         if (chunk > 0) content.push(control('上一段', { ...view, chunk: chunk - 1 }));
         if (chunk + 1 < details.length) content.push(control('下一段', { ...view, chunk: chunk + 1 }));
-      } else if (details.length > 1 || details[0] !== preview) {
+      } else if (details.length > 1 || details[0] !== detailPreview) {
         content.push(control('查看完整可见详情', { ...view, entry, chunk: 0 }));
       }
       summary.push(panel(`call_${entry}`, title, content, selected));
