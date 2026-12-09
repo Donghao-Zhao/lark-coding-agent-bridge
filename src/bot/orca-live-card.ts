@@ -11,7 +11,7 @@ import { canReadOrcaThought, followsOrcaProgress, safeOrcaToolName, type OrcaPro
 import { log } from '../core/logger';
 import { canAppendTerminalTrace, hasOrcaDmSource, hasOwnAnswerFailure, matchesWaitDisplay,
   type OrcaLedgerRecord, type OrcaMessageLedger } from './orca-ledger';
-import { renderLiveCard, terminalLiveFrame, type LiveCardFrame, type LiveCardIntent, type LiveCardUpdate } from './orca-live-card-frames';
+import { failedLiveFrame, renderLiveCard, terminalLiveFrame, type LiveCardFrame, type LiveCardIntent, type LiveCardUpdate } from './orca-live-card-frames';
 import { cardTrace, orcaCardToken, renderOrcaExecutionCard, type OrcaCardGesture, type OrcaCardTrace, type OrcaCardView } from './orca-execution-card';
 
 export interface OrcaCardTransport {
@@ -107,7 +107,10 @@ function selectFrame(r: OrcaLedgerRecord, { sample, answerReady }: Job): LiveCar
     if (!answerReady) return 'verifying';
     return r.dmLiveCard?.splitAnswer ? 'completed' : 'answer';
   }
-  if (r.status === 'failed_terminal') return 'failed';
+  if (r.status === 'failed_terminal') {
+    if (r.answerVerificationFailure === 'reply_frame') return 'unverified_frame';
+    return r.answerVerificationFailure === 'history_boundary' ? 'unverified_history' : 'failed';
+  }
   if (!r.accepted) return r.status === 'uncertain' ? 'unavailable' : 'received';
   if (sample && matchesWaitDisplay(r.accepted, sample)) {
     if (sample.state === 'human_wait') return 'human_wait';
@@ -431,7 +434,7 @@ export class OrcaLiveCards {
       const completed = frame === 'answer' || frame === 'completed';
       const canDisplay = observation && this.thoughts?.enabled() && isDeepStrictEqual(r.accepted, observation.accepted);
       if (execution.execution) {
-        const ownAnswerFailure = frame === 'failed' && hasOwnAnswerFailure(r);
+        const ownAnswerFailure = failedLiveFrame(frame) && hasOwnAnswerFailure(r);
         const snapshot = canDisplay && observation.rich && (frame === 'running' && observation.visible ||
           (completed || frame === 'verifying' || ownAnswerFailure) && (observation.retainCompleted || observation.finalTrusted))
           ? observation.previous : undefined;

@@ -109,12 +109,15 @@ export type OrcaRunCheckpoint = (
   // A successful own turn whose final text stays unverifiable has a separate
   // durable terminal path. The ledger records the request proof before this
   // callback writes the same proof into the exact Home lease.
-  onAnswerUnverifiable?(proof: OrcaTerminal, persistHomeProof: () => Promise<void>): Promise<boolean>;
+  onAnswerUnverifiable?(proof: OrcaTerminal, persistHomeProof: () => Promise<void>,
+    failure?: OrcaAnswerVerificationFailure): Promise<boolean>;
   // A bodyless terminal can retire its exact Home lease without authorizing an answer.
   onBodylessTerminal?(proof: OrcaTerminal, persistHomeProof: () => Promise<void>): Promise<boolean>;
   // A shared cancellation needs the persisted native Stop binding and a journal terminal.
   confirmDesktopStop?(proof: OrcaTerminal): Promise<OrcaDesktopTurn | undefined>;
 };
+
+export type OrcaAnswerVerificationFailure = 'history_boundary' | 'reply_frame';
 
 export type OrcaDisposition = 'target_busy' | 'not_sent' | 'resume_wait' | 'reconcile' | 'terminal';
 

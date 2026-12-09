@@ -72,6 +72,10 @@ lark-channel-bridge restart --profile orca
 
 Use the chat ID for this Feishu application. Membership grants access only in the listed group. Other groups, ordinary group messages and mentions of everyone do not trigger Orca. Use `profile mention-groups orca --clear` and restart to revoke group access. An explicit empty `profiles.orca.orca.mentionGroups` list keeps the strict DM policy. Existing profiles without the field retain their previous policy. All admitted conversations use the profile's configured Home. Let requests accepted by an older release finish before switching. A pending receipt without original authorization evidence can keep the Home occupied until reconciled.
 
+### Separate execution records and answers in DMs
+
+With `dmLiveCard` enabled on a personal Orca profile, set `dmSplitAnswer: true` in that profile's `orca` configuration. New questions get a live execution card and a separate formal answer, both replying to the question. The Bridge records each receipt independently. Enabling this option writes a V6 ledger, which requires a Bridge that supports V6. Disable the option to return new questions to the combined card.
+
 ### Stop delivery for a question
 
 In a Feishu DM, use Reply on your original question and send plain text `/stop` without an @mention. In a group, use Reply on the original question and send `/stop` with a direct @mention of the bot. The question and command must come from the same human account, app and chat, and from the same topic when present. A reply to a topic's root question is indistinguishable from an ordinary topic post in the available metadata. Use an explicit reply to a question inside the topic. For ordinary groups, ask the group administrator to verify the app can read the chat and both messages if lookup fails.

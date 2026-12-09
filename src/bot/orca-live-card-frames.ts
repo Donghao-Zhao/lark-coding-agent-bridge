@@ -16,6 +16,8 @@ export const liveCardLabels = {
   completed: '执行完成',
   stopped: '已停止发送答案',
   failed: '未能取得可发送的答案',
+  unverified_history: 'Orca 已完成，无法确认本轮正文的历史边界',
+  unverified_frame: 'Orca 已完成，正式正文缺少完整的校验标记',
 } as const;
 
 export type LiveCardFrame = keyof typeof liveCardLabels | 'answer';
@@ -96,8 +98,12 @@ export function validLiveCardProgress(progress: unknown, frame: LiveCardFrame): 
       (item.durationMs === undefined || item.state !== 'running' && validOrcaToolDuration(item.durationMs))));
 }
 
+export function failedLiveFrame(frame: LiveCardFrame): boolean {
+  return frame === 'failed' || frame === 'unverified_history' || frame === 'unverified_frame';
+}
+
 export function terminalLiveFrame(frame: LiveCardFrame): boolean {
-  return frame === 'answer' || frame === 'completed' || frame === 'stopped' || frame === 'failed';
+  return frame === 'answer' || frame === 'completed' || frame === 'stopped' || failedLiveFrame(frame);
 }
 
 export function hasCompletedExecutionCard(card?: OrcaLiveCardState): boolean {

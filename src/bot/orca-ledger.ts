@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof, matchesOrcaTerminal,
-  type OrcaTerminal, type OrcaWaitDisplay } from '../agent/orca/checkpoint';
+  type OrcaAnswerVerificationFailure, type OrcaTerminal, type OrcaWaitDisplay } from '../agent/orca/checkpoint';
 import { validateOrcaSession, validateOrcaText } from '../agent/orca/send';
 import { validDesktopTurn, type OrcaDesktopTurn } from '../agent/orca/desktop-stop-proof';
 import { frame } from '../agent/orca/prepared';
@@ -14,7 +14,7 @@ import { isExecutionTrialGrant, orcaToolQuestion, validOrcaToolTrialGrant, valid
 import { orcaCardToken, orcaCardViewProof, validOrcaCardTrace, type OrcaCardGesture, type OrcaCardTrace } from './orca-execution-card';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
-import { hasCompletedExecutionCard, renderLiveCard, terminalLiveFrame, validLiveCardProgress, validLiveCardThoughts, type LiveCardFrame, type LiveCardIntent, type LiveCardPayload,
+import { failedLiveFrame, hasCompletedExecutionCard, renderLiveCard, terminalLiveFrame, validLiveCardProgress, validLiveCardThoughts, type LiveCardFrame, type LiveCardIntent, type LiveCardPayload,
   type LiveCardViewWrite, type OrcaLiveCardState } from './orca-live-card-frames';
 import { renderOrcaFinalCard, type OrcaFinalCard } from './orca-reply';
 
@@ -137,6 +137,7 @@ export interface OrcaLedgerRecord {
   stoppedTerminal?: OrcaTerminal;
   /** Own successful wait proof paired with a definitive answer-unverifiable failure. */
   answerTerminal?: OrcaTerminal;
+  answerVerificationFailure?: OrcaAnswerVerificationFailure;
   answerHomeSettled?: true;
   /** Exact own failure/refusal proof; it cannot authorize an answer body. */
   bodylessTerminal?: OrcaTerminal;
@@ -154,7 +155,7 @@ export function hasOwnAnswerFailure(r: OrcaLedgerRecord): boolean {
 export function canAppendTerminalTrace(r: OrcaLedgerRecord): boolean {
   const update = r.dmLiveCard?.update;
   return !!r.sentReply || hasCompletedExecutionCard(r.dmLiveCard) ||
-    update?.frame === 'failed' && update.applied === true && hasOwnAnswerFailure(r);
+    !!update && failedLiveFrame(update.frame) && update.applied === true && hasOwnAnswerFailure(r);
 }
 
 type LiveCardViewGesture = OrcaCardGesture & {
@@ -222,7 +223,8 @@ export interface OrcaMessageLedger {
     allowed?: (source: OrcaLedgerSource) => boolean): Promise<OrcaOutboundClaimResult>;
   markUncertain(key: string, phase: OrcaLedgerPhase, reasonCode: string, expectedRevision: number): Promise<OrcaLedgerRecord>;
   recordRunOutcome(key: string, expectedRevision: number, outcome: OrcaRunOutcome): Promise<OrcaRunOutcomeResult>;
-  recordAnswerUnverifiable(key: string, expectedRevision: number, proof: OrcaTerminal): Promise<OrcaAnswerTerminalResult>;
+  recordAnswerUnverifiable(key: string, expectedRevision: number, proof: OrcaTerminal,
+    failure?: OrcaLedgerRecord['answerVerificationFailure']): Promise<OrcaAnswerTerminalResult>;
   settleAnswerHome(key: string, proof: OrcaTerminal): Promise<OrcaLedgerRecord>;
   recordBodylessTerminal(key: string, expectedRevision: number, proof: OrcaTerminal): Promise<OrcaAnswerTerminalResult>;
   settleBodylessHome(key: string, proof: OrcaTerminal): Promise<OrcaLedgerRecord>;
@@ -502,7 +504,7 @@ function validLiveCard(r: OrcaLedgerRecord, live: OrcaLiveCardState): boolean {
       r.outboundCard || !live.splitAnswer && (r.outboundClaim || r.outboundPreparedAt !== undefined)) return false;
   const { initial, cardId, replyId, update, viewWrite } = live;
   const displaysProgress = r.accepted?.chat && update && ['running', 'verifying', 'answer', 'completed'].includes(update.frame);
-  const displaysTrace = displaysProgress || r.accepted?.chat && (update?.frame === 'failed' && hasOwnAnswerFailure(r) ||
+  const displaysTrace = displaysProgress || r.accepted?.chat && (update && failedLiveFrame(update.frame) && hasOwnAnswerFailure(r) ||
     update?.frame === 'stopped' && live.splitAnswer === true && !!r.stopRequestedBy);
   if (!(optionalId(cardId) && optionalId(replyId)) || cardId && !initial || replyId && !cardId ||
       live.mountStarted !== undefined && (live.mountStarted !== true || !live.splitAnswer || !cardId) ||
@@ -702,6 +704,8 @@ function validateRecord(r: OrcaLedgerRecord): void {
     }
   }
   check(r.answerTerminal === undefined || r.terminalFailure?.reasonCode === 'answer_unverifiable');
+  check(r.answerVerificationFailure === undefined || r.dmLiveCard?.splitAnswer && hasOwnAnswerFailure(r) &&
+    (r.answerVerificationFailure === 'history_boundary' || r.answerVerificationFailure === 'reply_frame'));
   check(r.answerHomeSettled === undefined || r.answerHomeSettled === true && r.answerTerminal);
   check(r.bodylessTerminal === undefined || r.terminalFailure?.reasonCode === 'terminal');
   check(r.bodylessHomeSettled === undefined || r.bodylessHomeSettled === true && r.bodylessTerminal);
@@ -1394,7 +1398,7 @@ export function createOrcaMessageLedger(options: {
       });
       return rejection ? { applied: false, reason: rejection, record } : { applied: true, record };
     },
-    async recordAnswerUnverifiable(key, expectedRevision, proof) {
+    async recordAnswerUnverifiable(key, expectedRevision, proof, failureDetail) {
       let rejection: AnswerTerminalRejection | undefined;
       const record = await update(key, (r, at) => {
         if (expectedRevision !== r.revision) { rejection = 'revision_mismatch'; return r; }
@@ -1411,6 +1415,7 @@ export function createOrcaMessageLedger(options: {
         const failure: Failure = { phase: 'answer', reasonCode: 'answer_unverifiable', at };
         return change(r, at, { status: 'failed_terminal', terminalFailure: failure, nextRetryAt: undefined,
           uncertainty: undefined, lastOutcome: { ...failure, kind: 'terminal' }, answerTerminal: proof,
+          ...(r.dmLiveCard?.splitAnswer && failureDetail && { answerVerificationFailure: failureDetail }),
           answerHomeSettled: undefined });
       });
       return rejection ? { applied: false, reason: rejection, record } : { applied: true, record };

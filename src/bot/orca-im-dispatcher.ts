@@ -895,13 +895,13 @@ export class OrcaImDispatcher {
       record = saved.record;
       return saved.applied;
     };
-    const onAnswerUnverifiable: NonNullable<OrcaRunCheckpoint['onAnswerUnverifiable']> = async (proof, persistHomeProof) => {
+    const onAnswerUnverifiable: NonNullable<OrcaRunCheckpoint['onAnswerUnverifiable']> = async (proof, persistHomeProof, failure) => {
       if (!hasOwnSuccessfulTurn(proof)) return false;
       const current = await ledger.get(key);
       if (current?.stopRequestedBy) return onTerminal(proof, persistHomeProof);
       if (!current?.accepted || !isExclusiveTerminalProof(current.accepted, proof)) return false;
       this.liveCards.endThought(key, true);
-      const saved = await ledger.recordAnswerUnverifiable(key, current.revision, proof);
+      const saved = await ledger.recordAnswerUnverifiable(key, current.revision, proof, failure);
       record = saved.record;
       if (!saved.applied) {
         if (saved.reason === 'revision_mismatch') return false;

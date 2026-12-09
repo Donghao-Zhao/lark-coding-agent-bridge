@@ -77,9 +77,6 @@ async function main() {
     const other = message('user', 'Synthetic interruption');
     let tail = [user, assistant];
     switch (scenario) {
-      case 'modified history with shell':
-        entries[entries.length - 1] = message('assistant', 'modified previous reply');
-        // Fall through to the same shell suffix.
       case 'production shell tool': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'completed' }); break;
       case 'multiple repeated tools': tail.splice(1, 0,
         { kind: 'tool', name: 'shell', state: 'completed' },

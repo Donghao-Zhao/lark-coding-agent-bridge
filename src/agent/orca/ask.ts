@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { OrcaSendNotAdmitted, isRequestId, sendOrcaText, validChatReceipt, validateOrcaText } from './send';
 import { acquireOrcaHome, recoverStoppedOrcaTerminal } from './home-lock';
 import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof, OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
-  type OrcaTerminal, type OrcaWaitDisplay } from './checkpoint';
+  type OrcaAnswerVerificationFailure, type OrcaTerminal, type OrcaWaitDisplay } from './checkpoint';
 import { frame, isRecord, maxToolEntries, orcaBaselineReadLimit, readLimit, toolSummary, validPrepared, validEntry, validCompletedTool,
   validInterruptedReadTail } from './prepared';
 import { executionTrialCommands, executionTrialFromText, isTrialCommandName, orcaToolQuestion, trialNativeToolMatches, validTrialNative,
@@ -52,6 +52,12 @@ class OrcaReadIdentityMismatchError extends Error {
   constructor() {
     super('Orca read explicitly named a different runtime or Home.');
     this.name = 'OrcaReadIdentityMismatchError';
+  }
+}
+
+class OrcaAnswerVerificationError extends Error {
+  constructor(readonly failure: OrcaAnswerVerificationFailure, message: string) {
+    super(message);
   }
 }
 
@@ -192,35 +198,28 @@ function verifiedAnswer(
   const toolRequest = !!trialNative || !!toolOptIn;
   const boundary = uniqueUserOpener(after.entries, prompt);
   const older = boundary - before.entries.length;
+  const prefix = after.entries.slice(older, boundary);
   const suffix = after.entries.slice(boundary);
-  // Ordinary reads reserve two slots for the opener and reply. Completed
-  // tools can displace the oldest entries when both reads fill their limits.
-  const evictedFromFullWindow = !toolRequest && older < 0 && boundary > 0 && before.limited && after.limited &&
-    before.entries.length === orcaBaselineReadLimit(false) && after.entries.length === readLimit &&
-    suffix.length <= maxToolEntries + 2;
-  const prefix = after.entries.slice(Math.max(0, older), boundary);
-  const baseline = evictedFromFullWindow ? before.entries.slice(-boundary) : before.entries;
   const user = suffix[0];
   const assistant = suffix.at(-1);
   const interior = suffix.slice(1, -1);
   const approvals = toolRequest ? interior.filter(entry => entry.kind === 'approval' && entry.pending === false &&
     typeof entry.text === 'string' && Object.keys(entry).every(key => ['kind', 'pending', 'text'].includes(key))) : [];
   const tools = interior.filter(entry => !approvals.includes(entry));
-  // Both reads end at newest. Compare every baseline entry still in view.
+  // Both reads end at newest. Require every checkpointed baseline entry to survive.
   // A wider read can restore older rows before the retained suffix.
   const restoredPrefix = before.limited && !after.limited && older > 0;
   const shortenedTool = toolRequest && !before.limited && after.limited && tools.some(entry => entry.shortened === true);
-  if (older < 0 && !evictedFromFullWindow ||
-      older > 0 && (!before.limited || JSON.stringify(after.entries.slice(0, older)).includes(nonce)) ||
+  if (older < 0 || older > 0 && (!before.limited || JSON.stringify(after.entries.slice(0, older)).includes(nonce)) ||
       toolRequest && (tools.length > maxToolEntries || approvals.length > maxToolEntries) ||
-      !isDeepStrictEqual(baseline, prefix) || before.limited !== after.limited && !restoredPrefix && !shortenedTool ||
+      !isDeepStrictEqual(before.entries, prefix) || before.limited !== after.limited && !restoredPrefix && !shortenedTool ||
       suffix.length < 2 || !completeMessage(user, 'user') || user.text !== prompt ||
       !tools.every(entry => validCompletedTool(entry, toolRequest, !!toolOptIn)) || !completeMessage(assistant, 'assistant')) {
-    throw new Error('Orca read window changed or lost the exact user and complete final answer.');
+    throw new OrcaAnswerVerificationError('history_boundary', 'Orca read window changed or lost the exact user and complete final answer.');
   }
   const reply = assistant.text;
   if (!reply.startsWith(start + '\n') || !reply.endsWith('\n' + end) ||
-      reply.length < start.length + end.length + 2) throw new Error('Missing complete Orca reply frame.');
+      reply.length < start.length + end.length + 2) throw new OrcaAnswerVerificationError('reply_frame', 'Missing complete Orca reply frame.');
   const answer = reply.slice(start.length + 1, -(end.length + 1));
   if (answer.trim().length === 0) throw new Error('Orca reply frame contains no answer.');
   if (/\[\/?bridge-reply\b/i.test(answer)) throw new Error('Multiple or nested Orca reply frames.');
@@ -340,10 +339,10 @@ export async function askOrcaText(
       throw new OrcaAskError('Orca terminal result is not exclusive authority for this request.', 'reconcile');
     }
   }
-  async function finishAnswerUnverifiable(a: OrcaAccepted, t: OrcaTerminal) {
+  async function finishAnswerUnverifiable(a: OrcaAccepted, t: OrcaTerminal, failure?: OrcaAnswerVerificationFailure) {
     let persisted: boolean | undefined;
     try {
-      persisted = await checkpoint?.onAnswerUnverifiable?.(t, () => lock.recordStoppedTerminal(a, t));
+      persisted = await checkpoint?.onAnswerUnverifiable?.(t, () => lock.recordStoppedTerminal(a, t), failure);
     } catch {
       // A ledger terminal fact may already be durable. Keep this lease fenced;
       // normal recovery can finish its exact Home proof and cleanup.
@@ -356,7 +355,12 @@ export async function askOrcaText(
   }
   try {
     if (!accepted) {
-      const before = await readChat(session, id, orcaBaselineReadLimit(checkpoint?.toolTrialId !== undefined, executionCalls),
+      const defaultLimit = orcaBaselineReadLimit(checkpoint?.toolTrialId !== undefined, executionCalls);
+      // Ordinary prompts can still produce completed tool entries. Reserve
+      // their validated maximum in the split-reply route before taking a baseline.
+      const baselineLimit = checkpoint?.answerOnly && !checkpoint.toolTrialId && !executionCalls
+        ? readLimit - 2 - maxToolEntries : defaultLimit;
+      const before = await readChat(session, id, baselineLimit,
         remaining(deadline), signal, undefined, checkpoint?.mode === 'new' ? checkpoint.afterDesktopStop : undefined);
       if (text.includes(nonce) || JSON.stringify(before.entries).includes(nonce)) {
         throw new Error('Orca reply marker already present before send.');
@@ -441,7 +445,8 @@ export async function askOrcaText(
     }
     if (answer === undefined) {
       if (!signal?.aborted && accepted && proof && hasOwnSuccessfulTurn(proof)) {
-        await finishAnswerUnverifiable(accepted, proof);
+        await finishAnswerUnverifiable(accepted, proof,
+          verificationError instanceof OrcaAnswerVerificationError ? verificationError.failure : undefined);
       }
       throw verificationError instanceof Error ? verificationError : new Error('Orca answer verification failed.');
     }

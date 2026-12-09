@@ -1216,6 +1216,8 @@ it.runIf(process.platform === 'darwin')('verifies a one-tool trial at a full cou
 
 it('mounts the execution card before sending a separate formal reply to the original', async () => {
   const id = 'om_split_answer';
+  await writeFile(marker('history.json'), JSON.stringify(Array.from({ length: 120 }, (_, index) =>
+    ({ kind: 'message', role: 'assistant', text: `historical message ${index}` }))));
   const progressReceipt = gate();
   fake.mountReceipt.set(id, progressReceipt.promise);
   const h = await open(true, true, undefined, undefined, [allowed], 'stage2', true);
@@ -1229,6 +1231,10 @@ it('mounts the execution card before sending a separate formal reply to the orig
   expect(final.dmLiveCard).toMatchObject({ splitAnswer: true, replyId: 'om_visible_' + id,
     update: { frame: 'completed', applied: true } });
   expect(final.sentReply?.feishuMessageId).toBe('om_out_' + id);
+  expect(final.accepted?.baseline).toMatchObject({ limited: true });
+  expect(final.accepted?.baseline.entries).toHaveLength(74);
+  const reads = readLines<{ verb: string; limit: number; entries: number }>(marker('calls.jsonl')).filter(call => call.verb === 'read');
+  expect(reads.map(({ limit, entries }) => ({ limit, entries }))).toEqual([{ limit: 74, entries: 120 }, { limit: 100, entries: 123 }]);
   expect(fake.visible(id)).toBe('执行完成');
   expect(service.events('reply', id)).toEqual([expect.objectContaining({ request: {
     path: { message_id: id },
@@ -1310,6 +1316,18 @@ it('prevents a second visible execution card after an unconfirmed mount', async 
   expect(fake.mounts.filter(reply => reply.path.message_id === id)).toHaveLength(1);
   expect(service.events('reply', id)).toHaveLength(0);
   expect(sent()).toHaveLength(2);
+}, 12000);
+
+it('explains the missing final frame on the execution card without sending the unverified body', async () => {
+  const id = 'om_split_unframed';
+  vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', 'markerless_answer');
+  const h = await open(true, true, undefined, undefined, [allowed], 'stage2', true);
+  await h.inject(message(id));
+  await contents(id, 'Orca 已完成，正式正文缺少完整的校验标记');
+  expect(await row(id)).toMatchObject({ status: 'failed_terminal', answerVerificationFailure: 'reply_frame',
+    answerTerminal: { turn: 'own', outcome: 'success' } });
+  expect((await row(id))?.verifiedAnswer).toBeUndefined();
+  expect(service.events('reply', id)).toHaveLength(0);
 }, 12000);
 
 it('keeps two reserved entries for an ordinary full count-limited answer window', async () => {
