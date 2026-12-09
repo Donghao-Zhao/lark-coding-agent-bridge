@@ -162,6 +162,20 @@ it('fails closed when a 98-entry baseline cannot survive the added tool in the f
   expect((await calls()).map(x => x.verb)).toEqual(['read', 'send', 'wait', 'read']);
 });
 
+it('verifies the 97 retained baseline rows when a shell call fills the 100-entry read', async () => {
+  const entries = Array.from({ length: 120 }, (_, i) => ({ ...history[i % 2]!, text: 'old ' + i }));
+  await setup('production shell tool', entries);
+  const result = await run();
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout).answer).toBe(answer + '\n\n工具 · shell 已完成（1 次）');
+});
+
+it('rejects a changed retained baseline in the same full window', async () => {
+  const entries = Array.from({ length: 120 }, (_, i) => ({ ...history[i % 2]!, text: 'old ' + i }));
+  await setup('modified history with shell', entries);
+  expectRefusal(await run());
+});
+
 it('uses the retained boundary even when read limited the old history', async () => {
   const entries = Array.from({ length: 120 }, (_, i) => ({ ...history[i % 2]!, text: 'old ' + i }));
   await setup('normal', entries);

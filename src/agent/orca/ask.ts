@@ -192,21 +192,28 @@ function verifiedAnswer(
   const toolRequest = !!trialNative || !!toolOptIn;
   const boundary = uniqueUserOpener(after.entries, prompt);
   const older = boundary - before.entries.length;
-  const prefix = after.entries.slice(older, boundary);
   const suffix = after.entries.slice(boundary);
+  // Ordinary reads reserve two slots for the opener and reply. Completed
+  // tools can displace the oldest entries when both reads fill their limits.
+  const evictedFromFullWindow = !toolRequest && older < 0 && boundary > 0 && before.limited && after.limited &&
+    before.entries.length === orcaBaselineReadLimit(false) && after.entries.length === readLimit &&
+    suffix.length <= maxToolEntries + 2;
+  const prefix = after.entries.slice(Math.max(0, older), boundary);
+  const baseline = evictedFromFullWindow ? before.entries.slice(-boundary) : before.entries;
   const user = suffix[0];
   const assistant = suffix.at(-1);
   const interior = suffix.slice(1, -1);
   const approvals = toolRequest ? interior.filter(entry => entry.kind === 'approval' && entry.pending === false &&
     typeof entry.text === 'string' && Object.keys(entry).every(key => ['kind', 'pending', 'text'].includes(key))) : [];
   const tools = interior.filter(entry => !approvals.includes(entry));
-  // Both reads end at newest. With an omitted prefix, require the ENTIRE baseline to survive.
+  // Both reads end at newest. Compare every baseline entry still in view.
   // A wider read can restore older rows before the retained suffix.
   const restoredPrefix = before.limited && !after.limited && older > 0;
   const shortenedTool = toolRequest && !before.limited && after.limited && tools.some(entry => entry.shortened === true);
-  if (older < 0 || older > 0 && (!before.limited || JSON.stringify(after.entries.slice(0, older)).includes(nonce)) ||
+  if (older < 0 && !evictedFromFullWindow ||
+      older > 0 && (!before.limited || JSON.stringify(after.entries.slice(0, older)).includes(nonce)) ||
       toolRequest && (tools.length > maxToolEntries || approvals.length > maxToolEntries) ||
-      !isDeepStrictEqual(before.entries, prefix) || before.limited !== after.limited && !restoredPrefix && !shortenedTool ||
+      !isDeepStrictEqual(baseline, prefix) || before.limited !== after.limited && !restoredPrefix && !shortenedTool ||
       suffix.length < 2 || !completeMessage(user, 'user') || user.text !== prompt ||
       !tools.every(entry => validCompletedTool(entry, toolRequest, !!toolOptIn)) || !completeMessage(assistant, 'assistant')) {
     throw new Error('Orca read window changed or lost the exact user and complete final answer.');
