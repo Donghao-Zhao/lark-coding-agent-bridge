@@ -1,3 +1,4 @@
+import { posix, win32 } from 'node:path';
 import { redactDiagnosticText } from '../../core/logger';
 import { isRecord } from './prepared';
 
@@ -62,6 +63,16 @@ export const ORCA_TRACE_TEXT_LIMIT = 32_768;
 const redacted = '[REDACTED]';
 const maxRedactionDepth = 12;
 const sensitiveField = (key: string) => sensitive.test(key) || /^(?:env|environment|headers)$/iu.test(key);
+
+function privateWorkingDirectory(key: string, value: unknown): boolean {
+  if (typeof value !== 'string' ||
+      !/^(?:cwd|workdir|workingdir|workingdirectory)$/iu.test(withoutControls(key).replace(/[\s_-]/gu, ''))) return false;
+  const directory = withoutControls(value).trim();
+  // A filesystem root by itself does not identify a workspace. Including it
+  // in the echo set would mask otherwise unrelated paths.
+  if (/^(?:[A-Za-z]:)?[/\\]+$/u.test(directory)) return false;
+  return posix.isAbsolute(directory) || win32.isAbsolute(directory);
+}
 type KnownValues = { values: Set<string>; characters: number; incomplete?: true };
 type RedactionContext = { curl?: boolean; known?: KnownValues; echoes?: RegExp };
 
@@ -148,7 +159,7 @@ function redactInput(input: unknown, context: RedactionContext, depth = 0): unkn
   if (!isRecord(input)) return input;
   return Object.fromEntries(Object.entries(input).map(([key, value]) => {
     const visibleKey = redactOrcaTraceText(key, false, context.echoes);
-    if (!sensitiveField(key)) return [visibleKey, redactInput(value, context, depth + 1)];
+    if (!sensitiveField(key) && !privateWorkingDirectory(key, value)) return [visibleKey, redactInput(value, context, depth + 1)];
     rememberSensitiveValues(context.known, value, depth + 1);
     return [visibleKey, redacted];
   }));

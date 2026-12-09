@@ -170,6 +170,28 @@ it('withholds an incomplete structured output head before it loses field context
   expect(log.output).toBe('[INFO] job started');
 });
 
+it.each([
+  ['cwd', '/SYNTHETIC/PRIVATE/PACKAGE/PATH'],
+  ['working_directory', '/SYNTHETIC/PRIVATE/WORK DIRECTORY'],
+  ['workingDirectory', 'C:\\SYNTHETIC\\PRIVATE\\WORKDIR'],
+])('masks an absolute %s and its echoes while retaining unrelated details', (field, directory) => {
+  const input = JSON.stringify({ command: 'printf ' + directory, options: { [field]: directory, description: 'public ' + directory },
+    path: '/fixture/public.txt' });
+  const output = JSON.stringify({ result: 'printed ' + directory, path: '/fixture/public.txt' });
+  const trace = orcaTraceTool({ name: 'shell', state: 'completed', input, output: { head: output } }, false);
+  expect(trace.command).toBe('printf [REDACTED]');
+  expect(JSON.parse(trace.input!)).toEqual({ command: 'printf [REDACTED]',
+    options: { [field]: '[REDACTED]', description: 'public [REDACTED]' }, path: '/fixture/public.txt' });
+  expect(JSON.parse(trace.output!)).toEqual({ result: 'printed [REDACTED]', path: '/fixture/public.txt' });
+});
+
+it('keeps relative working directories, null metadata and generic path arguments', () => {
+  const input = { command: 'printf public', cwd: 'packages/example', workingDirectory: null, path: '/fixture/public.txt' };
+  const trace = orcaTraceTool({ name: 'shell', state: 'completed', input, output: { head: 'public result' } }, false);
+  expect(JSON.parse(trace.input!)).toEqual(input);
+  expect(trace.output).toBe('public result');
+});
+
 it('masks a credential echoed into command text, other arguments and output', () => {
   const trace = orcaTraceTool({ name: 'shell', state: 'completed',
     input: { command: 'printf ' + canary, environment: { DEMO: canary }, description: 'fixture ' + canary },
