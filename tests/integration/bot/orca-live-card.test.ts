@@ -20,6 +20,7 @@ import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import { log } from '../../../src/core/logger';
 import { createRuntimeAgent } from '../../../src/runtime/agent-runtime';
 import { SessionStore } from '../../../src/session/store';
+import { canonicalizeJcs } from '../../../src/session/jcs';
 import { WorkspaceStore } from '../../../src/workspace/store';
 import { allowed, appId, barrier, FeishuService, listed, message, offlineChannel, other, owner,
   readLines, type Reply } from '../../fixtures/cp4-working-reaction-channel';
@@ -267,7 +268,9 @@ function ownReactions(id: string) {
 }
 
 async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Socket, direction: 'tail' | 'before', before?: number) => Promise<unknown> | unknown,
-  version = '1.4.298', timeoutMs?: number, trialText?: string, onItem?: (id: string) => unknown, observe = true) {
+  version = '1.4.298', timeoutMs?: number, trialText?: string, onItem?: (id: string) => unknown, observe = true,
+  onCancel?: (params: { envelope: { sessionId: string; expectedRuntimeFence: number; clientOperationId: string; payloadFingerprint: string };
+    turnId: string }, socket: Socket) => unknown) {
   vi.stubEnv('CP4_FAKE_ORCA_SCENARIO', 'thought_answer');
   const path = await mkdtemp('/tmp/g98-');
   const endpoint = join(path, 'local.sock');
@@ -293,9 +296,9 @@ async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Sock
         const req = JSON.parse(pending);
         expect(req.authToken).toBe(authToken);
         calls.push(req.method);
-        const r = await row(id);
+        const r = await row(onCancel && sent().length > 1 ? 'om_desktop_next' : id);
         expect(r).toMatchObject({ sendGate: 'started', accepted: { runtimeId } });
-        expect(sent()).toHaveLength(1);
+        expect(sent().length).toBeGreaterThanOrEqual(1);
         const a = r!.accepted!;
         expect(a.chat?.commandFingerprint).toBeTruthy();
         if (req.method === 'agentSession.history') {
@@ -306,6 +309,11 @@ async function openThought(id: string, onHistory: (a: OrcaAccepted, socket: Sock
         } else if (req.method === 'agentSession.item' && onItem) {
           expect(req.params.sessionId).toBe(a.chat!.sessionId);
           expect(req.expectedRuntimeSource).toEqual({ runtimeId, sourceId });
+        } else if (req.method === 'agentSession.cancel' && onCancel) {
+          expect(req.expectedRuntimeSource).toEqual({ runtimeId, sourceId });
+          const result = await onCancel(req.params, socket);
+          if (!socket.destroyed) socket.end(JSON.stringify({ id: req.id, ok: true, _meta: { runtimeId }, result }) + '\n');
+          return;
         } else expect(req.method).toBe('status.get');
         const result = req.method === 'status.get' ? { runtimeId, appVersion: version, hostDescriptor: { installationId: sourceId } }
           : req.method === 'agentSession.item' ? await onItem!(req.params.itemId) :
@@ -910,6 +918,96 @@ it('binds the stop button to the authenticated card and records exactly one dura
     expect(logged).not.toContain(privateValue);
   }
 }, 12_000);
+
+it.runIf(process.platform === 'darwin').each(['text-shared', 'card', 'lost-receipt', 'changed-turn', 'cleared'] as const)(
+  'only attempts the original named Desktop Stop through %s', async mode => {
+    const id = 'om_desktop_original';
+    const turnId = '01a259e7-fcba-7612-b5ed-82501c0a9a43';
+    let stopReads = 0;
+    let writes = 0;
+    let interrupted = false;
+    const stale = mode === 'changed-turn' || mode === 'cleared';
+    const shared = mode === 'text-shared' || mode === 'lost-receipt';
+    const h = await openThought(id, async a => {
+      const sample = thoughtHistory(a, 1, 'running');
+      const original = sample.page.submissions[0]!;
+      const body = sample.page.latestTurn.turn;
+      const turn = Object.assign(body, { turnId });
+      if (shared) sample.page.submissions.push({ ...original, clientMessageId: 'different-steer', providerItemId: 'orca:different-steer',
+        ...{ answeredInTurn: { via: 'steer', turnItemId: sample.page.latestTurn.itemId } } });
+      if ((await row(id))?.stopRequestedBy && ++stopReads >= 2 && stale) {
+        if (mode === 'cleared') sample.page.epoch = 'replaced-epoch';
+        else turn.turnId = '01a259e7-fcba-7612-b5ed-82501c0a9a44';
+      }
+      if (interrupted) Object.assign(turn, { state: 'interrupted', outcome: 'cancellation' });
+      return sample;
+    }, '1.4.298', 15_000, 'tokA', undefined, true, async (params, socket) => {
+      writes++;
+      const current = (await row(id))!;
+      const sessionId = current.accepted!.chat!.sessionId;
+      const expectedRuntimeFence = current.accepted!.chat!.fence + 1;
+      expect(params.turnId).toBe(turnId);
+      expect(params.envelope).toEqual({ sessionId, expectedRuntimeFence,
+        clientOperationId: expect.stringMatching(/^\d{13}-[0-9a-f]{32}$/),
+        payloadFingerprint: createHash('sha256').update(canonicalizeJcs({ method: 'agentSession.cancel', sessionId,
+          fields: { turnId } })).digest('hex') });
+      expect(current.desktopStop).toEqual({ state: 'reserved', turn: { turnId, itemId: 'codex:current-turn', fence: expectedRuntimeFence } });
+      interrupted = true;
+      if (mode === 'lost-receipt') socket.destroy();
+      return { ok: true, replayed: false, value: { turnId, cancelled: true } };
+    });
+    await vi.waitFor(() => expect(fake.content(id)).toContain('停答'), poll);
+    const payload = actionValue(id, '停答')!;
+    const reply = (await row(id))!.dmLiveCard!.replyId!;
+    const stopText = (key: string, sender = owner, target = id) => {
+      const incoming = message(key, { sender, text: '/stop' });
+      incoming.message.parent_id = target;
+      return h.inject(incoming);
+    };
+    await h.click(reply, 'oc_dm_' + owner, other, payload);
+    await stopText('om_wrong_identity', other);
+    await stopText('om_wrong_target', owner, 'om_unrelated');
+    expect((await row(id))?.desktopStop).toBeUndefined();
+    expect(writes).toBe(0);
+    if (mode === 'card') await h.click(reply, 'oc_dm_' + owner, owner, payload);
+    else await stopText('om_desktop_stop');
+    await stopText('om_desktop_stop');
+    await h.click(reply, 'oc_dm_' + owner, owner, payload);
+    await vi.waitFor(async () => expect((await row(id))?.desktopStop?.state).toBe(stale ? 'unknown' : mode === 'lost-receipt' ? 'unknown' : 'accepted'), poll);
+    expect(writes).toBe(stale ? 0 : 1);
+    const snapshots = process.env.ITEM123_TEST_SNAPSHOT_DIR;
+    if (mode === 'lost-receipt') {
+      if (snapshots) await copyFile(ledger.filePath, join(snapshots, 'lost-receipt-before-restart.json'));
+      await channel?.disconnect();
+      const reconnected = await open(true, true, true, 15_000, [owner]);
+      await vi.waitFor(() => expect(waits(h.a.requestId)).toHaveLength(2), poll);
+      expect(writes).toBe(1);
+      expect((await row(id))?.desktopStop?.state).toBe('unknown');
+      if (snapshots) await copyFile(ledger.filePath, join(snapshots, 'lost-receipt-after-restart.json'));
+      Object.assign(h, reconnected);
+    }
+    if (!stale) await writeFile(marker('override-wait.json'), JSON.stringify({ code: 0, wanted: h.a.requestId,
+      wire: { ok: true, _meta: { runtimeId: h.a.runtimeId }, result: { requestId: h.a.requestId, orcaSessionId: h.a.orcaSessionId,
+        status: 'done', turn: shared ? 'shared' : 'own', outcome: 'cancellation' } } }));
+    await release('wait');
+    await vi.waitFor(() => expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' }), poll);
+    if (!stale) {
+      const settled = shared ? { desktopStop: { state: 'stopped', shared: { homeSettled: true, proof: { turn: 'shared', desktopStop: { turnId } } } } }
+        : { desktopStop: { state: 'stopped' }, bodylessHomeSettled: true };
+      await vi.waitFor(async () => expect(await row(id)).toMatchObject(settled), poll);
+      if (snapshots) await copyFile(ledger.filePath, join(snapshots, mode + '-settled.json'));
+    }
+    await contents(id, '已停止发送答案');
+    expect((await row(id))?.sentReply).toBeUndefined();
+    await stopText('om_late_stop');
+    await h.click(reply, 'oc_dm_' + owner, owner, payload);
+    await release('wait');
+    await h.inject(message('om_desktop_next', { sender: owner, text: 'tokB' }));
+    await delivered('om_desktop_next');
+    expect(sent()).toHaveLength(2);
+    expect(writes).toBe(stale ? 0 : 1);
+    expect(h.errors).toEqual([]);
+  }, 16_000);
 
 it.runIf(process.platform === 'darwin')('keeps the pure Thought lifecycle for an ordinary owner DM', async () => {
   const id = 'om_owner_thought';
@@ -1529,6 +1627,7 @@ it.runIf(process.platform === 'darwin').each(['answer', 'stop', 'revocation', 'r
     const stalled = gate(), reply = gate(), closed = gate();
     let n = 0;
     const h = await openThought(id, async (a, socket) => {
+      if (mode === 'stop' && (await row(id))?.stopRequestedBy) return thoughtHistory(a, 2, 'completed');
       if (++n > 1) {
         socket.once('close', () => closed.release());
         stalled.release();

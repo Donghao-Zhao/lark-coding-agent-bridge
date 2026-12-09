@@ -1,10 +1,13 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { canonicalizeJcs } from '../../session/jcs';
 import type { OrcaAccepted } from './checkpoint';
+import { desktopTurnFromHistory, type OrcaDesktopTurn } from './desktop-stop-proof';
 import { isRecord } from './prepared';
 import type { OrcaExecutionExpectation } from './tool-trial';
 import { canReadOrcaThought, expandOrcaTraceItem, ORCA_THOUGHT_HISTORY_LIMIT, ORCA_THOUGHT_HISTORY_PAGES, projectOrcaThoughtHistory,
@@ -20,7 +23,7 @@ const fenced = { kind: 'fenced' } as const;
 
 type Endpoint = { runtimeId: string; path: string; authToken: string };
 type Source = { runtimeId: string; sourceId: string };
-type Method = 'status.get' | 'agentSession.history' | 'agentSession.item';
+type Method = 'status.get' | 'agentSession.history' | 'agentSession.item' | 'agentSession.cancel';
 
 class RuntimeFence extends Error {}
 class InterruptedHistoryRead extends Error {}
@@ -57,7 +60,7 @@ async function readEndpoint(path: string, runtimeId: string): Promise<Endpoint> 
 }
 
 function localRpc(endpoint: Endpoint, method: Method, signal: AbortSignal, options: {
-  source?: Source; params?: Record<string, unknown>; deadline: number; maxBytes?: number;
+  source?: Source; params?: Record<string, unknown>; deadline: number; maxBytes?: number; mayWrite?: () => boolean;
 }): Promise<{ result: unknown; bytes: number }> {
   if (signal.aborted) return Promise.reject(new Error('orca-thought-cancelled'));
   const timeoutMs = Math.ceil(options.deadline - performance.now());
@@ -97,6 +100,8 @@ function localRpc(endpoint: Endpoint, method: Method, signal: AbortSignal, optio
     socket.once('connect', () => {
       if (signal.aborted) return unavailable();
       if (performance.now() >= options.deadline) return finish(new RuntimeFence());
+      try { if (options.mayWrite?.() === false) return unavailable(); }
+      catch { return unavailable(); }
       sent = true;
       socket.write(JSON.stringify({ id, authToken: endpoint.authToken, method, params: options.params,
         expectedRuntimeSource: options.source }) + '\n');
@@ -125,6 +130,71 @@ function localRpc(endpoint: Endpoint, method: Method, signal: AbortSignal, optio
       }
     });
   });
+}
+
+async function localProfile() {
+  const path = await realpath(process.env.ORCA_USER_DATA_PATH || join(homedir(), 'Library', 'Application Support', 'orca'));
+  const launchedFrom = process.env.ORCA_RUNTIME_SOURCE_PROFILE_PATH;
+  if (launchedFrom && await realpath(launchedFrom) !== path) throw new RuntimeFence();
+  return path;
+}
+
+async function readSource(endpoint: Endpoint, signal: AbortSignal, deadline: number): Promise<Source> {
+  const { result: status } = await localRpc(endpoint, 'status.get', signal, { deadline });
+  if (!isRecord(status) || status.appVersion !== supportedVersion || status.runtimeId !== endpoint.runtimeId ||
+      !isRecord(status.hostDescriptor) || typeof status.hostDescriptor.installationId !== 'string' ||
+      !status.hostDescriptor.installationId) throw new RuntimeFence();
+  return { sourceId: status.hostDescriptor.installationId, runtimeId: endpoint.runtimeId };
+}
+
+async function desktopStopObservation(accepted: OrcaAccepted, signal: AbortSignal) {
+  const deadline = performance.now() + socketDeadlineMs;
+  const profile = await localProfile();
+  const endpoint = await readEndpoint(profile, accepted.runtimeId);
+  const source = await readSource(endpoint, signal, deadline);
+  const expectedSource = process.env.ORCA_RUNTIME_SOURCE_ID;
+  if (expectedSource && expectedSource !== source.sourceId) throw new RuntimeFence();
+  const read = async (stopped?: OrcaDesktopTurn, idle = false) => {
+    const { result } = await localRpc(endpoint, 'agentSession.history', signal, { source, deadline,
+      params: { sessionId: accepted.chat!.sessionId, direction: 'tail', limit: ORCA_THOUGHT_HISTORY_LIMIT } });
+    if (idle && (!isRecord(result) || !isRecord(result.page) || result.page.working !== false ||
+        !Array.isArray(result.page.actionablePromptIds) || result.page.actionablePromptIds.length !== 0)) return;
+    return desktopTurnFromHistory(result, accepted, stopped);
+  };
+  return { endpoint, source, profile, deadline, read };
+}
+
+/** Only the original native turn may be dispatched. A lost response never triggers another write. */
+export async function stopOrcaDesktopTurn(accepted: OrcaAccepted, signal: AbortSignal,
+  claim: (turn: OrcaDesktopTurn) => Promise<boolean>, allowed: () => boolean): Promise<'accepted' | 'unknown' | undefined> {
+  if (process.platform !== 'darwin' || !canReadOrcaThought(accepted)) return;
+  let attempted = false;
+  try {
+    const { endpoint, source, profile, deadline, read } = await desktopStopObservation(accepted, signal);
+    const turn = await read();
+    if (!turn || !await claim(turn) || !isDeepStrictEqual(turn, await read()) ||
+        !isDeepStrictEqual(endpoint, await readEndpoint(profile, accepted.runtimeId))) return;
+    const method = 'agentSession.cancel';
+    const { sessionId } = accepted.chat!;
+    const fields = { turnId: turn.turnId };
+    const envelope = {
+      sessionId, clientOperationId: `${Date.now()}-${randomUUID().replaceAll('-', '')}`, expectedRuntimeFence: turn.fence,
+      payloadFingerprint: createHash('sha256').update(canonicalizeJcs({ method, sessionId, fields })).digest('hex'),
+    };
+    const { result } = await localRpc(endpoint, method, signal, { source, deadline, params: { envelope, ...fields },
+      mayWrite: () => (attempted = allowed()) });
+    return isRecord(result) && result.ok === true && result.replayed === false && isRecord(result.value) &&
+      result.value.turnId === turn.turnId && result.value.cancelled === true ? 'accepted' : 'unknown';
+  } catch {
+    return attempted ? 'unknown' : undefined;
+  }
+}
+
+export async function verifyOrcaDesktopStop(accepted: OrcaAccepted, turn: OrcaDesktopTurn, signal: AbortSignal, idle = false): Promise<boolean> {
+  if (process.platform !== 'darwin' || !canReadOrcaThought(accepted)) return false;
+  try {
+    return !!await (await desktopStopObservation(accepted, signal)).read(turn, idle);
+  } catch { return false; }
 }
 
 const sequence = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -220,18 +290,12 @@ export function createOrcaThoughtReader() {
     previous?: OrcaThoughtSnapshot, rich = false, reconcile = false, trial?: OrcaExecutionExpectation): Promise<OrcaThoughtSample> => {
     if (process.platform !== 'darwin' || !canReadOrcaThought(accepted)) return fenced;
     try {
-      const path = await realpath(process.env.ORCA_USER_DATA_PATH || join(homedir(), 'Library', 'Application Support', 'orca'));
-      const launchedFrom = process.env.ORCA_RUNTIME_SOURCE_PROFILE_PATH;
-      if (launchedFrom && await realpath(launchedFrom) !== path) return fenced;
+      const path = await localProfile();
       const endpoint = await readEndpoint(path, accepted.runtimeId);
       if (!source || previousPath !== path || source.runtimeId !== endpoint.runtimeId) {
-        const { result: status } = await localRpc(endpoint, 'status.get', signal,
-          { deadline: Math.min(observationDeadline, performance.now() + socketDeadlineMs) });
-        if (!isRecord(status) || status.appVersion !== supportedVersion || status.runtimeId !== accepted.runtimeId ||
-            !isRecord(status.hostDescriptor) || typeof status.hostDescriptor.installationId !== 'string' ||
-            !status.hostDescriptor.installationId) return fenced;
-        if (source?.runtimeId === endpoint.runtimeId && source.sourceId !== status.hostDescriptor.installationId) return fenced;
-        source = { sourceId: status.hostDescriptor.installationId, runtimeId: accepted.runtimeId };
+        const activeSource = await readSource(endpoint, signal, Math.min(observationDeadline, performance.now() + socketDeadlineMs));
+        if (source?.runtimeId === endpoint.runtimeId && source.sourceId !== activeSource.sourceId) return fenced;
+        source = activeSource;
         previousPath = path;
       }
       const stamp = process.env.ORCA_RUNTIME_SOURCE_ID;

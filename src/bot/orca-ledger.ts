@@ -7,6 +7,7 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof, matchesOrcaTerminal,
   type OrcaTerminal, type OrcaWaitDisplay } from '../agent/orca/checkpoint';
 import { validateOrcaSession, validateOrcaText } from '../agent/orca/send';
+import { validDesktopTurn, type OrcaDesktopTurn } from '../agent/orca/desktop-stop-proof';
 import { frame } from '../agent/orca/prepared';
 import { isExecutionTrialGrant, orcaToolQuestion, validOrcaToolTrialGrant, validOrcaToolTrialProfile,
   type OrcaExecutionTrialGrant, type OrcaToolTrialGrant, type OrcaTrialGrant } from '../agent/orca/tool-trial';
@@ -73,6 +74,10 @@ type Failure = { phase: OrcaLedgerPhase; reasonCode: string; at: number };
 export type StopNotice = 'choose_source' | 'not_admitted' | 'admission_unknown' |
   'answer_suppressed' | 'reply_unknown' | 'already_sent';
 type StopAck = { notice: StopNotice; state: 'claimed' | 'sent' | 'unknown' | 'denied'; replyId?: string };
+export type DesktopStopNotice = 'accepted' | 'stopped';
+type DesktopStop = { state: 'pending' | 'unavailable' } |
+  { state: 'reserved' | 'unknown' | 'accepted'; turn: OrcaDesktopTurn } |
+  { state: 'stopped'; turn: OrcaDesktopTurn; shared?: { proof: OrcaTerminal; homeSettled?: true } };
 
 type TypingPhase = 'pending' | 'add_unknown' | 'present' | 'remove_unknown' | 'settled';
 export type OrcaReactionType = 'OneSecond' | 'Typing';
@@ -126,6 +131,7 @@ export interface OrcaLedgerRecord {
   dmDisplay?: { oneSecond: OrcaTypingState; observation?: OrcaWaitDisplay };
   dmLiveCard?: OrcaLiveCardState;
   stopRequestedBy?: string;
+  desktopStop?: DesktopStop;
   stopHomeSettled?: true;
   /** Exact own-success proof for the accepted /stop request. Retains the legacy field name. */
   stoppedTerminal?: OrcaTerminal;
@@ -135,7 +141,7 @@ export interface OrcaLedgerRecord {
   /** Exact own failure/refusal proof; it cannot authorize an answer body. */
   bodylessTerminal?: OrcaTerminal;
   bodylessHomeSettled?: true;
-  stopCommand?: { targetKey?: string; ack?: StopAck; cardReply?: string };
+  stopCommand?: { targetKey?: string; ack?: StopAck; cardReply?: string; desktopNotice?: DesktopStopNotice };
 }
 
 export const orcaRecordTrial = (r: OrcaLedgerRecord) => r.executionTrial ?? r.toolTrial;
@@ -241,8 +247,12 @@ export interface OrcaMessageLedger {
   stopTyping(key: string, shouldStop: (source: OrcaLedgerSource) => boolean, typingOnly?: true): Promise<OrcaLedgerRecord>;
   startStageTypingCreate(key: string, sample: OrcaWaitDisplay, start: StartReaction): Promise<void>;
   startStageOneSecondCreate(key: string, start: StartReaction, currentWait?: (record: OrcaLedgerRecord) => OrcaWaitDisplay | undefined): Promise<void>;
-  recordStop(input: Inbound, targetId: string | undefined, allowed: StopAccess,
+  recordStop(input: Inbound & { desktopStop?: true }, targetId: string | undefined, allowed: StopAccess,
     card?: { replyId: string; token: string; allowed(record: OrcaLedgerRecord): boolean }): Promise<OrcaLedgerRecord | undefined>;
+  reserveDesktopStop(key: string, accepted: OrcaAccepted, turn: OrcaDesktopTurn, allowed: DesktopStopAccess): Promise<boolean>;
+  finishDesktopStop(key: string, turn: OrcaDesktopTurn | undefined, state: 'unknown' | DesktopStopNotice): Promise<OrcaLedgerRecord>;
+  latestSettledDesktopStop(appId: string, sessionId: string): Promise<{ accepted: OrcaAccepted; turn: OrcaDesktopTurn } | undefined>;
+  claimDesktopStopNotice(key: string, allowed: DesktopStopAccess): Promise<{ target: OrcaLedgerRecord; notice: DesktopStopNotice } | undefined>;
   listStopAcks(appId: string): Promise<OrcaLedgerRecord[]>;
   claimStopAck(key: string, allowed: StopAccess): Promise<{ record: OrcaLedgerRecord; notice?: StopNotice }>;
   finishStopAck(key: string, replyId?: string): Promise<OrcaLedgerRecord>;
@@ -251,6 +261,7 @@ export interface OrcaMessageLedger {
 }
 
 type StopAccess = (source: OrcaLedgerSource) => boolean;
+type DesktopStopAccess = (target: OrcaLedgerRecord, command: OrcaLedgerRecord) => boolean;
 
 class LedgerError extends Error {}
 class ReactionStartBusy extends LedgerError {
@@ -333,6 +344,27 @@ function sameStopSource(command: OrcaLedgerRecord, target: OrcaLedgerRecord): bo
     command.scopeId === target.scopeId && command.orcaSessionId === target.orcaSessionId &&
     !!origin && !!targetOrigin && origin.senderOpenId === targetOrigin.senderOpenId &&
     (a.chatType === 'p2p' || !!origin.mentionedOpenId && origin.mentionedOpenId === targetOrigin.mentionedOpenId);
+}
+
+function hasActiveReceipt(r: OrcaLedgerRecord) {
+  return r.accepted?.chat && !r.verifiedAnswer && !r.answerTerminal && !r.bodylessTerminal && !r.stoppedTerminal &&
+    !r.outboundClaim && !r.sentReply && (r.status === 'send_accepted' || r.uncertainty?.phase === 'answer');
+}
+
+function matchesDesktopTerminal(r: OrcaLedgerRecord, proof: OrcaTerminal) {
+  return proof.status !== 'done' || !proof.desktopStop || r.desktopStop?.state === 'stopped' &&
+    equal(r.desktopStop.turn, proof.desktopStop);
+}
+
+// An older Bridge can still read the terminal row and will respect its Home
+// fence. Only Desktop-aware releases interpret the shared cancellation proof.
+export function desktopSharedTerminal(r: OrcaLedgerRecord) {
+  return r.desktopStop?.state === 'stopped' ? r.desktopStop.shared : undefined;
+}
+
+export function pendingBodylessHomeProof(r: OrcaLedgerRecord) {
+  const shared = desktopSharedTerminal(r);
+  return shared ? shared.homeSettled ? undefined : shared.proof : r.bodylessHomeSettled ? undefined : r.bodylessTerminal;
 }
 
 function stopNotice(target?: OrcaLedgerRecord): StopNotice {
@@ -538,14 +570,29 @@ function validateRecord(r: OrcaLedgerRecord): void {
     (r.stopRequestedBy || !hasOwnSuccessfulTurn(r.stoppedTerminal)));
   check(r.stopHomeSettled === undefined || r.stopHomeSettled === true && r.stopRequestedBy && !r.outboundClaim &&
     (stoppedBeforeAdmission(r) || r.verifiedAnswer));
+  if (r.desktopStop) {
+    const stop = r.desktopStop;
+    const shared = desktopSharedTerminal(r);
+    check(r.stopRequestedBy && r.prepared && !r.stopCommand &&
+      ('turn' in stop ? Object.keys(stop).length === (shared ? 3 : 2) && r.accepted?.chat && validDesktopTurn(stop.turn) &&
+        stop.turn.fence >= r.accepted.chat.fence && ['reserved', 'unknown', 'accepted', 'stopped'].includes(stop.state) :
+        Object.keys(stop).length === 1 && (stop.state === 'pending' || stop.state === 'unavailable')));
+    if (shared) check(r.accepted && r.status === 'failed_terminal' && r.terminalFailure?.phase === 'answer' &&
+      r.terminalFailure.reasonCode === 'terminal' && !r.bodylessTerminal && !r.stoppedTerminal && !r.verifiedAnswer &&
+      shared.proof.status === 'done' && shared.proof.turn === 'shared' && isBodylessTerminalProof(r.accepted, shared.proof) &&
+      matchesDesktopTerminal(r, shared.proof) && (shared.homeSettled === undefined || shared.homeSettled === true) &&
+      Object.keys(shared).length === (shared.homeSettled ? 2 : 1));
+  }
   if (r.stopCommand) {
-    const { targetKey, ack, cardReply } = r.stopCommand;
+    const { targetKey, ack, cardReply, desktopNotice } = r.stopCommand;
     check(r.status === 'received' && !r.typing && !r.stopRequestedBy && r.inboundText === '/stop' &&
       (r.source.original || r.source.stopOrigin) &&
       (cardReply === undefined || !!targetKey && id(cardReply) && r.source.chatType === 'p2p') &&
       (targetKey === undefined || typeof targetKey === 'string'));
     check(ack === undefined || stopNotices.has(ack.notice) && ['claimed', 'sent', 'unknown', 'denied'].includes(ack.state) &&
       (ack.state === 'sent' ? id(ack.replyId) : ack.replyId === undefined));
+    check(desktopNotice === undefined || !!targetKey && ack && ack.state !== 'denied' &&
+      (desktopNotice === 'accepted' || desktopNotice === 'stopped'));
   }
   check(integer(r.createdAt) && integer(r.updatedAt) && r.updatedAt >= r.createdAt &&
     integer(r.revision) && r.revision > 0);
@@ -624,7 +671,7 @@ function validateRecord(r: OrcaLedgerRecord): void {
         !r.verifiedAnswer && !r.stoppedTerminal && !r.bodylessTerminal && !r.outboundClaim && !r.sentReply);
     } else if (r.bodylessTerminal !== undefined) {
       check(f.phase === 'answer' && f.reasonCode === 'terminal' && r.accepted &&
-        isBodylessTerminalProof(r.accepted, r.bodylessTerminal) && !r.verifiedAnswer &&
+        isBodylessTerminalProof(r.accepted, r.bodylessTerminal) && matchesDesktopTerminal(r, r.bodylessTerminal) && !r.verifiedAnswer &&
         (!r.stoppedTerminal || equal(r.stoppedTerminal, r.bodylessTerminal)) &&
         !r.answerTerminal && !r.outboundClaim && !r.sentReply);
     } else check(r.answerTerminal === undefined && r.answerHomeSettled === undefined && r.bodylessHomeSettled === undefined);
@@ -1360,23 +1407,29 @@ export function createOrcaMessageLedger(options: {
             : change(r, at, { bodylessTerminal: proof, bodylessHomeSettled: undefined });
         }
         if (r.status === 'failed_terminal' && r.terminalFailure?.reasonCode === 'terminal' &&
-            equal(r.bodylessTerminal, proof)) return r;
+            equal(r.bodylessTerminal ?? desktopSharedTerminal(r)?.proof, proof)) return r;
         if (!r.accepted || r.verifiedAnswer || r.stoppedTerminal || r.answerTerminal ||
             confirmed !== 'send_accepted' || phaseFor(confirmed) !== 'answer' ||
             !(r.status === 'send_accepted' || r.status === 'uncertain' && r.uncertainty?.phase === 'answer') ||
             r.stoppedTerminal !== undefined ||
-            !isBodylessTerminalProof(r.accepted, proof)) {
+            !isBodylessTerminalProof(r.accepted, proof) || !matchesDesktopTerminal(r, proof)) {
           rejection = 'invalid_state';
           return r;
         }
         const failure: Failure = { phase: 'answer', reasonCode: 'terminal', at };
+        const shared = proof.status === 'done' && proof.desktopStop && r.desktopStop?.state === 'stopped'
+          ? { desktopStop: { ...r.desktopStop, shared: { proof } } } : undefined;
         return change(r, at, { status: 'failed_terminal', terminalFailure: failure, nextRetryAt: undefined,
-          uncertainty: undefined, lastOutcome: { ...failure, kind: 'terminal' }, bodylessTerminal: proof,
-          bodylessHomeSettled: undefined });
+          uncertainty: undefined, lastOutcome: { ...failure, kind: 'terminal' },
+          ...(shared ?? { bodylessTerminal: proof, bodylessHomeSettled: undefined }) });
       });
       return rejection ? { applied: false, reason: rejection, record } : { applied: true, record };
     },
     settleBodylessHome: (key, proof) => update(key, (r, at) => {
+      const shared = desktopSharedTerminal(r);
+      if (r.desktopStop?.state === 'stopped' && shared && equal(shared.proof, proof)) {
+        return shared.homeSettled ? r : change(r, at, { desktopStop: { ...r.desktopStop, shared: { proof, homeSettled: true } } });
+      }
       requireThat(r.status === 'failed_terminal' && r.bodylessTerminal && r.accepted &&
         equal(r.bodylessTerminal, proof) && isBodylessTerminalProof(r.accepted, proof), 'conflict');
       return r.bodylessHomeSettled ? r : change(r, at, { bodylessHomeSettled: true });
@@ -1478,16 +1531,66 @@ export function createOrcaMessageLedger(options: {
         if (target.stopRequestedBy) return command;
         // Keep the body revision intact while a send receipt or outbound HTTP
         // result is in flight. Only the still-unclaimed work can be cancelled.
-        const stopped = cleanupReactions({ ...target, stopRequestedBy: key });
         const unclaimed = (target.sendGate === 'prepared' || target.sendNotAdmitted) &&
           (target.status === 'send_prepared' || target.uncertainty?.lastConfirmedStatus === 'send_prepared');
+        const receiptCanArrive = target.sendGate === 'started' && !target.sendNotAdmitted && !target.accepted &&
+          (target.status === 'send_prepared' || target.uncertainty?.phase === 'send');
+        const stopped = cleanupReactions({ ...target, stopRequestedBy: key,
+          ...(input.desktopStop && (hasActiveReceipt(target) || receiptCanArrive) && { desktopStop: { state: 'pending' as const } }) });
         records[index] = target.status === 'received' || unclaimed
           ? terminal(stopped, Math.max(at, target.updatedAt), 'send', 'stopped') : stopped;
         return command;
       });
     },
+    async reserveDesktopStop(key, accepted, turn, allowed) {
+      let reserved = false;
+      await transact(key, (prior, _at, records) => {
+        const r = needed(prior);
+        const command = records.find(row => row.key === r.stopRequestedBy);
+        if (r.desktopStop?.state !== 'pending' || !hasActiveReceipt(r) || !equal(r.accepted, accepted) ||
+            command?.stopCommand?.targetKey !== key || !sameStopSource(command, r) || !allowed(r, command)) return r;
+        reserved = true;
+        // Commit before opening the mutation. A restart only has this named binding, never write authority.
+        return { ...r, desktopStop: { state: 'reserved', turn } };
+      });
+      return reserved;
+    },
+    finishDesktopStop: (key, turn, state) => update(key, r => {
+      const stop = r.desktopStop;
+      if (!turn) return stop?.state === 'pending' ? { ...r, desktopStop: { state: 'unavailable' } } : r;
+      if (!stop || !('turn' in stop) || !equal(turn, stop.turn) || stop.state === 'stopped' ||
+          stop.state !== 'reserved' && state !== 'stopped') return r;
+      return { ...r, desktopStop: { state, turn } };
+    }),
+    latestSettledDesktopStop: (appId, sessionId) => safe(async () => {
+      const record = (await readSnapshot(filePath)).reverse().find(r => r.appId === appId && r.orcaSessionId === sessionId &&
+        r.accepted && r.desktopStop?.state === 'stopped' && (r.desktopStop.shared?.homeSettled ||
+          r.bodylessHomeSettled && r.bodylessTerminal?.status === 'done' && r.bodylessTerminal.outcome === 'cancellation'));
+      if (record?.accepted && record.desktopStop?.state === 'stopped') {
+        return { accepted: record.accepted, turn: record.desktopStop.turn };
+      }
+    }),
+    async claimDesktopStopNotice(key, allowed) {
+      let claimed: { target: OrcaLedgerRecord; notice: DesktopStopNotice } | undefined;
+      await transact(key, (prior, at, records) => {
+        const r = needed(prior), command = r.stopCommand;
+        if (!command?.ack || command.ack.state === 'denied' || command.desktopNotice === 'stopped') return r;
+        const target = records.find(row => row.key === command.targetKey && row.stopRequestedBy === key);
+        const notice = target?.desktopStop?.state;
+        if (!target || notice !== 'accepted' && notice !== 'stopped' || notice === command.desktopNotice || !allowed(target, r)) return r;
+        claimed = { target, notice };
+        return change(r, at, { stopCommand: { ...command, desktopNotice: notice } });
+      });
+      return claimed;
+    },
     listStopAcks: appId => safe(async () => (await readSnapshot(filePath))
-      .filter(r => r.appId === appId && r.stopCommand && !r.stopCommand.ack)),
+      .filter((r, _, records) => {
+        if (r.appId !== appId || !r.stopCommand) return false;
+        if (!r.stopCommand.ack) return true;
+        if (r.stopCommand.ack.state === 'denied') return false;
+        const state = records.find(row => row.key === r.stopCommand?.targetKey && row.stopRequestedBy === r.key)?.desktopStop?.state;
+        return (state === 'accepted' || state === 'stopped') && state !== r.stopCommand.desktopNotice;
+      })),
     async claimStopAck(key, allowed) {
       let notice: StopNotice | undefined;
       const record = needed(await transact(key, (prior, at, records) => {
@@ -1523,7 +1626,7 @@ export function createOrcaMessageLedger(options: {
       .filter(r => !r.stopCommand && !r.stopHomeSettled && r.status !== 'outbound_sent' &&
         (r.status !== 'failed_terminal' || r.prepared && stoppedBeforeAdmission(r) ||
           r.terminalFailure?.reasonCode === 'answer_unverifiable' && !r.answerHomeSettled ||
-          r.bodylessTerminal && !r.bodylessHomeSettled ||
+          pendingBodylessHomeProof(r) ||
           r.terminalFailure?.reasonCode === 'terminal' && r.accepted && r.stoppedTerminal &&
           isBodylessTerminalProof(r.accepted, r.stoppedTerminal) && !r.bodylessHomeSettled))
       .sort((a, b) => a.createdAt - b.createdAt || (a.key < b.key ? -1 : Number(a.key > b.key)))),

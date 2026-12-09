@@ -4,12 +4,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import type { AgentAdapter, AgentEvent } from '../agent/types';
 import {
-  hasOwnSuccessfulTurn, inspectPreparedOrcaHome, isBodylessTerminalProof, isExclusiveTerminalProof, recoverBodylessOrcaTerminal,
+  hasOwnSuccessfulTurn, inspectPreparedOrcaHome, isBodylessTerminalProof, isExclusiveTerminalProof, matchesOrcaTerminal, recoverBodylessOrcaTerminal,
   recoverOrcaHomeAcceptance, recoverStoppedOrcaTerminal, releaseBodylessOrcaHome, releaseStoppedOrcaHome, releaseUnstartedOrcaHome,
   releaseVerifiedOrcaHome, type OrcaRunCheckpoint, type OrcaTerminal,
 } from '../agent/orca/checkpoint';
 import { acquireOrcaHome } from '../agent/orca/home-lock';
-import { createOrcaThoughtReader } from '../agent/orca/thought-local';
+import { createOrcaThoughtReader, stopOrcaDesktopTurn, verifyOrcaDesktopStop } from '../agent/orca/thought-local';
+import type { OrcaDesktopTurn } from '../agent/orca/desktop-stop-proof';
 import { frame, isRecord, validPrepared } from '../agent/orca/prepared';
 import { approvedOrcaToolTrial, executionTrialFromText, isExecutionTrialGrant, isOrcaToolRequest, orcaToolQuestion,
   validOrcaToolTrialProfile } from '../agent/orca/tool-trial';
@@ -17,7 +18,8 @@ import { claimNextOrcaAnswerRecoveryRequest, finishOrcaAnswerRecoveryRequest } f
 import { log } from '../core/logger';
 import type { ChatMode } from './chat-mode-cache';
 import type { OrcaLedgerRecord, OrcaLedgerSource, OrcaMessageLedger, StopNotice } from './orca-ledger';
-import { hasOrcaDmSource, hasOwnAnswerFailure, matchesWaitDisplay, orcaLedgerKey, orcaRecordTrial, stoppedBeforeAdmission } from './orca-ledger';
+import { desktopSharedTerminal, hasOrcaDmSource, hasOwnAnswerFailure, matchesWaitDisplay, orcaLedgerKey, orcaRecordTrial,
+  pendingBodylessHomeProof, stoppedBeforeAdmission } from './orca-ledger';
 import { replyToOrcaSource } from './orca-reply';
 import { orcaCardTransport, OrcaLiveCards } from './orca-live-card';
 import { isExactOrcaStop, orcaStopReplyTarget, orcaTopicRoot } from './orca-stop-source';
@@ -32,6 +34,10 @@ const stopNotices: Record<StopNotice, string> = {
   answer_suppressed: '已停止桥接发送这条提问的答案。Orca 运行取消未获确认。',
   reply_unknown: '这条提问的回复已进入发送流程，送达尚未确认。桥接不会重发。',
   already_sent: '这条提问的回复已发送。',
+};
+const desktopStopNotices = {
+  accepted: 'Orca 已接纳停止请求，正在核实该轮次是否停止。',
+  stopped: '已核实 Orca 的对应轮次停止。桌面 Stop 也可能中止同轮输入或暂停此会话的队列。',
 };
 
 interface DispatcherOptions {
@@ -54,7 +60,8 @@ interface DispatcherOptions {
  * durable at intake, and keep only the order of work in memory. */
 export class OrcaImDispatcher {
   private readonly keys = new Map<string, symbol>();
-  private readonly acks = new Set<string>();
+  private readonly acks = new Map<string, symbol>();
+  private readonly desktopStops = new Map<string, Promise<void>>();
   private readonly retries = new Map<string, { delayMs: number; at: number }>();
   private readonly targetedRecoveryAttempts = new Set<string>();
   private readonly stopSignal = new AbortController();
@@ -188,6 +195,13 @@ export class OrcaImDispatcher {
 
   private readonly allowedStop = (source: OrcaLedgerSource) => this.opts.allowedStop?.(source) === true;
 
+  private readonly desktopStopAllowed = (target: OrcaLedgerRecord, command: OrcaLedgerRecord) =>
+    !this.stopSignal.signal.aborted && target.appId === this.opts.appId && target.orcaSessionId === this.target &&
+    command.appId === this.opts.appId && command.orcaSessionId === this.target &&
+    this.allowedStop(target.source) && this.allowedStop(command.source) &&
+    (!command.stopCommand?.cardReply || this.executionEligible(target)) &&
+    (!(orcaRecordTrial(target) || target.toolRequest) || this.ownsToolRequest(target));
+
   async cardAction(evt: CardActionEvent) {
     const rawApp = isRecord(evt.raw) ? evt.raw.app_id : undefined;
     const app = typeof rawApp !== 'string' ? 'missing' : rawApp === this.opts.appId ? 'matched' : 'mismatch';
@@ -253,18 +267,21 @@ export class OrcaImDispatcher {
       try {
         const command = await this.opts.ledger.recordStop({
           source, scopeId, inboundText: '/stop', orcaSessionId: this.target,
+          ...(process.platform === 'darwin' && { desktopStop: true as const }),
         }, replyTarget, this.allowedStop, card);
         if (!command?.stopCommand) return;
         if (command.stopCommand.targetKey) {
           this.liveCards.endThought(command.stopCommand.targetKey, false);
           const target = await this.opts.ledger.get(command.stopCommand.targetKey);
-          if (target) this.enqueue(target);
+          if (target) {
+            this.enqueue(target);
+            this.scheduleDesktopStop(target);
+          }
           this.typing.wake(command.stopCommand.targetKey);
           this.liveCards.wake(command.stopCommand.targetKey);
           this.wake();
         }
-        if (!command.stopCommand.ack) this.acks.add(command.key);
-        this.wakeAcks();
+        if (!command.stopCommand.ack) this.queueAck(command.key);
         return command;
       } catch (err) {
         if (!(err instanceof Error) || !['orca_ledger_storage', 'orca_ledger_busy'].includes(err.message)) throw err;
@@ -367,7 +384,7 @@ export class OrcaImDispatcher {
     }
     for (const record of records.filter(r => !r.accepted)) this.enqueue(record);
     for (const [key, visit] of arriving) this.keys.set(key, visit);
-    for (const command of commands) this.acks.add(command.key);
+    for (const command of commands) this.acks.set(command.key, Symbol());
     this.ready = true;
     this.typing.start();
     this.wake();
@@ -405,7 +422,36 @@ export class OrcaImDispatcher {
     clearTimeout(this.timer);
     clearTimeout(this.ackTimer);
     clearInterval(this.recoveryControlTimer);
-    await Promise.all([this.activation, this.running, this.ackRunning, this.recoveryControlRunning]);
+    await Promise.all([this.activation, this.running, this.ackRunning, this.recoveryControlRunning, ...this.desktopStops.values()]);
+  }
+
+  private queueAck(key: string) {
+    this.acks.set(key, Symbol());
+    this.wakeAcks();
+  }
+
+  private scheduleDesktopStop(record: OrcaLedgerRecord) {
+    const { accepted, prepared, stopRequestedBy, key } = record;
+    const signal = this.stopSignal.signal;
+    if (!this.ready || signal.aborted || record.desktopStop?.state !== 'pending' ||
+        !stopRequestedBy || !accepted || !prepared || accepted.session !== this.opts.session || this.desktopStops.has(key)) return;
+    const ledger = this.opts.ledger;
+    const run = async () => {
+      const command = await ledger.get(stopRequestedBy);
+      let bound: OrcaDesktopTurn | undefined;
+      const allowed = () => !!command && this.desktopStopAllowed(record, command);
+      const outcome = allowed() && isDeepStrictEqual(accepted, await recoverOrcaHomeAcceptance(prepared))
+        ? await stopOrcaDesktopTurn(accepted, signal, async turn => {
+          if (!await ledger.reserveDesktopStop(key, accepted, turn, this.desktopStopAllowed)) return false;
+          bound = turn;
+          return true;
+        }, allowed) : undefined;
+      if (signal.aborted) return;
+      const current = await ledger.finishDesktopStop(key, bound, outcome ?? 'unknown');
+      if (current.desktopStop?.state === 'accepted') this.queueAck(stopRequestedBy);
+    };
+    this.desktopStops.set(key, run().catch(() => log.warn('orca', 'desktop-stop-unconfirmed'))
+      .finally(() => this.desktopStops.delete(key)));
   }
 
   private wakeAcks(): void {
@@ -417,7 +463,7 @@ export class OrcaImDispatcher {
   }
 
   private async drainAcks(): Promise<void> {
-    for (const key of this.acks) {
+    for (const [key, visit] of this.acks) {
       if (this.stopSignal.signal.aborted) return;
       try {
         const { record, notice } = await this.opts.ledger.claimStopAck(key, this.allowedStop);
@@ -436,7 +482,12 @@ export class OrcaImDispatcher {
           // Once claimed, a lost receipt or a crash can never emit this ack again.
           await this.opts.ledger.finishStopAck(key, receipt);
         }
-        this.acks.delete(key);
+        const update = await this.opts.ledger.claimDesktopStopNotice(key, this.desktopStopAllowed);
+        if (update && this.desktopStopAllowed(update.target, record)) {
+          await replyToOrcaSource(this.opts.channel, record.stopCommand?.cardReply ? update.target.source : record.source,
+            desktopStopNotices[update.notice], randomUUID()).catch(() => undefined);
+        }
+        if (this.acks.get(key) === visit) this.acks.delete(key);
       } catch {
         log.warn('orca', 'stop-ack-unconfirmed');
         if (this.stopSignal.signal.aborted) return;
@@ -452,7 +503,7 @@ export class OrcaImDispatcher {
         record.status === 'outbound_sent' ||
         record.status === 'failed_terminal' && !(record.prepared && stoppedBeforeAdmission(record) ||
           record.terminalFailure?.reasonCode === 'answer_unverifiable' && record.answerTerminal && !record.answerHomeSettled ||
-          record.bodylessTerminal && !record.bodylessHomeSettled ||
+          pendingBodylessHomeProof(record) ||
           record.terminalFailure?.reasonCode === 'terminal' && record.accepted && record.stoppedTerminal &&
           isBodylessTerminalProof(record.accepted, record.stoppedTerminal) && !record.bodylessHomeSettled) ||
         record.status === 'uncertain' && !record.stopRequestedBy) return;
@@ -565,7 +616,7 @@ export class OrcaImDispatcher {
       record = upgraded.record;
     }
     if (record.status === 'failed_terminal') {
-      if (record.bodylessTerminal && !record.bodylessHomeSettled) return this.settleBodylessTerminalHome(record);
+      if (pendingBodylessHomeProof(record)) return this.settleBodylessTerminalHome(record);
       if (record.terminalFailure?.reasonCode === 'answer_unverifiable' && record.answerTerminal && !record.answerHomeSettled) {
         return this.settleUnverifiableAnswerHome(record);
       }
@@ -608,6 +659,7 @@ export class OrcaImDispatcher {
       if (recovered) record = recovered;
       else if (record.status === 'uncertain') return 'defer';
     }
+    this.scheduleDesktopStop(record);
     switch (record.status) {
       case 'received':
       case 'send_accepted': {
@@ -623,7 +675,7 @@ export class OrcaImDispatcher {
         }
         const next = await this.ask(record);
         if (next === 'defer' || !next) return next;
-        if (next.stoppedTerminal || next.answerTerminal || next.bodylessTerminal) return this.process(next);
+        if (next.stoppedTerminal || next.answerTerminal || pendingBodylessHomeProof(next)) return this.process(next);
         record = next;
         break;
       }
@@ -722,7 +774,8 @@ export class OrcaImDispatcher {
   }
 
   private async settleBodylessTerminalHome(record: OrcaLedgerRecord): Promise<'defer' | void> {
-    const { accepted, bodylessTerminal } = record;
+    const { accepted } = record;
+    const bodylessTerminal = pendingBodylessHomeProof(record);
     if (!accepted || !bodylessTerminal) return 'defer';
     let status = await releaseBodylessOrcaHome(accepted, bodylessTerminal);
     if (status === 'busy') return 'defer';
@@ -790,6 +843,19 @@ export class OrcaImDispatcher {
         throw new Error('orca-answer-not-persisted');
       }
     };
+    const confirmDesktopStop: NonNullable<OrcaRunCheckpoint['confirmDesktopStop']> = async proof => {
+      const current = await ledger.get(key);
+      const stop = current?.desktopStop;
+      const accepted = current?.accepted;
+      if (!accepted || !stop || !('turn' in stop) || !matchesOrcaTerminal(accepted, proof) ||
+          proof.status !== 'done' || proof.outcome !== 'cancellation') return;
+      if (stop.state !== 'stopped') {
+        if (!await verifyOrcaDesktopStop(accepted, stop.turn, signal)) return;
+        const verified = await ledger.finishDesktopStop(key, stop.turn, 'stopped');
+        if (verified.stopRequestedBy) this.queueAck(verified.stopRequestedBy);
+      }
+      return stop.turn;
+    };
     const onTerminal: NonNullable<OrcaRunCheckpoint['onTerminal']> = async (proof, persistHomeProof) => {
       const stopped = (await ledger.get(key))?.stopRequestedBy;
       // A wait result is not exclusive terminal authority unless it proves
@@ -827,13 +893,14 @@ export class OrcaImDispatcher {
     };
     let finalText: string | undefined;
     let terminal: Extract<AgentEvent, { type: 'done' | 'error' }> | undefined;
+    const afterDesktopStop = !record.accepted ? await ledger.latestSettledDesktopStop(this.opts.appId, this.target) : undefined;
     const run = agent.run({
       runId: dispatchToken, prompt: record.inboundText, signal,
       orcaCheckpoint: record.accepted ? { mode: 'resume', dispatchToken, accepted: record.accepted, toolTrialId, toolTrialNative,
         toolOptIn, onWaitDisplay, onVerified, onTerminal,
-        onAnswerUnverifiable, onBodylessTerminal } : {
-        mode: 'new', dispatchToken, toolTrialId, toolTrialNative, toolOptIn, onWaitDisplay, onVerified, onTerminal,
-        onAnswerUnverifiable, onBodylessTerminal,
+        onAnswerUnverifiable, onBodylessTerminal, confirmDesktopStop } : {
+        mode: 'new', dispatchToken, toolTrialId, toolTrialNative, toolOptIn, onWaitDisplay, onVerified, onTerminal, afterDesktopStop,
+        onAnswerUnverifiable, onBodylessTerminal, confirmDesktopStop,
         beforeSend: async (prepared) => {
           if (signal.aborted || record.status !== 'received') throw new Error('orca-send-unavailable');
           const claimed = await ledger.prepareSend(key, prepared, true, this.opts.toolTrialProfile);
@@ -873,6 +940,7 @@ export class OrcaImDispatcher {
             throw new Error('orca-acceptance-not-persisted');
           }
           const admitted = record;
+          this.scheduleDesktopStop(record);
           void Promise.resolve().then(() => this.liveCards.observeThought(admitted, observationDeadline)).catch(() => {});
           this.liveCards.wake(key);
         },
@@ -898,7 +966,7 @@ export class OrcaImDispatcher {
 
     const disposition = terminal?.type === 'error' ? terminal.orcaDisposition : undefined;
     if (record.stoppedTerminal) return signal.aborted ? undefined : record;
-    if (record.answerTerminal || record.bodylessTerminal) return signal.aborted ? undefined : record;
+    if (record.answerTerminal || record.bodylessTerminal || desktopSharedTerminal(record)) return signal.aborted ? undefined : record;
     // Even during shutdown, commit the adapter's last proven outcome (for
     // example, cancellation after beforeSend but before invoking the CLI).
     if (signal.aborted && !disposition) return;

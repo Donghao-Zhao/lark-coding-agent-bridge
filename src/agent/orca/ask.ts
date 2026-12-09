@@ -7,10 +7,11 @@ import { OrcaSendNotAdmitted, isRequestId, sendOrcaText, validChatReceipt, valid
 import { acquireOrcaHome, recoverStoppedOrcaTerminal } from './home-lock';
 import { hasOwnSuccessfulTurn, isBodylessTerminalProof, isExclusiveTerminalProof, OrcaAskError, type OrcaAccepted, type OrcaDisposition, type OrcaPrepared, type OrcaRunCheckpoint,
   type OrcaTerminal, type OrcaWaitDisplay } from './checkpoint';
-import { frame, isRecord, maxToolEntries, orcaBaselineReadLimit, readLimit, toolSummary, validPrepared, validEntry, validCompletedTool } from './prepared';
+import { frame, isRecord, maxToolEntries, orcaBaselineReadLimit, readLimit, toolSummary, validPrepared, validEntry, validCompletedTool,
+  validInterruptedReadTail } from './prepared';
 import { executionTrialCommands, executionTrialFromText, isTrialCommandName, orcaToolQuestion, trialNativeToolMatches, validTrialNative,
   type OrcaExecutionExpectation, type OrcaTrialNative } from './tool-trial';
-import { createOrcaThoughtReader } from './thought-local';
+import { createOrcaThoughtReader, verifyOrcaDesktopStop } from './thought-local';
 
 const localTarget = ['--environment=local', '--json'];
 const ordinaryWaitSeconds = 12;
@@ -45,6 +46,7 @@ async function observe(args: string[], timeoutMs: number, signal?: AbortSignal) 
 }
 
 type Entry = Record<string, unknown>;
+type AfterDesktopStop = NonNullable<Extract<OrcaRunCheckpoint, { mode: 'new' }>['afterDesktopStop']>;
 
 class OrcaReadIdentityMismatchError extends Error {
   constructor() {
@@ -53,7 +55,8 @@ class OrcaReadIdentityMismatchError extends Error {
   }
 }
 
-async function readChat(session: string, id: string, limit: number, timeoutMs: number, signal?: AbortSignal, expectedRuntime?: string) {
+async function readChat(session: string, id: string, limit: number, timeoutMs: number, signal?: AbortSignal, expectedRuntime?: string,
+  afterStop?: AfterDesktopStop) {
   const { code, result, runtimeId } = await observe(['read', session, `--limit=${limit}`], timeoutMs, signal);
   const entries: unknown = result.entries;
   if ((expectedRuntime !== undefined && expectedRuntime !== runtimeId) ||
@@ -61,11 +64,20 @@ async function readChat(session: string, id: string, limit: number, timeoutMs: n
     throw new OrcaReadIdentityMismatchError();
   }
   if (code !== 0 || result.kind !== 'chat' ||
-      result.source !== 'chat' || typeof result.orcaSessionId !== 'string' || result.orcaSessionId !== id || result.state !== 'done' ||
+      result.source !== 'chat' || typeof result.orcaSessionId !== 'string' || result.orcaSessionId !== id ||
       typeof result.limited !== 'boolean' || !Array.isArray(entries) || entries.length > limit ||
-      !entries.every(validEntry) || entries.at(-1)?.kind !== 'message' || entries.at(-1)?.role !== 'assistant' ||
-      (!result.limited && entries.some(entry => entry.shortened === true))) {
+      !entries.every(validEntry) || (!result.limited && entries.some(entry => entry.shortened === true))) {
     throw new Error('A completed local chat snapshot with an intact history boundary is required.');
+  }
+  const tail = entries.at(-1);
+  if (result.state !== 'done' || tail?.kind !== 'message' || tail.role !== 'assistant') {
+    if (!afterStop || afterStop.accepted.session !== session || afterStop.accepted.runtimeId !== runtimeId ||
+        result.limited || result.state !== undefined && result.state !== 'done' ||
+        !validInterruptedReadTail(tail) && !completeMessage(tail, 'assistant') ||
+        entries.filter(entry => completeMessage(entry, 'user') && entry.text === afterStop.accepted.prompt).length !== 1 ||
+        !await verifyOrcaDesktopStop(afterStop.accepted, afterStop.turn, signal ?? new AbortController().signal, true)) {
+      throw new Error('A completed local chat snapshot with an intact history boundary is required.');
+    }
   }
   return { entries, runtimeId, limited: result.limited };
 }
@@ -276,6 +288,10 @@ export async function askOrcaText(
   let accepted = resumed;
   let proof: OrcaTerminal | undefined;
   async function finishCheckpointedTerminal(a: OrcaAccepted, t: OrcaTerminal) {
+    if (t.status === 'done' && t.outcome === 'cancellation' && checkpoint?.confirmDesktopStop) {
+      const stopped = await checkpoint.confirmDesktopStop(t);
+      if (stopped && t.turn === 'shared') t = { ...t, desktopStop: stopped };
+    }
     if (!checkpoint && !hasOwnSuccessfulTurn(t)) {
       if (isBodylessTerminalProof(a, t)) {
         release = true;
@@ -328,7 +344,8 @@ export async function askOrcaText(
   }
   try {
     if (!accepted) {
-      const before = await readChat(session, id, orcaBaselineReadLimit(checkpoint?.toolTrialId !== undefined, executionCalls), remaining(deadline), signal);
+      const before = await readChat(session, id, orcaBaselineReadLimit(checkpoint?.toolTrialId !== undefined, executionCalls),
+        remaining(deadline), signal, undefined, checkpoint?.mode === 'new' ? checkpoint.afterDesktopStop : undefined);
       if (text.includes(nonce) || JSON.stringify(before.entries).includes(nonce)) {
         throw new Error('Orca reply marker already present before send.');
       }

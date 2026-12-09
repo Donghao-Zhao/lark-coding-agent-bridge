@@ -1,4 +1,5 @@
 import type { OrcaSendAccepted } from './send';
+import { validDesktopTurn, type OrcaDesktopTurn } from './desktop-stop-proof';
 import type { OrcaTrialNative } from './tool-trial';
 
 export {
@@ -50,7 +51,7 @@ export type OrcaTerminal = {
   requestId: string;
   orcaSessionId: string;
   runtimeId: string;
-} & ({ status: 'done'; turn: 'own' | 'shared'; outcome: 'success' | 'failure' | 'cancellation' } |
+} & ({ status: 'done'; turn: 'own' | 'shared'; outcome: 'success' | 'failure' | 'cancellation'; desktopStop?: OrcaDesktopTurn } |
   { status: 'refused'; reason: 'rejected_before_turn' | 'send_refused' });
 
 export function hasOwnSuccessfulTurn(proof: OrcaTerminal): boolean {
@@ -64,6 +65,7 @@ export function isExclusiveTerminalProof(accepted: OrcaAccepted, value: unknown)
 export function isBodylessTerminalProof(accepted: OrcaAccepted, value: unknown): value is OrcaTerminal {
   if (!matchesOrcaTerminal(accepted, value)) return false;
   if (value.status === 'refused') return true;
+  if (value.turn === 'shared') return value.outcome === 'cancellation' && !!value.desktopStop;
   return value.turn === 'own' && (value.outcome === 'failure' || value.outcome === 'cancellation');
 }
 
@@ -72,6 +74,8 @@ export function matchesOrcaTerminal(a: OrcaAccepted, value: unknown): value is O
   const t = value as Record<string, unknown>;
   if (t.requestId !== a.requestId || t.orcaSessionId !== a.orcaSessionId || t.runtimeId !== a.runtimeId ||
       t.stage !== undefined || t.blockedOn !== undefined) return false;
+  if (t.desktopStop !== undefined && (t.status !== 'done' || t.turn !== 'shared' || t.outcome !== 'cancellation' ||
+      !a.chat || !validDesktopTurn(t.desktopStop) || t.desktopStop.fence < a.chat.fence)) return false;
   if (t.status === 'done') {
     return t.reason === undefined && (t.turn === 'own' || t.turn === 'shared') &&
       (t.outcome === 'success' || t.outcome === 'failure' || t.outcome === 'cancellation');
@@ -87,6 +91,7 @@ export type OrcaRunCheckpoint = (
       startToolTrialSend?(nonce: string, start: () => { pending: Promise<OrcaSendAccepted> }):
         Promise<{ pending: Promise<OrcaSendAccepted> } | undefined>;
       onNotAdmitted?(): Promise<void>;
+      afterDesktopStop?: { accepted: OrcaAccepted; turn: OrcaDesktopTurn };
       // The optional monotonic deadline applies to the fresh display observer.
       onAccepted(accepted: OrcaAccepted, observationDeadline?: number): Promise<void> }
   | { mode: 'resume'; dispatchToken: string; accepted: OrcaAccepted }
@@ -104,9 +109,10 @@ export type OrcaRunCheckpoint = (
   // durable terminal path. The ledger records the request proof before this
   // callback writes the same proof into the exact Home lease.
   onAnswerUnverifiable?(proof: OrcaTerminal, persistHomeProof: () => Promise<void>): Promise<boolean>;
-  // An exact own failure/cancellation/refusal is terminal for Home cleanup but
-  // never owns a Feishu answer body.
+  // A bodyless terminal can retire its exact Home lease without authorizing an answer.
   onBodylessTerminal?(proof: OrcaTerminal, persistHomeProof: () => Promise<void>): Promise<boolean>;
+  // A shared cancellation needs the persisted native Stop binding and a journal terminal.
+  confirmDesktopStop?(proof: OrcaTerminal): Promise<OrcaDesktopTurn | undefined>;
 };
 
 export type OrcaDisposition = 'target_busy' | 'not_sent' | 'resume_wait' | 'reconcile' | 'terminal';

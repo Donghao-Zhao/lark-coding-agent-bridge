@@ -112,8 +112,15 @@ export function frame(text: string, nonce: string, trial?: string, native?: Orca
 function validBaseline(value: unknown): value is OrcaPrepared['baseline'] {
   if (!isRecord(value) || !Array.isArray(value.entries) || typeof value.limited !== 'boolean') return false;
   const e = value.entries;
-  return e.length <= orcaBaselineReadLimit(false) && e.every(validEntry) && e.at(-1)?.kind === 'message' &&
-    e.at(-1)?.role === 'assistant' && (value.limited || !e.some(entry => entry.shortened === true));
+  const tail = e.at(-1);
+  return e.length <= orcaBaselineReadLimit(false) && e.every(validEntry) &&
+    (tail?.kind === 'message' && tail.role === 'assistant' || !value.limited && validInterruptedReadTail(tail)) &&
+    (value.limited || !e.some(entry => entry.shortened === true));
+}
+
+export function validInterruptedReadTail(entry: unknown) {
+  return isRecord(entry) && (entry.kind === 'message' && entry.role === 'user' ||
+    entry.kind === 'tool' && entry.state === 'failed');
 }
 
 // Check the persisted envelope's grammar. Only session and nonce can be
