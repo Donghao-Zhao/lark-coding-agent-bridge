@@ -1009,6 +1009,93 @@ it.runIf(process.platform === 'darwin').each(['text-shared', 'card', 'lost-recei
     expect(h.errors).toEqual([]);
   }, 16_000);
 
+it.runIf(process.platform === 'darwin').each([
+  'text', 'text after restart', 'tools', 'tools restored prefix', 'shortened cancelled tail', 'foreign opener', 'not idle',
+  'changed overlap', 'lost overlap', 'truncated answer',
+] as const)('checks a limited read following a Desktop Stop (%s)', async mode => {
+  const originalId = 'om_long_stop_a';
+  const nextId = 'om_desktop_next';
+  const turnId = '01a259e7-fcba-7612-b5ed-82501c0a9a43';
+  let interrupted = false;
+  let writes = 0;
+  const h = await openThought(originalId, a => {
+    const sample = thoughtHistory(a, 1, 'running');
+    Object.assign(sample.page.latestTurn.turn, { turnId }, interrupted && { state: 'interrupted', outcome: 'cancellation' });
+    if (interrupted) sample.page.working = mode === 'not idle';
+    return sample;
+  }, undefined, undefined, 'tokA', undefined, true, () => {
+    writes++;
+    interrupted = true;
+    return { ok: true, replayed: false, value: { turnId, cancelled: true } };
+  });
+  const stop = message('om_long_stop', { sender: owner, text: '/stop' });
+  stop.message.parent_id = originalId;
+  await h.inject(stop);
+  await vi.waitFor(() => expect(writes).toBe(1), poll);
+  await writeFile(marker('override-wait.json'), JSON.stringify({ code: 0, wanted: h.a.requestId,
+    wire: { ok: true, _meta: { runtimeId: h.a.runtimeId }, result: { requestId: h.a.requestId, orcaSessionId: h.a.orcaSessionId,
+      status: 'done', turn: 'own', outcome: 'cancellation' } } }));
+  await release('wait');
+  await vi.waitFor(async () => expect(await row(originalId)).toMatchObject({ desktopStop: { state: 'stopped' }, bodylessHomeSettled: true }), poll);
+
+  const toolRequest = mode.startsWith('tools');
+  const restoredPrefix = mode === 'tools restored prefix';
+  const old: Record<string, unknown>[] = Array.from({ length: restoredPrefix ? 60 : 120 }, (_, index) =>
+    ({ kind: 'message', role: 'assistant', text: `transcript-${index}` }));
+  if (!restoredPrefix) old[old.length - 20] = { kind: 'tool', name: 'shell', state: 'completed', shortened: true };
+  old.push({ kind: 'message', role: 'user', text: mode === 'foreign opener' ? 'foreign question' : h.a.prompt });
+  if (mode === 'shortened cancelled tail') old.push({ kind: 'tool', name: 'shell', state: 'completed', shortened: true });
+  old.push({ kind: 'tool', name: 'shell', state: 'failed' });
+  await writeFile(marker('history.json'), JSON.stringify(old));
+  await hold('interrupted-cli-read');
+  await hold('wait');
+  if (mode === 'text after restart') await hold('read');
+  const reads = () => readLines<{ verb: string; limit: number; entries: number }>(marker('calls.jsonl')).filter(call => call.verb === 'read');
+  const priorReads = reads().length;
+  await h.inject(message(nextId, { sender: owner, text: toolRequest ? '/tools fixture tokB' : 'tokB' }));
+  if (mode === 'text after restart') {
+    await vi.waitFor(async () => expect((await row(nextId))?.dmLiveCard?.replyId).toBeTruthy(), poll);
+    expect(await row(nextId)).toMatchObject({ status: 'received' });
+    expect((await row(nextId))?.prepared).toBeUndefined();
+    await channel?.disconnect();
+    Object.assign(h, await open(true, true, true, 15_000, [owner]));
+    await release('read');
+  }
+  if (['shortened cancelled tail', 'foreign opener', 'not idle'].includes(mode)) {
+    await vi.waitFor(async () => {
+      expect(reads().length).toBeGreaterThan(priorReads);
+      expect(await row(nextId)).toMatchObject({ status: 'received' });
+    }, poll);
+    expect((await row(nextId))?.accepted).toBeUndefined();
+    expect(sent()).toHaveLength(1);
+    return;
+  }
+  const b = await accepted(nextId);
+  expect(b.baseline).toEqual({ entries: old.slice(toolRequest ? -50 : -98), limited: true });
+  if (mode === 'changed overlap') old[old.length - 1]!.name = 'read';
+  await writeFile(marker('history.json'), JSON.stringify([...old,
+    { kind: 'message', role: 'user', text: b.prompt },
+    ...(toolRequest || mode === 'lost overlap' ? [{ kind: 'tool', name: 'read', state: 'completed' }] : []),
+    { kind: 'message', role: 'assistant', text: `[bridge-reply ${b.nonce}]\nACK-B\n[/bridge-reply ${b.nonce}]`,
+      ...(mode === 'truncated answer' && { shortened: true }) },
+  ]));
+  await release('wait');
+  if (['changed overlap', 'lost overlap', 'truncated answer'].includes(mode)) {
+    await vi.waitFor(async () => expect((await row(nextId))?.terminalFailure?.reasonCode).toBe('answer_unverifiable'), poll);
+    expect((await row(nextId))?.verifiedAnswer).toBeUndefined();
+    expect((await row(nextId))?.sentReply).toBeUndefined();
+  } else {
+    const deliveredB = await delivered(nextId);
+    expect(deliveredB.verifiedAnswer?.text).toBe('ACK-B');
+    expect(deliveredB.accepted?.requestId).toBe(b.requestId);
+    const snapshots = process.env.ITEM123_TEST_SNAPSHOT_DIR;
+    if (snapshots) await copyFile(ledger.filePath, join(snapshots, `limited-${mode.replaceAll(' ', '-')}-settled.json`));
+  }
+  expect(sent()).toHaveLength(2);
+  expect(writes).toBe(1);
+  expect(h.errors).toEqual([]);
+}, 16_000);
+
 it.runIf(process.platform === 'darwin')('keeps the pure Thought lifecycle for an ordinary owner DM', async () => {
   const id = 'om_owner_thought';
   let ended = false;

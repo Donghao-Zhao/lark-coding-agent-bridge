@@ -71,10 +71,11 @@ async function readChat(session: string, id: string, limit: number, timeoutMs: n
   }
   const tail = entries.at(-1);
   if (result.state !== 'done' || tail?.kind !== 'message' || tail.role !== 'assistant') {
+    const opener = afterStop ? uniqueUserOpener(entries, afterStop.accepted.prompt) : -1;
     if (!afterStop || afterStop.accepted.session !== session || afterStop.accepted.runtimeId !== runtimeId ||
-        result.limited || result.state !== undefined && result.state !== 'done' ||
+        result.state !== undefined && result.state !== 'done' ||
         !validInterruptedReadTail(tail) && !completeMessage(tail, 'assistant') ||
-        entries.filter(entry => completeMessage(entry, 'user') && entry.text === afterStop.accepted.prompt).length !== 1 ||
+        opener < 0 || entries.slice(opener).some(entry => entry.shortened === true) ||
         !await verifyOrcaDesktopStop(afterStop.accepted, afterStop.turn, signal ?? new AbortController().signal, true)) {
       throw new Error('A completed local chat snapshot with an intact history boundary is required.');
     }
@@ -176,6 +177,12 @@ function completeMessage(entry: Entry | undefined, role: string): entry is Entry
     entry.shortened !== true && Object.keys(entry).every(key => ['kind', 'role', 'text', 'shortened'].includes(key));
 }
 
+function uniqueUserOpener(entries: Entry[], prompt: string): number {
+  const matches = entries.flatMap((entry, index) => entry.kind === 'message' && entry.role === 'user' && entry.text === prompt ? [index] : []);
+  const index = matches[0];
+  return index !== undefined && matches.length === 1 && completeMessage(entries[index], 'user') ? index : -1;
+}
+
 function verifiedAnswer(
   before: OrcaPrepared['baseline'], after: Awaited<ReturnType<typeof readChat>>,
   prompt: string, nonce: string, trialText?: string, trialNative?: OrcaTrialNative, toolOptIn?: true,
@@ -183,8 +190,7 @@ function verifiedAnswer(
   const start = '[bridge-reply ' + nonce + ']';
   const end = '[/bridge-reply ' + nonce + ']';
   const toolRequest = !!trialNative || !!toolOptIn;
-  const placements = toolRequest ? after.entries.flatMap((entry, index) => completeMessage(entry, 'user') && entry.text === prompt ? [index] : []) : [];
-  const boundary = toolRequest && placements.length === 1 ? placements[0]! : before.entries.length;
+  const boundary = uniqueUserOpener(after.entries, prompt);
   const older = boundary - before.entries.length;
   const prefix = after.entries.slice(older, boundary);
   const suffix = after.entries.slice(boundary);
@@ -195,12 +201,11 @@ function verifiedAnswer(
     typeof entry.text === 'string' && Object.keys(entry).every(key => ['kind', 'pending', 'text'].includes(key))) : [];
   const tools = interior.filter(entry => !approvals.includes(entry));
   // Both reads end at newest. With an omitted prefix, require the ENTIRE baseline to survive.
-  // A new byte limit that evicts even one old entry fails closed.
-  const restoredPrefix = toolRequest && before.limited && !after.limited && older > 0;
+  // A wider read can restore older rows before the retained suffix.
+  const restoredPrefix = before.limited && !after.limited && older > 0;
   const shortenedTool = toolRequest && !before.limited && after.limited && tools.some(entry => entry.shortened === true);
-  if (toolRequest && (placements.length !== 1 || older < 0 ||
-      older > 0 && (!before.limited || JSON.stringify(after.entries.slice(0, older)).includes(nonce)) ||
-      tools.length > maxToolEntries || approvals.length > maxToolEntries) ||
+  if (older < 0 || older > 0 && (!before.limited || JSON.stringify(after.entries.slice(0, older)).includes(nonce)) ||
+      toolRequest && (tools.length > maxToolEntries || approvals.length > maxToolEntries) ||
       !isDeepStrictEqual(before.entries, prefix) || before.limited !== after.limited && !restoredPrefix && !shortenedTool ||
       suffix.length < 2 || !completeMessage(user, 'user') || user.text !== prompt ||
       !tools.every(entry => validCompletedTool(entry, toolRequest, !!toolOptIn)) || !completeMessage(assistant, 'assistant')) {

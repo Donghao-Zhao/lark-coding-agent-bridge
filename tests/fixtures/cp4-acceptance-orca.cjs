@@ -45,7 +45,8 @@ async function main() {
     record({ session, entries: entries.length, limit });
     const readRuntimeId = afterWait && scenario === 'post_wait_wrong_runtime' ? 'other-runtime' : runtimeId;
     const readHome = afterWait && scenario === 'post_wait_wrong_home' ? 'other-home' : orcaSessionId;
-    return ok({ kind: 'chat', source: 'chat', orcaSessionId: readHome, state: 'done',
+    const interrupted = fs.existsSync(file('interrupted-cli-read')) && entries.at(-1)?.role !== 'assistant';
+    return ok({ kind: 'chat', source: 'chat', orcaSessionId: readHome, ...(!interrupted && { state: 'done' }),
       limited: entries.length > limit || entries.some(entry => entry.shortened === true), entries: entries.slice(-limit) },
     undefined, readRuntimeId);
   }

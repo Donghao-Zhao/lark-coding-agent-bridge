@@ -714,6 +714,8 @@ export class OrcaImDispatcher {
       return;
     }
     if (record.dmLiveCard) {
+      // A reopened ledger can already have a mounted card, without an in-memory job.
+      if (record.dmLiveCard.replyId) this.liveCards.schedule(record.key);
       this.liveCards.answerReady(record.key);
       return;
     }

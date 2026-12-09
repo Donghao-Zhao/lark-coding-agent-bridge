@@ -114,12 +114,12 @@ function validBaseline(value: unknown): value is OrcaPrepared['baseline'] {
   const e = value.entries;
   const tail = e.at(-1);
   return e.length <= orcaBaselineReadLimit(false) && e.every(validEntry) &&
-    (tail?.kind === 'message' && tail.role === 'assistant' || !value.limited && validInterruptedReadTail(tail)) &&
+    (tail?.kind === 'message' && tail.role === 'assistant' || validInterruptedReadTail(tail)) &&
     (value.limited || !e.some(entry => entry.shortened === true));
 }
 
 export function validInterruptedReadTail(entry: unknown) {
-  return isRecord(entry) && (entry.kind === 'message' && entry.role === 'user' ||
+  return isRecord(entry) && entry.shortened !== true && (entry.kind === 'message' && entry.role === 'user' ||
     entry.kind === 'tool' && entry.state === 'failed');
 }
 
