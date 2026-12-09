@@ -103,7 +103,10 @@ type Job = {
 
 function selectFrame(r: OrcaLedgerRecord, { sample, answerReady }: Job): LiveCardFrame {
   if (r.stopRequestedBy) return 'stopped';
-  if (r.verifiedAnswer) return answerReady ? 'answer' : 'verifying';
+  if (r.verifiedAnswer) {
+    if (!answerReady) return 'verifying';
+    return r.dmLiveCard?.splitAnswer ? 'completed' : 'answer';
+  }
   if (r.status === 'failed_terminal') return 'failed';
   if (!r.accepted) return r.status === 'uncertain' ? 'unavailable' : 'received';
   if (sample && matchesWaitDisplay(r.accepted, sample)) {
@@ -420,24 +423,29 @@ export class OrcaLiveCards {
         if (r.stopRequestedBy) return;
         // Create can finish after a reconnect. The frozen entity must be
         // safe to mount even when the current wait sample has expired.
-        return { frame: r.verifiedAnswer && job.answerReady ? 'answer' : 'received', ...execution };
+        return { frame: !r.dmLiveCard?.splitAnswer && r.verifiedAnswer && job.answerReady ? 'answer' : 'received', ...execution };
       }
       const frame = selectFrame(r, job);
       if (job.progress?.epoch === epoch && job.progress.inFlight && !terminalLiveFrame(frame)) return;
       const observation = job.thought;
+      const completed = frame === 'answer' || frame === 'completed';
       const canDisplay = observation && this.thoughts?.enabled() && isDeepStrictEqual(r.accepted, observation.accepted);
       if (execution.execution) {
         const ownAnswerFailure = frame === 'failed' && hasOwnAnswerFailure(r);
         const snapshot = canDisplay && observation.rich && (frame === 'running' && observation.visible ||
-          (frame === 'answer' || frame === 'verifying' || ownAnswerFailure) && (observation.retainCompleted || observation.finalTrusted))
+          (completed || frame === 'verifying' || ownAnswerFailure) && (observation.retainCompleted || observation.finalTrusted))
           ? observation.previous : undefined;
         const showFailedTrace = ownAnswerFailure && snapshot?.items.some(item => item.state !== 'running');
-        return { frame, ...execution, ...(r.accepted?.chat && (['running', 'verifying', 'answer'].includes(frame) || showFailedTrace) && {
-          trace: cardTrace(snapshot, frame !== 'running', frame !== 'running' && observation?.finalTrusted === true, r.dispatchToken),
-        }) };
+        const previousTrace = r.dmLiveCard?.update?.trace;
+        const retainTrace = r.dmLiveCard?.splitAnswer && (completed || frame === 'stopped') && previousTrace;
+        const trace = !snapshot && retainTrace
+          ? { ...previousTrace, rows: previousTrace.rows.filter(item => item.state !== 'running') }
+          : cardTrace(snapshot, frame !== 'running', frame !== 'running' && observation?.finalTrusted === true, r.dispatchToken);
+        return { frame, ...execution, ...(r.accepted?.chat && (completed || ['running', 'verifying'].includes(frame) ||
+          showFailedTrace || retainTrace) && { trace }) };
       }
       const items = !canDisplay ? undefined : frame === 'running' ? observation.visible :
-        (frame === 'verifying' || frame === 'answer') && observation.retainCompleted
+        (frame === 'verifying' || completed) && observation.retainCompleted
           ? observation.previous?.items.filter(item => item.state !== 'running') : undefined;
       if (!items?.length) return { frame };
       const timing = ({ durationMs }: OrcaProgressItem) => durationMs === undefined ? {} : { durationMs };
@@ -476,6 +484,8 @@ export class OrcaLiveCards {
       return;
     }
     if (!replyId) {
+      if (r.dmLiveCard?.splitAnswer &&
+          !await this.ledger.reserveSplitCardMount(key, cardId, initial.uuid, current => this.canPublish(current))) return 'done';
       const mount = () => this.ledger.startLiveCardCall(key, latest =>
         this.canPublish(latest) && !latest.stopRequestedBy && latest.dmLiveCard?.initial?.uuid === initial.uuid &&
         latest.dmLiveCard.cardId === cardId && !latest.dmLiveCard.replyId
@@ -484,7 +494,7 @@ export class OrcaLiveCards {
       const started = await mount();
       if (!started) return;
       let result = await started.pending;
-      if (!result.confirmed && this.transport.retryMount) {
+      if (!result.confirmed && !r.dmLiveCard?.splitAnswer && this.transport.retryMount) {
         // Same source, frozen card ID and UUID. Recheck authority before replay.
         const retry = await mount();
         if (retry) result = await retry.pending;

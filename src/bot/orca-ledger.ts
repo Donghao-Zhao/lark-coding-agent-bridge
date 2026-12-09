@@ -14,7 +14,7 @@ import { isExecutionTrialGrant, orcaToolQuestion, validOrcaToolTrialGrant, valid
 import { orcaCardToken, orcaCardViewProof, validOrcaCardTrace, type OrcaCardGesture, type OrcaCardTrace } from './orca-execution-card';
 import { withConfigFileLock } from '../config/profile-store';
 import { writeFileAtomic } from '../platform/atomic-write';
-import { renderLiveCard, terminalLiveFrame, validLiveCardProgress, validLiveCardThoughts, type LiveCardFrame, type LiveCardIntent, type LiveCardPayload,
+import { hasCompletedExecutionCard, renderLiveCard, terminalLiveFrame, validLiveCardProgress, validLiveCardThoughts, type LiveCardFrame, type LiveCardIntent, type LiveCardPayload,
   type LiveCardViewWrite, type OrcaLiveCardState } from './orca-live-card-frames';
 import { renderOrcaFinalCard, type OrcaFinalCard } from './orca-reply';
 
@@ -153,7 +153,8 @@ export function hasOwnAnswerFailure(r: OrcaLedgerRecord): boolean {
 
 export function canAppendTerminalTrace(r: OrcaLedgerRecord): boolean {
   const update = r.dmLiveCard?.update;
-  return !!r.sentReply || update?.frame === 'failed' && update.applied === true && hasOwnAnswerFailure(r);
+  return !!r.sentReply || hasCompletedExecutionCard(r.dmLiveCard) ||
+    update?.frame === 'failed' && update.applied === true && hasOwnAnswerFailure(r);
 }
 
 type LiveCardViewGesture = OrcaCardGesture & {
@@ -194,7 +195,7 @@ export type OrcaAnswerTerminalResult =
 
 type Inbound = {
   source: OrcaLedgerSource; scopeId: string; inboundText: string; orcaSessionId?: string; typing?: true;
-  dmFinalCard?: true; dmLiveCard?: true; toolTrial?: OrcaTrialGrant; toolRequest?: string;
+  dmFinalCard?: true; dmLiveCard?: true; splitAnswer?: true; toolTrial?: OrcaTrialGrant; toolRequest?: string;
 };
 type SelectLiveCardFrame = (record: OrcaLedgerRecord) => LiveCardFrame | LiveCardIntent | undefined;
 type LiveCardReceipt =
@@ -234,6 +235,7 @@ export interface OrcaMessageLedger {
   reserveLiveCardView(key: string, select: (record: OrcaLedgerRecord) => boolean,
     completedTrace?: OrcaCardTrace, gesture?: LiveCardViewGesture): Promise<OrcaLedgerRecord | undefined>;
   recordLiveCardViewOutcome(key: string, write: LiveCardViewWrite, outcome: LiveCardViewOutcome): Promise<OrcaLedgerRecord>;
+  reserveSplitCardMount(key: string, cardId: string, uuid: string, allowed: (record: OrcaLedgerRecord) => boolean): Promise<boolean>;
   startLiveCardCall<T>(key: string, start: (record: OrcaLedgerRecord) => { pending: Promise<T> } | undefined):
     Promise<{ pending: Promise<T> } | undefined>;
   recordLiveCardReceipt(key: string, receipt: LiveCardReceipt): Promise<OrcaLedgerRecord>;
@@ -496,11 +498,15 @@ function validLiveCard(r: OrcaLedgerRecord, live: OrcaLiveCardState): boolean {
   const valid = (p: LiveCardPayload) => !!p && uuid(p.uuid) && p.uuid !== r.dispatchToken &&
     typeof p.content === 'string' && p.content === renderLiveCard(p.frame, text);
   if (!live || !hasOrcaDmSource(r.source) || !r.orcaSessionId || (!r.dmDisplay && r.typing) || r.stopCommand ||
-      r.outboundCard || r.outboundClaim || r.outboundPreparedAt !== undefined) return false;
+      live.splitAnswer !== undefined && live.splitAnswer !== true ||
+      r.outboundCard || !live.splitAnswer && (r.outboundClaim || r.outboundPreparedAt !== undefined)) return false;
   const { initial, cardId, replyId, update, viewWrite } = live;
-  const displaysProgress = r.accepted?.chat && update && ['running', 'verifying', 'answer'].includes(update.frame);
-  const displaysTrace = displaysProgress || r.accepted?.chat && update?.frame === 'failed' && hasOwnAnswerFailure(r);
+  const displaysProgress = r.accepted?.chat && update && ['running', 'verifying', 'answer', 'completed'].includes(update.frame);
+  const displaysTrace = displaysProgress || r.accepted?.chat && (update?.frame === 'failed' && hasOwnAnswerFailure(r) ||
+    update?.frame === 'stopped' && live.splitAnswer === true && !!r.stopRequestedBy);
   if (!(optionalId(cardId) && optionalId(replyId)) || cardId && !initial || replyId && !cardId ||
+      live.mountStarted !== undefined && (live.mountStarted !== true || !live.splitAnswer || !cardId) ||
+      live.splitAnswer && replyId && !live.mountStarted ||
       initial !== undefined && !valid(initial) ||
       live.viewSequence !== undefined && (!replyId || !integer(live.viewSequence) || live.viewSequence < 1) ||
       live.seenViews !== undefined && (!live.viewSequence || !Array.isArray(live.seenViews) || live.seenViews.length > 64 ||
@@ -524,6 +530,14 @@ function validLiveCard(r: OrcaLedgerRecord, live: OrcaLiveCardState): boolean {
         update.uuid === initial.uuid || !integer(update.sequence) || update.sequence < 1 ||
         update.applied !== undefined && update.applied !== true)) return false;
   const answerShown = !!replyId && (initial?.frame === 'answer' || update?.frame === 'answer' && update.applied === true);
+  if (live.splitAnswer) {
+    if ([initial?.frame, update?.frame].includes('answer') ||
+        [initial?.frame, update?.frame].includes('completed') && !r.verifiedAnswer) return false;
+    if (r.sentReply) return hasCompletedExecutionCard(live) && r.sentReply.feishuMessageId !== replyId &&
+      r.sentReply.feishuMessageId !== r.sourceMessageId;
+    return r.outboundPreparedAt === undefined || hasCompletedExecutionCard(live) || r.stopRequestedBy !== undefined;
+  }
+  if ([initial?.frame, update?.frame].includes('completed')) return false;
   return answerShown ? r.sentReply?.feishuMessageId === replyId : !r.sentReply;
 }
 
@@ -640,11 +654,12 @@ function validateRecord(r: OrcaLedgerRecord): void {
     minRevision++;
   }
   if (r.sentReply !== undefined) {
-    check(status === (r.dmLiveCard ? 'answer_verified' : 'outbound_prepared') && r.sentReply && id(r.sentReply.feishuMessageId) &&
+    const sameCardAnswer = r.dmLiveCard && !r.dmLiveCard.splitAnswer;
+    check(status === (sameCardAnswer ? 'answer_verified' : 'outbound_prepared') && r.sentReply && id(r.sentReply.feishuMessageId) &&
       Object.keys(r.sentReply).every(key => key === 'feishuMessageId' || key === 'sentAt'));
     confirmTime(r.sentReply.sentAt);
     status = 'outbound_sent';
-    minRevision += r.dmLiveCard ? 1 : 2; // Live delivery uses its frozen intents. Legacy delivery clears its claim.
+    minRevision += sameCardAnswer ? 1 : 2; // The separate delivery clears its outbound claim.
   }
   if (r.lastOutcome !== undefined) {
     check(validFailure(r.lastOutcome, r.createdAt, r.updatedAt) && outcomeKinds.has(r.lastOutcome.kind));
@@ -736,7 +751,11 @@ function validateRecords(records: OrcaLedgerRecord[]): void {
   }
 }
 
-type Snapshot = { version: 1 | 2 | 3 | 4 | 5; records: OrcaLedgerRecord[] };
+type Snapshot = { version: 1 | 2 | 3 | 4 | 5 | 6; records: OrcaLedgerRecord[] };
+
+function hasSeparateAnswers(records: OrcaLedgerRecord[]) {
+  return records.some(r => r.dmLiveCard?.splitAnswer);
+}
 
 function needsCardFormat(records: OrcaLedgerRecord[]) {
   return records.some(r => r.dmDisplay !== undefined || r.outboundCard !== undefined);
@@ -778,12 +797,13 @@ async function readEnvelope(file: string): Promise<Snapshot> {
   }
   try {
     const snapshot = JSON.parse(bytes);
-    requireThat([1, 2, 3, 4, 5].includes(snapshot?.version) && Array.isArray(snapshot.records) &&
+    requireThat([1, 2, 3, 4, 5, 6].includes(snapshot?.version) && Array.isArray(snapshot.records) &&
       hash(JSON.stringify(snapshot.records)) === snapshot.checksum, 'invalid_snapshot');
     validateRecords(snapshot.records);
     requireThat(snapshot.version >= 3 || !needsCardFormat(snapshot.records), 'invalid_snapshot');
     requireThat(snapshot.version >= 4 || !snapshot.records.some((r: OrcaLedgerRecord) => r.dmLiveCard), 'invalid_snapshot');
-    requireThat(snapshot.version === 5 || !hasCombinedDisplay(snapshot.records), 'invalid_snapshot');
+    requireThat(snapshot.version >= 5 || !hasCombinedDisplay(snapshot.records), 'invalid_snapshot');
+    requireThat(snapshot.version >= 6 || !hasSeparateAnswers(snapshot.records), 'invalid_snapshot');
     return snapshot;
   } catch {
     throw new LedgerError('orca_ledger_invalid_snapshot');
@@ -979,7 +999,8 @@ export function createOrcaMessageLedger(options: {
         else records[index] = record;
         validateRecords(records);
         // V4 readers reject a source row with both display intents.
-        const format = version === 5 || hasCombinedDisplay(records) ? 5
+        const format = version === 6 || hasSeparateAnswers(records) ? 6
+          : version === 5 || hasCombinedDisplay(records) ? 5
           : version === 4 || records.some(r => r.dmLiveCard) ? 4
           : version === 3 || needsCardFormat(records) ? 3 : version === 2 || needsFormatFence(records) ? 2 : 1;
         await writeSnapshot(filePath, format, records);
@@ -1086,7 +1107,8 @@ export function createOrcaMessageLedger(options: {
     filePath, get, now: clock,
     async recordInbound(input, allowed) {
       requireThat(input && validSource(input.source) && id(input.scopeId) && optionalId(input.orcaSessionId) &&
-        typeof input.inboundText === 'string' && (!(input.dmFinalCard || input.dmLiveCard) ||
+        typeof input.inboundText === 'string' && (input.splitAnswer === undefined || input.splitAnswer === true && input.dmLiveCard) &&
+        (!(input.dmFinalCard || input.dmLiveCard) ||
           !input.typing && input.orcaSessionId && hasOrcaDmSource(input.source)) &&
         (input.toolTrial === undefined || validOrcaToolTrialGrant(input.toolTrial, input.inboundText) && validOrcaToolTrialProfile(input.toolTrial.profile) &&
           input.dmFinalCard && input.dmLiveCard && input.source.original) &&
@@ -1123,7 +1145,7 @@ export function createOrcaMessageLedger(options: {
           status: 'received', revision: 1, createdAt: at, updatedAt: at,
           ...(input.typing && { typing: pendingReaction(at) }),
           ...(input.dmFinalCard && { dmDisplay: { oneSecond: pendingReaction(at, 'OneSecond') } }),
-          ...(input.dmLiveCard && { dmLiveCard: {} }),
+          ...(input.dmLiveCard && { dmLiveCard: input.splitAnswer ? { splitAnswer: true as const } : {} }),
           ...(input.toolRequest && { toolRequest: { profile: input.toolRequest } }),
           ...(trial && (isExecutionTrialGrant(trial) ? { executionTrial: { id: trial.id, grantSha256: trial.grantSha256,
             profile: trial.profile, nativeTool: trial.nativeTool, ...(trial.nativeDocId && { nativeDocId: trial.nativeDocId }) } } :
@@ -1189,14 +1211,15 @@ export function createOrcaMessageLedger(options: {
       requireThat(live, 'invalid_state');
       if (r.sentReply || live.cardId && !live.replyId) return r;
       const last = live.update ?? live.initial;
-      if (last && terminalLiveFrame(last.frame) && (!live.update || live.update.applied)) return r;
+      const mayShowStop = live.splitAnswer && last?.frame === 'completed' && r.stopRequestedBy && !!live.replyId;
+      if (last && terminalLiveFrame(last.frame) && (!live.update || live.update.applied) && !mayShowStop) return r;
       const intent = select(r);
       if (!intent) return r;
       const { frame, thoughts, progress, trace, execution } = typeof intent === 'string' ? { frame: intent } : intent;
       const replaceUnconfirmed = live.update && !live.update.applied && live.update.sequence === replacesUnconfirmedSequence;
       if (last?.frame === frame && equal(live.update?.thoughts, thoughts) && equal(live.update?.progress, progress) &&
           equal(live.update?.trace, trace) && (!live.update || live.update.execution === execution) && !replaceUnconfirmed ||
-          (frame === 'answer' && r.stopRequestedBy)) return r;
+          ((frame === 'answer' || frame === 'completed') && r.stopRequestedBy)) return r;
       const content = renderLiveCard(frame, r.verifiedAnswer?.text);
       requireThat(content, 'invalid_state');
       const payload = { frame, content, uuid: randomUUID() };
@@ -1205,7 +1228,7 @@ export function createOrcaMessageLedger(options: {
       // Keep the V5 base content readable by the prior build. Thought labels
       // are rendered from this bounded extension only when invoking CardKit.
       return { ...r, dmLiveCard: live.replyId
-        ? { ...live, viewWrite: undefined, update: { ...payload, ...(thoughts && { thoughts }), ...(progress && { progress }),
+        ? { ...live, viewWrite: undefined, ...(frame === 'stopped' && { completedTrace: undefined }), update: { ...payload, ...(thoughts && { thoughts }), ...(progress && { progress }),
           ...(execution && { execution }), ...(trace && { trace }), sequence: Math.max(live.update?.sequence ?? 0, live.viewSequence ?? 0) + 1 } }
         : { ...live, initial: payload } };
     }),
@@ -1252,6 +1275,17 @@ export function createOrcaMessageLedger(options: {
       const viewWrite = !current.retried && (outcome === 'interaction_busy' || outcome === 'unknown') ? { ...current, outcome } : undefined;
       return { ...r, dmLiveCard: { ...r.dmLiveCard, viewWrite } };
     }),
+    async reserveSplitCardMount(key, cardId, uuid, allowed) {
+      let reserved = false;
+      await update(key, r => {
+        const card = r.dmLiveCard;
+        if (!card?.splitAnswer || card.mountStarted || card.replyId || card.cardId !== cardId ||
+            card.initial?.uuid !== uuid || r.stopRequestedBy || !allowed(r)) return r;
+        reserved = true;
+        return { ...r, dmLiveCard: { ...card, mountStarted: true } };
+      });
+      return reserved;
+    },
     startLiveCardCall: (key, start) => safe(() => withSnapshotLock(filePath, async () => {
       const record = needed(await get(key));
       requireThat(record.dmLiveCard, 'invalid_state');
@@ -1289,11 +1323,11 @@ export function createOrcaMessageLedger(options: {
         sentReply: { feishuMessageId: next.replyId!, sentAt: at } });
     }),
     prepareOutbound: (key, renderCard) => update(key, (r, at) => {
-      requireThat(!r.dmLiveCard, 'invalid_state');
+      requireThat(!r.dmLiveCard || hasCompletedExecutionCard(r.dmLiveCard), 'invalid_state');
       if (r.stopRequestedBy || ['outbound_prepared', 'outbound_claimed', 'outbound_sent'].includes(r.status)) return r;
       requireThat(r.status === 'answer_verified', 'invalid_state');
       const prepared = change(r, at, { status: 'outbound_prepared', outboundPreparedAt: at });
-      if (!renderCard || !r.dmDisplay) return prepared;
+      if (!renderCard || !r.dmDisplay || r.dmLiveCard?.splitAnswer) return prepared;
       const content = renderOrcaFinalCard(r.verifiedAnswer!.text, !!r.source.threadId);
       return content ? { ...prepared, outboundCard: { uuid: randomUUID(), content } }
         : finishAttempt(prepared, at, { kind: 'terminal', reasonCode: 'card_too_large' });

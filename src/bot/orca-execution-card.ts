@@ -2,7 +2,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { ORCA_TRACE_LIMIT, type OrcaThoughtDisplay, type OrcaThoughtSnapshot, type OrcaTraceCall } from '../agent/orca/thought-history';
 import { isRecord } from '../agent/orca/prepared';
 import { ORCA_TRACE_TEXT_LIMIT } from '../agent/orca/trace-display';
-import { liveCardLabels, type LiveCardFrame } from './orca-live-card-frames';
+import { liveCardLabels, terminalLiveFrame, type LiveCardFrame } from './orca-live-card-frames';
 
 type TraceRow = (OrcaThoughtDisplay | OrcaTraceCall) & { id: string };
 export type OrcaCardTrace = { rows: TraceRow[]; durationMs?: number; complete: boolean };
@@ -114,7 +114,7 @@ function callDetail(row: OrcaTraceCall): string {
 
 export function renderOrcaExecutionCard(frame: LiveCardFrame, answer: string | undefined, trace: OrcaCardTrace | undefined,
   token: string, view: OrcaCardView = { page: 0 }, version = 0, signingKey = token): string | undefined {
-  const running = !['answer', 'stopped', 'failed'].includes(frame);
+  const running = !terminalLiveFrame(frame);
   const phase = frame === 'answer' ? '已完成' : liveCardLabels[frame];
   const rows = trace?.rows ?? [];
   const commands = rows.filter(row => 'tool' in row && row.category === 'command').length;
@@ -174,7 +174,7 @@ export function renderOrcaExecutionCard(frame: LiveCardFrame, answer: string | u
   }
   // At most ten rows, two nested panels and fewer than 200 tagged nodes.
   const content = JSON.stringify({ schema: '2.0', config: { update_multi: true },
-    header: { title: plain(frame === 'answer' ? 'Orca 回复' : 'Orca') }, body: { elements } });
+    header: { title: plain(frame === 'answer' ? 'Orca 回复' : frame === 'completed' ? 'Orca 执行记录' : 'Orca') }, body: { elements } });
   const wire = JSON.stringify({ card: { type: 'card_json', data: content }, sequence: Number.MAX_SAFE_INTEGER,
     uuid: '00000000-0000-4000-8000-000000000000' });
   return Buffer.byteLength(wire) <= 30_000 ? content : undefined;

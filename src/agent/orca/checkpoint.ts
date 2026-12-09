@@ -100,6 +100,7 @@ export type OrcaRunCheckpoint = (
   toolTrialId?: string;
   toolTrialNative?: OrcaTrialNative;
   toolOptIn?: true;
+  answerOnly?: true;
   // A display-only observation. The adapter never awaits this callback.
   onWaitDisplay?(sample: OrcaWaitDisplay): void | Promise<void>;
   onVerified(answer: OrcaVerified): Promise<void>;

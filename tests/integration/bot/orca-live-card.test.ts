@@ -191,11 +191,12 @@ afterEach(async () => {
   }
 });
 
-async function open(dmLiveCard = true, dmFinalCard = true, dmLiveThought?: boolean, timeoutMs = 15000, allowedUsers = [allowed], profile = 'stage2') {
+async function open(dmLiveCard = true, dmFinalCard = true, dmLiveThought?: boolean, timeoutMs = 15000,
+  allowedUsers = [allowed], profile = 'stage2', dmSplitAnswer?: boolean) {
   const views = vi.spyOn(OrcaLiveCards.prototype, 'queueViewAfterCallback');
   const cfg = createDefaultProfileConfig({
     agentKind: 'orca', mode: 'personal', orca: { session, timeoutMs, mentionGroups: [listed],
-      dmFinalCard, dmLiveCard, dmLiveThought },
+      dmFinalCard, dmLiveCard, dmLiveThought, dmSplitAnswer },
     accounts: { app: { id: appId, tenant: 'feishu', secret: 'synthetic-stage2' } },
     access: { allowedUsers, allowedChats: [], admins: [], requireMentionInGroup: true },
   });
@@ -1211,6 +1212,104 @@ it.runIf(process.platform === 'darwin')('verifies a one-tool trial at a full cou
   expect(sent()).toHaveLength(1);
   await expect(lstat(lease())).rejects.toMatchObject({ code: 'ENOENT' });
   await settledReactions(id);
+}, 12000);
+
+it('mounts the execution card before sending a separate formal reply to the original', async () => {
+  const id = 'om_split_answer';
+  const progressReceipt = gate();
+  fake.mountReceipt.set(id, progressReceipt.promise);
+  const h = await open(true, true, undefined, undefined, [allowed], 'stage2', true);
+  await h.inject(message(id));
+  await vi.waitFor(async () => expect((await row(id))?.status).toBe('answer_verified'), poll);
+  expect(fake.mounts).toHaveLength(1);
+  expect(service.events('reply', id)).toHaveLength(0);
+  progressReceipt.release();
+  await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+  const final = (await row(id))!;
+  expect(final.dmLiveCard).toMatchObject({ splitAnswer: true, replyId: 'om_visible_' + id,
+    update: { frame: 'completed', applied: true } });
+  expect(final.sentReply?.feishuMessageId).toBe('om_out_' + id);
+  expect(fake.visible(id)).toBe('执行完成');
+  expect(service.events('reply', id)).toEqual([expect.objectContaining({ request: {
+    path: { message_id: id },
+    data: { msg_type: 'post', uuid: final.dispatchToken,
+      content: JSON.stringify({ zh_cn: { title: '', content: [[{ tag: 'md', text: 'ACK-A' }]] } }) },
+  } })]);
+  expect(JSON.parse(await readFile(ledger.filePath, 'utf8')).version).toBe(6);
+}, 12000);
+
+it('resumes the second reply after the execution card update loses its receipt on restart', async () => {
+  const id = 'om_split_restart';
+  fake.beforeUpdate = async value => {
+    if (value === '执行完成') throw new Error('synthetic update transport loss');
+  };
+  const h = await open(true, true, undefined, undefined, [allowed], 'stage2', true);
+  await h.inject(message(id));
+  await vi.waitFor(() => expect(fake.updates.some(update => update.text === '执行完成')).toBe(true), poll);
+  expect((await row(id))?.dmLiveCard?.replyId).toBe('om_visible_' + id);
+  expect(service.events('reply', id)).toHaveLength(0);
+  await channel?.disconnect();
+  fake.beforeUpdate = undefined;
+  await open(true, true, undefined, undefined, [allowed], 'stage2');
+  await vi.waitFor(async () => expect((await row(id))?.status).toBe('outbound_sent'), poll);
+  expect(fake.mounts).toHaveLength(1);
+  expect(fake.visible(id)).toBe('执行完成');
+  expect(service.events('reply', id)).toHaveLength(1);
+  expect(sent()).toHaveLength(1);
+}, 12000);
+
+it('does not send another formal reply when its transport result is unknown', async () => {
+  const id = 'om_split_reply_unknown', successor = 'om_split_next';
+  service.lostReplyReceipts.add(id);
+  let h = await open(true, true, undefined, undefined, [allowed], 'stage2', true);
+  await h.inject(message(id));
+  await vi.waitFor(async () => expect((await row(id))?.uncertainty).toMatchObject({ phase: 'outbound', reasonCode: 'reply_unknown' }), poll);
+  await channel?.disconnect();
+  h = await open(true, true, undefined, undefined, [allowed], 'stage2', true);
+  await h.inject(message(id));
+  await h.inject(message(successor, { text: 'tokB' }));
+  await vi.waitFor(async () => expect((await row(successor))?.status).toBe('outbound_sent'), poll);
+  expect(service.events('reply-effect-without-receipt', id)).toHaveLength(1);
+  expect(service.events('reply', id)).toHaveLength(1);
+  expect(fake.mounts.filter(reply => reply.path.message_id === id)).toHaveLength(1);
+  expect(sent()).toHaveLength(2);
+}, 12000);
+
+it('holds back the separate reply after a stop wins the completed-card race', async () => {
+  const id = 'om_split_stop', stopId = 'om_split_stop_event';
+  const completing = gate(), finish = gate();
+  fake.beforeUpdate = value => {
+    if (value === '执行完成') { completing.release(); return finish.promise; }
+  };
+  const h = await open(true, true, undefined, undefined, [allowed], 'stage2', true);
+  await h.inject(message(id));
+  await completing.promise;
+  const stop = message(stopId, { text: '/stop' });
+  stop.message.parent_id = id;
+  await h.inject(stop);
+  await vi.waitFor(async () => expect((await row(id))?.stopRequestedBy).toBeTruthy(), poll);
+  finish.release();
+  await contents(id, '已停止发送答案');
+  expect(service.events('reply', id)).toHaveLength(0);
+  expect((await row(id))?.sentReply).toBeUndefined();
+  expect(fake.mounts).toHaveLength(1);
+}, 12000);
+
+it('prevents a second visible execution card after an unconfirmed mount', async () => {
+  const id = 'om_split_mount_unknown', next = 'om_split_mount_next';
+  fake.lostMount.add(id);
+  let h = await open(true, true, undefined, undefined, [allowed], 'stage2', true);
+  await h.inject(message(id));
+  await vi.waitFor(async () => expect((await row(id))?.status).toBe('answer_verified'), poll);
+  expect((await row(id))?.dmLiveCard?.mountStarted).toBe(true);
+  await channel?.disconnect();
+  h = await open(true, true, undefined, undefined, [allowed], 'stage2', true);
+  await h.inject(message(id));
+  await h.inject(message(next, { text: 'tokB' }));
+  await vi.waitFor(async () => expect((await row(next))?.status).toBe('outbound_sent'), poll);
+  expect(fake.mounts.filter(reply => reply.path.message_id === id)).toHaveLength(1);
+  expect(service.events('reply', id)).toHaveLength(0);
+  expect(sent()).toHaveLength(2);
 }, 12000);
 
 it('keeps two reserved entries for an ordinary full count-limited answer window', async () => {

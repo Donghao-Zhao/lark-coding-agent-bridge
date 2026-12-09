@@ -22,6 +22,7 @@ import { desktopSharedTerminal, hasOrcaDmSource, hasOwnAnswerFailure, matchesWai
   pendingBodylessHomeProof, stoppedBeforeAdmission } from './orca-ledger';
 import { replyToOrcaSource } from './orca-reply';
 import { orcaCardTransport, OrcaLiveCards } from './orca-live-card';
+import { hasCompletedExecutionCard } from './orca-live-card-frames';
 import { isExactOrcaStop, orcaStopReplyTarget, orcaTopicRoot } from './orca-stop-source';
 import { OrcaTyping } from './orca-typing';
 import { orcaCardToken, readOrcaCardAction } from './orca-execution-card';
@@ -51,6 +52,7 @@ interface DispatcherOptions {
   strictPolicy?(): boolean;
   dmFinalCard?(): boolean;
   dmLiveCard?(): boolean;
+  splitAnswer?(): boolean;
   dmLiveThought?(): boolean;
   toolTrialProfile?(): string | undefined;
   toolTrialOwner?(source: OrcaLedgerSource): boolean;
@@ -163,6 +165,7 @@ export class OrcaImDispatcher {
           ...(toolTrial && { toolTrial }),
           ...(toolProfile && { toolRequest: toolProfile }),
           ...(live && { dmLiveCard: true as const }),
+          ...(live && this.opts.splitAnswer?.() && { splitAnswer: true as const }),
           ...(reactions ? { dmFinalCard: true as const } : typing && !live ? { typing: true as const } : {}) };
         const { record, duplicate } = await this.opts.ledger.recordInbound(input, checkedDm ? latest => this.opts.allowed(latest) &&
           (!(toolTrial || toolProfile) || (toolTrial?.profile ?? toolProfile) === this.opts.toolTrialProfile?.() &&
@@ -710,20 +713,23 @@ export class OrcaImDispatcher {
     if (cleanup === 'busy') return 'defer';
     if (cleanup === 'unmatched') log.warn('orca', 'verified-lock-unmatched');
     if (record.stopRequestedBy && record.status !== 'outbound_claimed') {
+      if (record.dmLiveCard?.splitAnswer) this.liveCards.schedule(record.key);
       await ledger.settleStoppedHome(record.key);
       return;
     }
     if (record.dmLiveCard) {
       // A reopened ledger can already have a mounted card, without an in-memory job.
-      if (record.dmLiveCard.replyId) this.liveCards.schedule(record.key);
+      if (record.dmLiveCard.replyId || record.dmLiveCard.splitAnswer) this.liveCards.schedule(record.key);
       this.liveCards.answerReady(record.key);
-      return;
+      if (!record.dmLiveCard.splitAnswer) return;
+      if (!this.dmLiveCardEnabled() || !this.opts.allowed(record.source)) return;
+      if (!hasCompletedExecutionCard(record.dmLiveCard)) return 'defer';
     }
     if (record.status === 'answer_verified') await ledger.prepareOutbound(record.key, this.dmFinalCardEnabled());
     const result = await ledger.withOutboundClaim(record.key, this.ownerId, async ({ record: owned }) => {
       if (this.stopSignal.signal.aborted) return { kind: 'proven_not_sent', reasonCode: 'not_sent' };
       if (!owned.verifiedAnswer) return { kind: 'terminal', reasonCode: 'terminal' };
-      if (owned.dmDisplay && this.dmFinalCardEnabled() && !owned.outboundCard) {
+      if (owned.dmDisplay && this.dmFinalCardEnabled() && !owned.outboundCard && !owned.dmLiveCard?.splitAnswer) {
         return { kind: 'terminal', reasonCode: 'card_intent_missing' };
       }
       if (!this.opts.allowed(owned.source)) {
@@ -733,8 +739,19 @@ export class OrcaImDispatcher {
         if ((await ledger.get(owned.key))?.stopRequestedBy) return { kind: 'proven_not_sent', reasonCode: 'not_sent' };
         if (this.stopSignal.signal.aborted) return { kind: 'proven_not_sent', reasonCode: 'not_sent' };
         if (!this.opts.allowed(owned.source)) return { kind: 'terminal', reasonCode: 'authorization_denied' };
-        const feishuMessageId = await replyToOrcaSource(this.opts.channel, owned.source, owned.verifiedAnswer.text,
-          owned.dispatchToken, owned.outboundCard);
+        const send = () => replyToOrcaSource(this.opts.channel, owned.source, owned.verifiedAnswer!.text,
+          owned.dispatchToken, owned.outboundCard).catch(() => undefined);
+        const started = owned.dmLiveCard?.splitAnswer
+          ? await ledger.startLiveCardCall(owned.key, latest => !latest.stopRequestedBy &&
+            !this.stopSignal.signal.aborted && this.opts.allowed(latest.source) && latest.outboundClaim?.token === owned.outboundClaim?.token &&
+            hasCompletedExecutionCard(latest.dmLiveCard) ? { pending: send() } : undefined)
+          : { pending: send() };
+        if (!started) return { kind: 'proven_not_sent', reasonCode: 'not_sent' };
+        const feishuMessageId = await started.pending;
+        if (!feishuMessageId || owned.dmLiveCard?.splitAnswer &&
+            (feishuMessageId === owned.dmLiveCard.replyId || feishuMessageId === owned.sourceMessageId)) {
+          return { kind: 'uncertain', reasonCode: 'reply_unknown' };
+        }
         return { kind: 'sent', feishuMessageId };
       } catch {
         return { kind: 'uncertain', reasonCode: 'reply_unknown' };
@@ -896,12 +913,14 @@ export class OrcaImDispatcher {
     let finalText: string | undefined;
     let terminal: Extract<AgentEvent, { type: 'done' | 'error' }> | undefined;
     const afterDesktopStop = !record.accepted ? await ledger.latestSettledDesktopStop(this.opts.appId, this.target) : undefined;
+    const answerOnly = record.dmLiveCard?.splitAnswer;
     const run = agent.run({
       runId: dispatchToken, prompt: record.inboundText, signal,
       orcaCheckpoint: record.accepted ? { mode: 'resume', dispatchToken, accepted: record.accepted, toolTrialId, toolTrialNative,
-        toolOptIn, onWaitDisplay, onVerified, onTerminal,
+        toolOptIn, answerOnly, onWaitDisplay, onVerified, onTerminal,
         onAnswerUnverifiable, onBodylessTerminal, confirmDesktopStop } : {
-        mode: 'new', dispatchToken, toolTrialId, toolTrialNative, toolOptIn, onWaitDisplay, onVerified, onTerminal, afterDesktopStop,
+        mode: 'new', dispatchToken, toolTrialId, toolTrialNative, toolOptIn, answerOnly,
+        onWaitDisplay, onVerified, onTerminal, afterDesktopStop,
         onAnswerUnverifiable, onBodylessTerminal, confirmDesktopStop,
         beforeSend: async (prepared) => {
           if (signal.aborted || record.status !== 'received') throw new Error('orca-send-unavailable');

@@ -185,7 +185,7 @@ function uniqueUserOpener(entries: Entry[], prompt: string): number {
 
 function verifiedAnswer(
   before: OrcaPrepared['baseline'], after: Awaited<ReturnType<typeof readChat>>,
-  prompt: string, nonce: string, trialText?: string, trialNative?: OrcaTrialNative, toolOptIn?: true,
+  prompt: string, nonce: string, trialText?: string, trialNative?: OrcaTrialNative, toolOptIn?: true, answerOnly?: true,
 ): { text: string; trial?: OrcaExecutionExpectation } {
   const start = '[bridge-reply ' + nonce + ']';
   const end = '[/bridge-reply ' + nonce + ']';
@@ -239,7 +239,7 @@ function verifiedAnswer(
       (tools[0]?.name !== 'read' && tools[0]?.name !== 'shell'))) throw new Error('The Orca trial did not produce its exact read-only sample result.');
   if (toolOptIn) return { text: answer };
   const summary = toolSummary(tools);
-  return { text: summary ? answer + '\n\n' + summary : answer };
+  return { text: summary && !answerOnly ? answer + '\n\n' + summary : answer };
 }
 
 async function verifyExecution(accepted: OrcaAccepted, proof: OrcaTerminal, trial: OrcaExecutionExpectation, deadline: number, signal?: AbortSignal) {
@@ -420,7 +420,7 @@ export async function askOrcaText(
       try {
         const after = await readChat(session, id, readLimit, remaining(deadline), signal, accepted.runtimeId);
         const candidate = verifiedAnswer(accepted.baseline, after, accepted.prompt, nonce,
-          checkpoint?.toolTrialId ? text : undefined, nativeTool, toolOptIn);
+          checkpoint?.toolTrialId ? text : undefined, nativeTool, toolOptIn, checkpoint?.answerOnly);
         if (candidate.trial && !await verifyExecution(accepted, proof, candidate.trial, deadline, signal)) {
           throw new Error('The Orca execution sample did not prove the approved script and tool on its original turn.');
         }

@@ -29,10 +29,12 @@ export interface OrcaConfig {
   mentionGroups?: string[];
   /** Opt in to two-phase reactions and a final card for new Orca DMs. */
   dmFinalCard?: boolean;
-  /** Opt in to a single live CardKit reply on new authorized Orca DMs. */
+  /** Opt in to a live CardKit reply on new authorized Orca DMs. */
   dmLiveCard?: boolean;
   /** Show Orca Thought status on authorized personal live cards. */
   dmLiveThought?: boolean;
+  /** Deliver the formal reply as a separate source reply after the live card. */
+  dmSplitAnswer?: boolean;
 }
 
 /** Creation input only. The explicit list becomes access.allowedUsers in the saved profile. */
@@ -79,12 +81,19 @@ export function normalizeOrcaConfig(input: unknown, mode?: unknown): OrcaConfig 
   if (raw.dmLiveThought && (!raw.dmLiveCard || mode === 'team')) {
     throw new Error('orca.dmLiveThought requires a personal Orca profile with dmLiveCard.');
   }
+  if (raw.dmSplitAnswer !== undefined && typeof raw.dmSplitAnswer !== 'boolean') {
+    throw new Error('orca.dmSplitAnswer must be a boolean.');
+  }
+  if (raw.dmSplitAnswer && (!raw.dmLiveCard || mode === 'team')) {
+    throw new Error('orca.dmSplitAnswer requires a personal Orca profile with dmLiveCard.');
+  }
   return {
     session: raw.session,
     ...(raw.timeoutMs === undefined ? {} : { timeoutMs: raw.timeoutMs }),
     ...(raw.dmFinalCard === undefined ? {} : { dmFinalCard: raw.dmFinalCard }),
     ...(raw.dmLiveCard === undefined ? {} : { dmLiveCard: raw.dmLiveCard }),
     ...(raw.dmLiveThought === undefined ? {} : { dmLiveThought: raw.dmLiveThought }),
+    ...(raw.dmSplitAnswer === undefined ? {} : { dmSplitAnswer: raw.dmSplitAnswer }),
     ...access,
   };
 }

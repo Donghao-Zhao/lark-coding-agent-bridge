@@ -309,6 +309,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     dmFinalCard: () => controls.profileConfig.orca?.dmFinalCard === true,
     dmLiveCard: () => controls.profileConfig.mode === 'personal' && controls.profileConfig.orca?.dmLiveCard === true,
     dmLiveThought: () => controls.profileConfig.orca?.dmLiveThought === true,
+    splitAnswer: () => controls.profileConfig.orca?.dmSplitAnswer === true,
     toolTrialProfile: () => deps.appPaths?.profile === controls.profile ? deps.appPaths?.profile : undefined,
     toolTrialOwner: source => controls.ownerRefreshState === 'ok' && !!controls.botOwnerId &&
       controls.botOwnerId === source.original?.senderOpenId,

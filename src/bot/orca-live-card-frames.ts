@@ -13,6 +13,7 @@ export const liveCardLabels = {
   verifying: '正在核验结果',
   unavailable: '暂时无法确认处理状态',
   accepted_unavailable: 'Orca 已受理，当前状态待确认',
+  completed: '执行完成',
   stopped: '已停止发送答案',
   failed: '未能取得可发送的答案',
 } as const;
@@ -27,6 +28,8 @@ export type LiveCardViewWrite = {
   retried?: true; outcome?: 'interaction_busy' | 'unknown';
 };
 export interface OrcaLiveCardState {
+  splitAnswer?: true;
+  mountStarted?: true;
   initial?: LiveCardPayload;
   cardId?: string;
   replyId?: string;
@@ -94,5 +97,11 @@ export function validLiveCardProgress(progress: unknown, frame: LiveCardFrame): 
 }
 
 export function terminalLiveFrame(frame: LiveCardFrame): boolean {
-  return frame === 'answer' || frame === 'stopped' || frame === 'failed';
+  return frame === 'answer' || frame === 'completed' || frame === 'stopped' || frame === 'failed';
+}
+
+export function hasCompletedExecutionCard(card?: OrcaLiveCardState): boolean {
+  return !!card?.splitAnswer && !!card.replyId && (card.update
+    ? card.update.frame === 'completed' && card.update.applied === true
+    : card.initial?.frame === 'completed');
 }
