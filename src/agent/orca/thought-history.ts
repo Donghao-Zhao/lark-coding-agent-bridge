@@ -1,8 +1,9 @@
+import { createHash } from 'node:crypto';
 import type { OrcaAccepted } from './checkpoint';
 import { isDeepStrictEqual } from 'node:util';
 import { isRecord } from './prepared';
 import { validChatReceipt } from './send';
-import { orcaToolInput, orcaTraceTool, redactOrcaTraceText } from './trace-display';
+import { orcaToolInput, orcaTraceName, orcaTraceTool, orcaTurnTracePrivacy, type OrcaTracePrivacy } from './trace-display';
 import { executionTrialCommands, isTrialCommandName, toolTrialFixture, trialNativeToolMatches, type OrcaExecutionExpectation } from './tool-trial';
 
 export type OrcaThoughtDisplay = { state: 'running' | 'completed'; durationMs?: number };
@@ -39,6 +40,13 @@ const time = (value: unknown): value is number => natural(value) && value > 0;
 type Row = Record<string, unknown> & Position & { body: Record<string, unknown> };
 type Send = Record<string, unknown> & { clientMessageId: string; providerItemId: string | null };
 
+// Runtime-only metadata. Neither the tool source nor its private values
+// belong in a projected snapshot, a card, or the Feishu ledger.
+const toolProofs = new WeakMap<OrcaProgressItem, { digest: string; name: string }>();
+const turnPrivacy = new WeakMap<OrcaThoughtSnapshot, { binding: string; privacy: OrcaTracePrivacy }>();
+
+const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+
 function readRow(row: unknown): row is Row {
   return isRecord(row) && key(row.itemId) && natural(row.sequence) && natural(row.revision) && isRecord(row.body) &&
     key(row.body.kind) && (row.sequenceIndex === undefined || natural(row.sequenceIndex));
@@ -49,7 +57,8 @@ const reasoningRow = (row: Row) => row.body.kind === 'message' && row.body.role 
 export const safeOrcaToolName = (tool: unknown): tool is OrcaToolDisplay['tool'] => tool === 'read' || tool === 'shell';
 export const validOrcaToolDuration = (ms: unknown): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0;
 
-function progressItem(row: Row, body: Record<string, unknown>, hostNow: unknown, rich = false): OrcaProgressItem | undefined {
+function progressItem(row: Row, body: Record<string, unknown>, hostNow: unknown, rich = false,
+  privacy?: OrcaTracePrivacy, expanded = false): OrcaProgressItem | undefined {
   if (row.recovered === true) return;
   const { itemId, sequence, sequenceIndex, revision, observedAt } = row;
   const position = { itemId, sequence, revision, ...(sequenceIndex && { sequenceIndex }) };
@@ -60,11 +69,14 @@ function progressItem(row: Row, body: Record<string, unknown>, hostNow: unknown,
         (state !== 'running' && state !== 'completed' && state !== 'failed') ||
         (endedAs !== undefined && !(state === 'failed' && (endedAs === 'interrupted' || rich && endedAs === 'unverifiable')))) return;
     const durationMs = row.body.durationMs;
-    return { ...position, callId, tool: rich ? redactOrcaTraceText(name as string).trim() || '[REDACTED]' : name as string,
-      ...(rich ? orcaTraceTool(row.body, row.shortened === true) : { category: 'tool' as const }),
+    const item: OrcaProgressItem = { ...position, callId, tool: rich ? orcaTraceName(name as string, privacy) : name as string,
+      ...(rich ? orcaTraceTool(row.body, row.shortened === true, privacy) : { category: 'tool' as const }),
       state: endedAs === 'interrupted' ? 'interrupted' : state,
       ...(endedAs === 'unverifiable' && { partial: true as const }),
-      ...(state !== 'running' && validOrcaToolDuration(durationMs) && { durationMs }) };
+      ...(state !== 'running' && validOrcaToolDuration(durationMs) && { durationMs }),
+      ...(expanded && { expanded: true as const }) };
+    if (rich) toolProofs.set(item, { digest: hash(JSON.stringify([row.body, row.shortened === true])), name: hash(name as string) });
+    return item;
   }
   // Orca 1.4.298 folds provider summaries and reasoning text into the same
   // blocks. Only the lifecycle fields are usable here, even on shortened rows.
@@ -79,11 +91,21 @@ function progressItem(row: Row, body: Record<string, unknown>, hostNow: unknown,
 export function followsOrcaProgress(previous: OrcaProgressItem, next?: OrcaProgressItem): boolean {
   if (!next || next.itemId !== previous.itemId || next.sequence !== previous.sequence ||
       next.sequenceIndex !== previous.sequenceIndex || next.revision < previous.revision) return false;
-  if ('tool' in previous ? !('tool' in next) || next.callId !== previous.callId || next.tool !== previous.tool : 'tool' in next) return false;
+  if ('tool' in previous) {
+    if (!('tool' in next) || next.callId !== previous.callId) return false;
+    const priorSource = toolProofs.get(previous), nextSource = toolProofs.get(next);
+    if (priorSource && nextSource ? priorSource.name !== nextSource.name : next.tool !== previous.tool) return false;
+    if (next.revision !== previous.revision) return previous.state === 'running' || next.state === previous.state;
+    const sameLifecycle = previous.state === next.state && previous.category === next.category &&
+      previous.durationMs === next.durationMs;
+    if (previous.partial && next.expanded) return sameLifecycle;
+    if (priorSource && nextSource) {
+      // Another row can supply a private path without changing the raw
+      // source of this row. Do not accept a same-revision source edit.
+      return sameLifecycle && priorSource.digest === nextSource.digest;
+    }
+  } else if ('tool' in next) return false;
   if (next.revision !== previous.revision) return previous.state === 'running' || next.state === previous.state;
-  if ('tool' in previous && 'tool' in next && previous.partial && next.expanded) {
-    return previous.state === next.state && previous.category === next.category && previous.durationMs === next.durationMs;
-  }
   return isDeepStrictEqual(next, previous);
 }
 
@@ -236,7 +258,7 @@ function verifiesTrialExecution(rows: Row[], turnId: string, trial: OrcaExecutio
 }
 
 export function projectOrcaThoughtHistory(result: unknown, accepted: OrcaAccepted, rich = false, ownTerminalWindow = false,
-  trial?: OrcaExecutionExpectation): OrcaThoughtSample {
+  trial?: OrcaExecutionExpectation, display?: { previous?: OrcaThoughtSnapshot; expanded?: ReadonlySet<string> }): OrcaThoughtSample {
   const chat = accepted.chat;
   if (!chat) return fenced;
   if (!isRecord(result) || !isRecord(result.page)) return generic;
@@ -300,16 +322,20 @@ export function projectOrcaThoughtHistory(result: unknown, accepted: OrcaAccepte
   const provider = result.providerSession;
   if (provider !== undefined && (!isRecord(provider) || !key(provider.id) ||
       (provider.key !== 'session_id' && provider.key !== 'conversation_id'))) return generic;
+  const owned = window.filter(row => root(row) && scope(row)?.kind === 'turn' && scope(row)?.turnItemId === turnRow.itemId);
+  const binding = JSON.stringify([accepted.runtimeId, accepted.requestId, chat.sessionId, chat.epoch, turnRow.itemId, body.userItemId]);
+  const previously = display?.previous && turnPrivacy.get(display.previous);
+  const privacy = rich ? orcaTurnTracePrivacy(owned.filter(row => row.body.kind === 'tool-call' && row.recovered !== true),
+    previously?.binding === binding ? previously.privacy : undefined) : undefined;
   const items: OrcaProgressItem[] = [];
   const calls = new Set<string>();
-  let partial = false;
-  for (const row of window) {
-    if (!root(row) || scope(row)?.kind !== 'turn' || scope(row)?.turnItemId !== turnRow.itemId) continue;
+  let partial = privacy?.incomplete === true;
+  for (const row of owned) {
     if (row.body.kind === 'tool-call' && key(row.body.callId)) {
       if (calls.has(row.body.callId)) return fenced;
       calls.add(row.body.callId);
     }
-    const item = progressItem(row, body, page.hostNow, rich);
+    const item = progressItem(row, body, page.hostNow, rich, privacy, display?.expanded?.has(row.itemId));
     if (item) items.push(item);
     else if (rich && row.body.kind === 'tool-call') partial = true;
   }
@@ -318,20 +344,23 @@ export function projectOrcaThoughtHistory(result: unknown, accepted: OrcaAccepte
   const end = body.state === 'completed' ? completedAt : page.hostNow;
   const elapsed = rich && (body.state === 'completed' && validOrcaToolDuration(body.durationMs) ? body.durationMs :
     time(startedAt) && time(end) && time(page.hostNow) && end >= startedAt && end <= page.hostNow ? end - startedAt : undefined);
-  return { kind: 'own', turnId: turnRow.itemId, openerId: body.userItemId, head,
+  const sample: OrcaThoughtSnapshot = { kind: 'own', turnId: turnRow.itemId, openerId: body.userItemId, head,
     ...(provider && { provider: `${provider.key}:${provider.id}` }), ended: body.state === 'completed', items,
     ...(typeof elapsed === 'number' && { durationMs: elapsed }), ...(partial && { partial: true }), ...(rich && { rich: true }) };
+  if (privacy) turnPrivacy.set(sample, { binding, privacy });
+  return sample;
 }
 
 /** The caller first owns the row through history. The item response must be
  * the same revision and position before it can improve display of that row. */
-export function expandOrcaTraceItem(result: unknown, turnId: string, previous: OrcaProgressItem) {
+export function readOrcaTraceItemDetail(result: unknown, turnId: string, previous: OrcaProgressItem) {
   if (!('tool' in previous) || !isRecord(result) || !readRow(result.item)) return;
   const row = result.item;
   if (!root(row) || scope(row)?.kind !== 'turn' || scope(row)?.turnItemId !== turnId || row.body.kind !== 'tool-call' ||
       row.itemId !== previous.itemId || row.sequence !== previous.sequence || (row.sequenceIndex ?? 0) !== (previous.sequenceIndex ?? 0) ||
       row.revision !== previous.revision || row.body.callId !== previous.callId) return;
   const item = progressItem(row, {}, undefined, true);
-  if (item && 'tool' in item && item.tool === previous.tool && item.category === previous.category && item.state === previous.state &&
-      item.durationMs === previous.durationMs) return { ...item, expanded: true as const };
+  const originalName = toolProofs.get(previous)?.name;
+  if (item && 'tool' in item && (originalName ? originalName === toolProofs.get(item)?.name : item.tool === previous.tool) &&
+      item.category === previous.category && item.state === previous.state && item.durationMs === previous.durationMs) return row;
 }

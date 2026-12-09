@@ -76,6 +76,12 @@ function privateWorkingDirectory(key: string, value: unknown): boolean {
 type KnownValues = { values: Set<string>; characters: number; incomplete?: true };
 type RedactionContext = { curl?: boolean; known?: KnownValues; echoes?: RegExp };
 
+export type OrcaTracePrivacy = { directories: KnownValues; incomplete: boolean };
+
+function copyKnownValues(known?: KnownValues): KnownValues {
+  return { values: new Set(known?.values), characters: known?.characters ?? 0, incomplete: known?.incomplete };
+}
+
 function rememberSensitiveValues(known: KnownValues | undefined, value: unknown, depth: number): void {
   if (!known || known.incomplete) return;
   if (depth > maxRedactionDepth) { known.incomplete = true; return; }
@@ -288,7 +294,41 @@ function structuredTextPrefix(text: string) {
   return /^\s*(?:\{\s*(?:"|$)|\[\s*(?:["{\[\d-]|true|false|null|$))/u.test(text);
 }
 
-export function orcaTraceTool(body: Record<string, unknown>, shortened: boolean) {
+function collectWorkingDirectories(input: unknown, known: KnownValues, depth: number): boolean {
+  if (depth > maxRedactionDepth) return false;
+  const parsed = orcaToolInput(input);
+  if (boundedInputHead(parsed) || typeof parsed === 'string' && structuredTextPrefix(parsed)) return false;
+  if (Array.isArray(parsed)) return parsed.every(value => collectWorkingDirectories(value, known, depth + 1));
+  if (!isRecord(parsed)) return true;
+  return Object.entries(parsed).every(([key, value]) => {
+    if (privateWorkingDirectory(key, value)) {
+      rememberSensitiveValues(known, value, depth + 1);
+      return true;
+    }
+    return collectWorkingDirectories(value, known, depth + 1);
+  });
+}
+
+export function orcaTurnTracePrivacy(rows: readonly { body: Record<string, unknown>; shortened?: unknown }[],
+  previous?: OrcaTracePrivacy): OrcaTracePrivacy {
+  const directories = copyKnownValues(previous?.directories);
+  let incomplete = false;
+  for (const row of rows) {
+    // A shortened row may have lost its cwd, even if a surviving input
+    // field still parses. Resolve the exact item before showing free text.
+    if (row.shortened === true) { incomplete = true; continue; }
+    if (!collectWorkingDirectories(row.body.input, directories, 0)) incomplete = true;
+    const output = isRecord(row.body.output) ? orcaToolInput(row.body.output.head) : undefined;
+    if ((isRecord(output) || Array.isArray(output)) && !collectWorkingDirectories(output, directories, 0)) incomplete = true;
+  }
+  return { directories, incomplete: incomplete || directories.incomplete === true };
+}
+
+export function orcaTraceName(name: string, privacy?: OrcaTracePrivacy): string {
+  return redactOrcaTraceText(name, false, privacy && echoPattern(privacy.directories)).trim() || redacted;
+}
+
+export function orcaTraceTool(body: Record<string, unknown>, shortened: boolean, privacy?: OrcaTracePrivacy) {
   const input = orcaToolInput(body.input);
   const name = (body.name as string).trim().toLowerCase();
   const command = isRecord(input) ? [input.command, input.cmd].find(v => typeof v === 'string' && v.trim()) as string | undefined :
@@ -299,7 +339,7 @@ export function orcaTraceTool(body: Record<string, unknown>, shortened: boolean)
   // A bounded JSON head may cut through a credential value or omit the input
   // from which a tool echoes one. Its wrapper is display metadata.
   const inputHead = boundedInputHead(input) || typeof input === 'string' && structuredTextPrefix(input);
-  const known: KnownValues = { values: new Set(), characters: 0 };
+  const known = copyKnownValues(privacy?.directories);
   const inputText = inputHead ? undefined : visibleText(input, { curl, known });
   const output = isRecord(body.output) && typeof body.output.head === 'string' ?
     { head: body.output.head, truncated: body.output.truncated } : undefined;
@@ -316,9 +356,9 @@ export function orcaTraceTool(body: Record<string, unknown>, shortened: boolean)
   const visibleInput = inputText === undefined ? undefined : known.incomplete ? redacted :
     echoes ? visibleText(input, { curl, echoes }) : inputText;
   return { category: category as 'command' | 'tool',
-    ...(category === 'command' && visibleCommand && { command: cap(visibleCommand) }),
-    ...(visibleInput !== undefined && { input: cap(visibleInput) }),
-    ...(outputText !== undefined && { output: cap(outputText) }),
+    ...(!privacy?.incomplete && category === 'command' && visibleCommand && { command: cap(visibleCommand) }),
+    ...(!privacy?.incomplete && visibleInput !== undefined && { input: cap(visibleInput) }),
+    ...(!privacy?.incomplete && outputText !== undefined && { output: cap(outputText) }),
     ...(body.state === 'failed' && typeof body.exitCode === 'number' && Number.isSafeInteger(body.exitCode) && { exitCode: body.exitCode }),
     ...(shortened || inputHead || output?.truncated === true || clipped(visibleCommand) || clipped(visibleInput) || clipped(outputText) ? { partial: true as const } : {}),
   };

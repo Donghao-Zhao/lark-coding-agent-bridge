@@ -540,6 +540,44 @@ it.runIf(process.platform === 'darwin').each(['too many pages', 'too many bytes'
     expect(h.errors).toEqual([]);
   }, 12_000);
 
+it.runIf(process.platform === 'darwin')('reprojects tools on another page with directories found in exact item details', async () => {
+  const id = 'om_private_directory_details';
+  const directory = '/SYNTHETIC/PRIVATE/CROSS-TOOL';
+  let full!: Record<string, unknown>;
+  const h = await openThought(id, (accepted, _socket, direction) => {
+    const source = toolHistory(accepted, 1, 'running');
+    Object.assign(source.page.latestTurn.turn, { state: 'completed', outcome: 'success', completedAt: 4900 });
+    const shell = source.page.items.at(-1)!;
+    Object.assign(shell.body, { state: 'completed', input: { command: 'printf PUBLIC-COMMAND' } });
+    full = { ...shell, body: { ...shell.body, input: { command: 'printf PUBLIC-COMMAND', cwd: directory } } };
+    Object.assign(shell, { shortened: true });
+    const neighboringTool = { ...shell, itemId: 'neighbor-tool', sequence: 18, sequenceIndex: 0, shortened: false,
+      body: { kind: 'tool-call', callId: 'neighbor-call', name: 'feishu/fetch_doc', state: 'completed',
+        input: { path: directory, publicFile: '/fixture/public.txt' },
+        output: { head: 'PUBLIC-TOOL-RESULT ' + directory } } };
+    const tail = direction !== 'before';
+    const items = tail ? [neighboringTool] : source.page.items;
+    const first = { epoch: accepted.chat!.epoch, sequence: items[0]!.sequence };
+    const last = { epoch: accepted.chat!.epoch, sequence: items.at(-1)!.sequence };
+    return { ...source, page: { ...source.page, direction, items, hasOlder: tail, hasNewer: !tail,
+      submissions: tail ? [] : source.page.submissions,
+      window: { oldest: first, newest: last, nextCursor: first } } };
+  }, undefined, undefined, undefined, id => {
+    expect(id).toBe(full.itemId);
+    return { item: full };
+  }, false);
+  const read = createOrcaThoughtReader();
+  const sample = await read(h.a, new AbortController().signal, performance.now() + 5000, undefined, true, true);
+  expect(h.calls).toEqual(['status.get', 'agentSession.history', 'agentSession.history', 'agentSession.item']);
+  expect(h.errors).toEqual([]);
+  expect(sample).toMatchObject({ kind: 'own', ended: true, items: expect.arrayContaining([
+    expect.objectContaining({ tool: 'shell', command: 'printf PUBLIC-COMMAND', expanded: true }),
+    expect.objectContaining({ tool: 'feishu/fetch_doc', output: 'PUBLIC-TOOL-RESULT [REDACTED]' }),
+  ]) });
+  expect(JSON.stringify(sample)).toContain('/fixture/public.txt');
+  expect(JSON.stringify(sample)).not.toContain(directory);
+});
+
 it.runIf(process.platform === 'darwin')('delivers a verified multi-tool answer before a bounded trace reconciliation, then paginates the same card', async () => {
   const diagnostic = vi.spyOn(log, 'localInfo');
   const nativeDocId = 'TestingExistingDoc123456';

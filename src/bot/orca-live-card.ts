@@ -276,7 +276,7 @@ export class OrcaLiveCards {
   private async pollThought(key: string, job: Job, observation: ThoughtObservation) {
     const { signal } = observation.controller;
     const read = () => this.thoughts!.read(observation.accepted, signal, observation.deadline,
-      observation.retainCompleted ? observation.previous : undefined, observation.rich);
+      observation.previous, observation.rich);
     const current = async () => {
       const r = await this.ledger.get(key);
       return r && this.mayObserve(r) && (!observation.rich || this.executionEligible?.(r)) &&
@@ -295,8 +295,7 @@ export class OrcaLiveCards {
       if (sample.kind === 'own') {
         const old = observation.previous;
         if (!this.consistent(old, sample)) break;
-        observation.previous = old && old.head === sample.head && old.ended === sample.ended && isDeepStrictEqual(old.items, sample.items)
-          ? old : sample;
+        observation.previous = sample;
         observation.visible = sample.items;
         observation.retainCompleted = sample.items.some(item => item.state !== 'running') ? true : undefined;
         this.wake(key);

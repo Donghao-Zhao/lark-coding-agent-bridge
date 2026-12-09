@@ -10,8 +10,8 @@ import type { OrcaAccepted } from './checkpoint';
 import { desktopTurnFromHistory, type OrcaDesktopTurn } from './desktop-stop-proof';
 import { isRecord } from './prepared';
 import type { OrcaExecutionExpectation } from './tool-trial';
-import { canReadOrcaThought, expandOrcaTraceItem, ORCA_THOUGHT_HISTORY_LIMIT, ORCA_THOUGHT_HISTORY_PAGES, projectOrcaThoughtHistory,
-  supportsThoughtAcrossGap, type OrcaThoughtSample, type OrcaThoughtSnapshot } from './thought-history';
+import { canReadOrcaThought, ORCA_THOUGHT_HISTORY_LIMIT, ORCA_THOUGHT_HISTORY_PAGES, projectOrcaThoughtHistory,
+  readOrcaTraceItemDetail, supportsThoughtAcrossGap, type OrcaThoughtSample, type OrcaThoughtSnapshot } from './thought-history';
 
 const supportedVersion = '1.4.298';
 const socketDeadlineMs = 4_000;
@@ -266,14 +266,18 @@ async function readCompleteHistory(endpoint: Endpoint, source: Source, accepted:
     items.unshift(...page.items);
     submissions.unshift(...page.submissions);
     if (!page.hasOlder || rich && reconcile) {
-      const sample = projectOrcaThoughtHistory({ ...tail.result, page: {
-        ...tail.page, hasOlder: page.hasOlder, items, submissions,
-      } }, accepted, rich, reconcile, trial);
+      const { result: tailResult, page: tailPage } = tail;
+      const project = (rows: unknown[], prior?: OrcaThoughtSnapshot, expanded?: ReadonlySet<string>) =>
+        projectOrcaThoughtHistory({ ...tailResult, page: {
+          ...tailPage, hasOlder: page.hasOlder, items: rows, submissions,
+        } }, accepted, rich, reconcile, trial, { previous: prior, expanded });
+      const sample = project(items, previous);
       if (page.hasOlder && sample.kind === 'generic') { before = first; continue; }
       if (trial || !reconcile || !rich || sample.kind !== 'own' || !sample.ended) return sample;
       // Source already proved these exact rows. Never fetch a client-supplied
       // ID, or accept a detail from another revision, scope or runtime.
-      for (const [index, row] of sample.items.entries()) {
+      const details = new Map<string, NonNullable<ReturnType<typeof readOrcaTraceItemDetail>>>();
+      for (const row of sample.items) {
         if (deadline - performance.now() <= 80 || budget < 1_024 || signal.aborted) break;
         if (!('tool' in row) || !row.partial) continue;
         const detail = await localRpc(endpoint, 'agentSession.item', signal, { source,
@@ -283,10 +287,15 @@ async function readCompleteHistory(endpoint: Endpoint, source: Source, accepted:
         });
         if (!detail) break;
         budget -= detail.bytes;
-        const expanded = expandOrcaTraceItem(detail.result, sample.turnId, row);
-        if (expanded) sample.items[index] = expanded;
+        const expanded = readOrcaTraceItemDetail(detail.result, sample.turnId, row);
+        if (expanded) details.set(row.itemId, expanded);
       }
-      return sample;
+      if (!details.size) return sample;
+      // A detail may reveal a directory echoed by any neighboring row.
+      // Reproject the entire owned snapshot before handing it to CardKit.
+      const expanded = new Set(details.keys());
+      return project(items.map(row => isRecord(row) && typeof row.itemId === 'string' ? details.get(row.itemId) ?? row : row),
+        sample, expanded);
     }
     before = first;
   }

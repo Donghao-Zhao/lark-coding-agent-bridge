@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import type { OrcaAccepted } from '../../../src/agent/orca/checkpoint';
-import { canReadOrcaThought, expandOrcaTraceItem, followsOrcaProgress, projectOrcaThoughtHistory, supportsThoughtAcrossGap } from '../../../src/agent/orca/thought-history';
+import { canReadOrcaThought, readOrcaTraceItemDetail, followsOrcaProgress, projectOrcaThoughtHistory, supportsThoughtAcrossGap } from '../../../src/agent/orca/thought-history';
 import { canonicalizeJcs } from '../../../src/session/jcs';
 import { thoughtHistory, toolHistory } from '../../helpers/orca-thought-history';
 
@@ -50,9 +50,86 @@ describe('versioned Orca Thought ownership', () => {
     expect(sample.items[0]).toEqual({ itemId: reasoning.itemId, sequence: 17, revision: 4, state: 'completed', durationMs: 2200 });
     const call = sample.items[1]!;
     expect(call).toMatchObject({ category: 'command', tool: 'shell', state: 'running' });
-    expect(expandOrcaTraceItem({ item: { ...reasoning, ...call } }, sample.turnId, call)).toBeUndefined();
+    expect(readOrcaTraceItemDetail({ item: { ...reasoning, ...call } }, sample.turnId, call)).toBeUndefined();
     expect(sample).not.toHaveProperty('summary');
     expect(JSON.stringify(sample)).not.toMatch(/PRIVATE-(?:THOUGHT|.*SUMMARY)/u);
+  });
+
+  const privateDir = '/SYNTHETIC/PRIVATE/BRIDGE-WORKDIR';
+  const publicFile = '/fixture/public.txt';
+
+  function crossToolHistory(a: OrcaAccepted, privateCwd = true) {
+    const base = toolHistory(a, 1, 'running');
+    const shell = base.page.items.at(-1)!;
+    Object.assign(shell, { sequenceIndex: 2 });
+    Object.assign(shell.body, { input: { command: 'printf PUBLIC-COMMAND',
+      ...(privateCwd && { cwd: privateDir }) }, output: { head: 'PUBLIC-SHELL ' + privateDir } });
+    const tool = { ...shell, itemId: 'codex:neighbor-tool', sequenceIndex: 1,
+      body: { kind: 'tool-call', callId: 'neighbor-id', name: 'feishu/fetch_doc', state: 'completed',
+        mcpIdentity: { server: 'feishu', tool: 'fetch_doc' },
+        input: { args: [privateDir, publicFile, 'PUBLIC-TOOL-ARG'] },
+        output: { head: JSON.stringify({ status: 'PUBLIC-TOOL-RESULT ' + privateDir, path: publicFile }) } } };
+    // The emitting tool may be earlier than the row declaring its cwd.
+    const source = { ...base, page: { ...base.page, items: [...base.page.items.slice(0, -1), tool, shell] } };
+    return { source, shell, tool };
+  }
+
+  it('masks a known working directory across all tools in the attributed snapshot', () => {
+    const { source, tool } = crossToolHistory(a);
+    const sample = projectOrcaThoughtHistory(source, a, true);
+    if (sample.kind !== 'own') throw new Error('Fixture must have an owned turn');
+    const item = sample.items.find(row => row.itemId === tool.itemId);
+    expect(item).toMatchObject({ tool: 'feishu/fetch_doc', state: 'completed' });
+    expect(JSON.stringify(sample)).not.toContain(privateDir);
+    expect(JSON.stringify(item)).toContain('PUBLIC-TOOL-ARG');
+    expect(JSON.stringify(item)).toContain(publicFile);
+    expect(JSON.stringify(item)).toContain('PUBLIC-TOOL-RESULT [REDACTED]');
+  });
+
+  it('holds free-form details until an incomplete source can supply the same-revision full item', () => {
+    const { source, shell, tool } = crossToolHistory(a);
+    const full = structuredClone(shell);
+    Object.assign(shell, { shortened: true });
+    Object.assign(shell.body, { input: { command: 'printf PUBLIC-COMMAND' } });
+    const sample = projectOrcaThoughtHistory(source, a, true);
+    if (sample.kind !== 'own') throw new Error('Fixture must have an owned turn');
+    expect(sample.partial).toBe(true);
+    const sibling = sample.items.find(row => row.itemId === tool.itemId)!;
+    const original = sample.items.find(row => row.itemId === shell.itemId)!;
+    expect(sibling).toMatchObject({ tool: 'feishu/fetch_doc', state: 'completed' });
+    expect(sibling).not.toHaveProperty('input');
+    expect(sibling).not.toHaveProperty('output');
+    expect(original).not.toHaveProperty('command');
+    expect(readOrcaTraceItemDetail({ item: { ...full, revision: full.revision + 1 } }, sample.turnId, original)).toBeUndefined();
+    const detail = readOrcaTraceItemDetail({ item: full }, sample.turnId, original);
+    expect(detail).toBe(full);
+    source.page.items[source.page.items.length - 1] = full;
+    const expanded = projectOrcaThoughtHistory(source, a, true, false, undefined,
+      { previous: sample, expanded: new Set([full.itemId]) });
+    if (expanded.kind !== 'own') throw new Error('Fixture must preserve its proof after expansion');
+    const next = expanded.items.find(row => row.itemId === tool.itemId);
+    expect(followsOrcaProgress(sibling, next)).toBe(true);
+    expect(JSON.stringify(next)).toContain('PUBLIC-TOOL-ARG');
+    expect(JSON.stringify(expanded)).not.toContain(privateDir);
+    expect(JSON.stringify(expanded)).toContain('printf PUBLIC-COMMAND');
+  });
+
+  it('carries known directories only within the same request and detects same-revision source edits', () => {
+    const first = crossToolHistory(a);
+    const previous = projectOrcaThoughtHistory(first.source, a, true);
+    if (previous.kind !== 'own') throw new Error('Fixture must have an owned turn');
+    const anotherRead = crossToolHistory(a, false);
+    anotherRead.shell.revision++;
+    const continued = projectOrcaThoughtHistory(anotherRead.source, a, true, false, undefined, { previous });
+    expect(JSON.stringify(continued)).not.toContain(privateDir);
+    expect(JSON.stringify(continued)).toContain('PUBLIC-TOOL-ARG');
+    anotherRead.tool.body.input.args.push('injected later');
+    const altered = projectOrcaThoughtHistory(anotherRead.source, a, true, false, undefined, { previous });
+    if (altered.kind !== 'own') throw new Error('Fixture still has the same turn owner');
+    expect(followsOrcaProgress(previous.items.find(row => row.itemId === first.tool.itemId)!,
+      altered.items.find(row => row.itemId === first.tool.itemId))).toBe(false);
+    const other = crossToolHistory(b, false);
+    expect(JSON.stringify(projectOrcaThoughtHistory(other.source, b, true, false, undefined, { previous }))).toContain(privateDir);
   });
 
   it('accepts the exact queued handoff and rejects a source edit', () => {
