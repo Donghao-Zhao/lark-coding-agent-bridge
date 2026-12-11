@@ -1,5 +1,6 @@
 import pkg from '../../package.json';
 import { startChannel as realStartChannel, type BridgeChannel } from '../bot/channel';
+import type { OrcaAnswerRecoveryResult } from '../bot/orca-recovery-control';
 import type { Controls } from '../commands';
 import type { AppPaths } from '../config/app-paths';
 import { isComplete, type AppConfig } from '../config/schema';
@@ -295,6 +296,14 @@ export class Supervisor {
 
   channelFor(profile: string) {
     return this.managed.get(profile)?.bridge.channel;
+  }
+
+  /** Explicit one-shot recovery for one authorized Orca source message. */
+  recoverOrcaAnswerOnce(profile: string, appId: string, sourceMessageId: string):
+    Promise<OrcaAnswerRecoveryResult> {
+    const bridge = this.managed.get(profile)?.bridge;
+    if (!bridge?.recoverOrcaAnswerOnce) return Promise.resolve('refused');
+    return bridge.recoverOrcaAnswerOnce(appId, sourceMessageId);
   }
 
   list(): ManagedStatus[] {

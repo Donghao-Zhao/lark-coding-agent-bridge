@@ -6,7 +6,7 @@ import { resolveAppPaths } from './app-paths';
 import {
   isAgentKind,
   normalizeProfileConfig,
-  validateOrcaDmOnly,
+  normalizeOrcaAccess,
   type AgentKind,
   type ProfileConfig,
   type RootConfig,
@@ -88,7 +88,7 @@ function serializeRootConfig(root: RootConfig): StoredRootConfig {
 }
 
 function serializeProfileConfig(profile: ProfileConfig): StoredProfileConfig {
-  validateOrcaDmOnly(profile.orca, profile.agentKind, profile.mode);
+  const orcaAccess = normalizeOrcaAccess(profile.orca, profile.agentKind, profile.mode);
   return {
     schemaVersion: profile.schemaVersion,
     agentKind: profile.agentKind,
@@ -99,7 +99,7 @@ function serializeProfileConfig(profile: ProfileConfig): StoredProfileConfig {
     access: profile.access,
     workspaces: profile.workspaces,
     permissions: profile.permissions,
-    ...(profile.orca ? { orca: profile.orca } : {}),
+    ...(profile.orca ? { orca: { ...profile.orca, ...orcaAccess } } : {}),
     ...(profile.codex ? { codex: profile.codex } : {}),
     attachments: profile.attachments,
     comments: {},

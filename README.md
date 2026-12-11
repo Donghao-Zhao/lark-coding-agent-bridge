@@ -4,27 +4,29 @@ Feishu / Lark bots for local Claude Code, Codex CLI, or a dedicated Orca Home. [
 
 ## Install this fork
 
-**GitHub Release.** From the [v0.8.1 release](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/tag/v0.8.1), download [lark-channel-bridge-0.8.1.tgz](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.1/lark-channel-bridge-0.8.1.tgz). In the download directory, run the following with Node.js **≥20.12.0** and npm. The `./` selects the downloaded file. The bare npm package name resolves to the upstream project.
+For a new Orca deployment, follow the [Orca Home quickstart (Chinese)](./docs/orca-quickstart.zh.md) to install a dedicated Bridge, pair a private Feishu account, and verify a reply to the original message.
+
+**Prebuilt package.** Download the [archive](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.2-orca.1/lark-channel-bridge-0.8.2-orca.1.tgz) and [SHA256SUMS](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.2-orca.1/SHA256SUMS) from the [v0.8.2-orca.1 release](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/tag/v0.8.2-orca.1). With Node.js **≥20.12.0** and npm, run these commands in the download directory:
 
 ```sh
-npm install --global ./lark-channel-bridge-0.8.1.tgz
+shasum -a 256 -c SHA256SUMS &&
+npm install --global ./lark-channel-bridge-0.8.2-orca.1.tgz &&
 lark-channel-bridge --version
-lark-channel-bridge --help
 ```
 
-**From source.** Use Git, npm, **pnpm 10.33.0** and Node **20.19.x or later in the 20.x line, or ≥22.12.0** (Vite 8). If pnpm is missing, install it with `npm install --global pnpm@10.33.0`. Clone the release tag, build it and install the resulting local archive.
+**Build from source.** Use Git, npm, **pnpm 10.33.0** and Node **20.19.x or later in the 20.x line, or ≥22.12.0** (Vite 8).
 
 ```sh
-git clone --branch v0.8.1 https://github.com/Donghao-Zhao/lark-coding-agent-bridge.git
+git clone --branch v0.8.2-orca.1 https://github.com/Donghao-Zhao/lark-coding-agent-bridge.git
 cd lark-coding-agent-bridge
 pnpm install --frozen-lockfile
 pnpm build
-npm pack
-npm install --global ./lark-channel-bridge-0.8.1.tgz
+npm pack --ignore-scripts
+npm install --global ./lark-channel-bridge-0.8.2-orca.1.tgz
 lark-channel-bridge --version
 ```
 
-Check the command on your PATH with `command -v lark-channel-bridge` (PowerShell: `Get-Command lark-channel-bridge`). To upgrade, install the desired archive from the [fork’s releases](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases) and restart the service that uses it.
+For an existing background service, check its absolute executable path and state directory before upgrading. See [rollback after using /stop](#rollback-after-using-stop).
 
 ## Choose a backend
 
@@ -33,7 +35,7 @@ Check the command on your PATH with `command -v lark-channel-bridge` (PowerShell
 | Local agent | Install and sign in to [Claude Code](https://docs.anthropic.com/en/docs/claude-code/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli). | Run Orca locally with a dedicated structured Home chat and its CLI on the bridge’s PATH. |
 | Conversation | Each chat, topic or document comment thread keeps its own session. | All admitted messages for the profile go to one fixed Home and share its history, model, workspace and permissions. |
 | Input and replies | DMs, group mentions, attachments and document comments. Supports streaming cards, optional progress messages and interactive commands. | Plain IM text. The bridge verifies the Home’s answer and replies to the original message. In DM-only mode it ignores all groups. |
-| Controls | Batch rapid messages, queue input during a run, switch projects with `/cd` or `/ws` and manage runs from chat. | Manage the Home in Orca. Slash commands, cards, attachments and document comments do not operate the Home. |
+| Controls | Batch rapid messages, queue input during a run, switch projects with `/cd` or `/ws` and manage runs from chat. | Manage the Home in Orca. Use `/stop` to stop bridge delivery for one Feishu question. |
 
 ## Connect an Orca Home
 
@@ -41,7 +43,7 @@ Check the command on your PATH with `command -v lark-channel-bridge` (PowerShell
 2. Choose an existing **local, structured, non-group Home**. Complete one turn in it and reserve it for this bridge. Copy its `orca_session_id:…` address. The bridge uses the local CLI’s `agent send`, `agent wait` and `agent read` and checks the request and reply before delivery. A timeout can leave a turn running in Orca.
 3. In the app console, enable the bot, configure long-connection events for `im.message.receive_v1` and grant the app permission to receive DMs and reply as the bot. Publish the app version and make it available to the intended sender. Use the sender’s `open_id` **for this App ID**, for example `sender.sender_id.open_id` in the app’s received message event. A successful App Secret check only establishes that the app can obtain a tenant token.
 
-Check `lark-channel-bridge profile create --help` for the two access flags. If they are absent, use the manual setup below. For v0.8.1, create a personal profile in a terminal. Replace the three quoted placeholders and add `--tenant lark` for Lark global apps. Enter the App Secret at the hidden prompt. These flags belong to `profile create`. `--allow-user` takes an `ou_` ID and can be repeated. Only `--dm-only` makes the list exclusive.
+Check `lark-channel-bridge profile create --help` for the two access flags. If they are absent, use the manual setup below. To configure a manual DM allowlist, create a personal profile in a terminal. Replace the three quoted placeholders and add `--tenant lark` for Lark global apps. Enter the App Secret at the hidden prompt. These flags belong to `profile create`. `--allow-user` takes an `ou_` ID and can be repeated. Only `--dm-only` makes the list exclusive.
 
 ```sh
 lark-channel-bridge profile create orca --agent orca --orca-session 'orca_session_id:<home-id>' --app-id '<app-id>' --dm-only --allow-user 'ou_<sender-id>'
@@ -60,6 +62,63 @@ Send the bot a short text DM from the listed account. In this mode even the owne
 | `access.allowedUsers` | `["ou_<sender-id>"]` for the designated sender. An empty array denies every DM. |
 
 Preserve the other profiles, credentials and file permissions (0600 on POSIX). Start this profile explicitly after saving. `profile create` creates a new profile. The first profile becomes active, and adding another leaves the existing selection in place.
+
+### Pair one private user
+
+Use a fresh App, a unique profile name and a dedicated local structured Home as described above. Set the scratch root in both terminals. The following example uses Bash or zsh. Replace the App and Home placeholders before running it.
+
+```sh
+profile=orca-owner-test
+app_id='cli_<app-id>'
+orca_home='orca_session_id:<home-id>'
+lark-channel-bridge profile create "$profile" --agent orca --orca-session "$orca_home" --pair-owner --app-id "$app_id"
+lark-channel-bridge run --profile "$profile"
+```
+
+The credential wizard reads the App Secret at a hidden prompt. For QR registration, omit `--app-id` during creation, then use the App ID you chose during registration. For a Lark global App using the credential wizard, also pass `--tenant lark`. The new personal profile starts in DM-only mode with an empty DM allowlist. It can receive a pairing claim while the Home is idle and ordinary messages are denied.
+
+In a second local terminal with the same `PATH`, `LARK_CHANNEL_HOME` and variable values, run:
+
+```sh
+lark-channel-bridge profile pair-owner "$profile" --app-id "$app_id" --orca-session "$orca_home"
+lark-channel-bridge profile pair-owner-status "$profile" --app-id "$app_id" --orca-session "$orca_home"
+lark-channel-bridge profile pair-owner-confirm "$profile" --app-id "$app_id" --orca-session "$orca_home"
+```
+
+Run the first command and send the line it displays as a standalone text DM to the selected App from your own Feishu account. The line starts with `/pair-owner` and contains a five-minute, single-use code. Use a private local terminal and keep the line out of shell arguments, screenshots and other conversations. The bridge silently consumes the event before normal message processing. It accepts the first matching verified private event with a human sender and the original App-scoped `open_id`. The App sends no chat reply. Use the status command to see the claimant's `open_id`, chat ID and message ID. Check those fields against your own claim and type `yes` in the confirmation prompt only when they match. The App owner and admins go through the same checks.
+
+The status values are `ready`, `pending`, `claimed`, `expired`, `cancelled`, `changed` and `bound`. A pending attempt stores a code hash and expiration. The first claim removes the verifier and stores the candidate for local review. Confirmation atomically sets the single-user DM allowlist and replaces the attempt with the bound state. Before confirmation, restart or interruption preserves the committed state and grants no access. If the code expires, the claim is wrong, or the terminal displaying the code is lost, use `profile pair-owner-cancel "$profile" --app-id "$app_id" --orca-session "$orca_home"` and run `pair-owner` again. For a changed or copied App/profile/Home configuration, check the selected tuple before attempting recovery. A bound profile requires its original App, profile, Home and root. To pair a different user, create a new dedicated profile.
+
+The grant takes effect on the next full profile reload. Once status reports `bound`, stop the foreground process with Ctrl-C and repeat `run --profile "$profile"`. For a classic service, use `restart --profile "$profile"`. For a supervisor, stop and start that profile in its local console. Send one ordinary DM from the approved account and check the reply on that original message.
+
+To run this profile in the background, stop the foreground process and run `start --profile "$profile"` with the installed Bridge on PATH and the same root. Use the [service commands](#background-service) with that profile name. Use a distinct service label, App and Home when another bot is running. Keep its installation and state root separate. The local Orca request fence also uses the OS user's home, so an offline synthetic test should use a separate OS-home environment and a synthetic Orca CLI. For teardown, stop and unregister just the test profile, run `npm uninstall --global --prefix "$scratch/npm" --cache "$scratch/npm-cache" lark-channel-bridge`, and remove only the scratch directory created above after checking its path. The original Orca Home and any other services or installation paths are managed separately.
+
+### Separate private access and direct group mentions (development branch)
+
+Builds with `profile mention-groups --help` let a personal Orca profile accept direct mentions from human members of selected groups. Only users in `access.allowedUsers` can submit DMs. Use the repeatable `--mention-group <chat-id>` option at profile creation. For an existing profile, replace the whole group list with:
+
+```sh
+lark-channel-bridge profile mention-groups orca 'oc_<group-chat-id>'
+lark-channel-bridge restart --profile orca
+```
+
+Use the chat ID for this Feishu application. Membership grants access only in the listed group. Other groups, ordinary group messages and mentions of everyone do not trigger Orca. Use `profile mention-groups orca --clear` and restart to revoke group access. An explicit empty `profiles.orca.orca.mentionGroups` list keeps the strict DM policy. Existing profiles without the field retain their previous policy. All admitted conversations use the profile's configured Home. Let requests accepted by an older release finish before switching. A pending receipt without original authorization evidence can keep the Home occupied until reconciled.
+
+### Separate execution records and answers in DMs
+
+With `dmLiveCard` enabled on a personal Orca profile, set `dmSplitAnswer: true` in that profile's `orca` configuration. New questions get a live execution card and a separate formal answer, both replying to the question. The Bridge records each receipt independently. Enabling this option writes a V6 ledger, which requires a Bridge that supports V6. Disable the option to return new questions to the combined card.
+
+### Stop delivery for a question
+
+In a Feishu DM, use Reply on your original question and send plain text `/stop` without an @mention. In a group, use Reply on the original question and send `/stop` with a direct @mention of the bot. The question and command must come from the same human account, app and chat, and from the same topic when present. A reply to a topic's root question is indistinguishable from an ordinary topic post in the available metadata. Use an explicit reply to a question inside the topic. For ordinary groups, ask the group administrator to verify the app can read the chat and both messages if lookup fails.
+
+The bridge cancels local sends that have yet to start and suppresses unclaimed replies. If a reply is in flight, the acknowledgment reports the available receipt evidence. On macOS with Orca Desktop 1.4.298, `/stop` and the execution card's Stop button can also request Desktop Stop for the current native turn when the original Feishu request is verified in that turn. Desktop Stop can interrupt other inputs in the same turn and pause queued work in the session. The bridge reports Orca's acceptance and verified turn cancellation as evidence becomes available. If it cannot verify the active turn, it continues to suppress the Feishu reply. If the original send receipt is lost, the Home can remain held while admission is unknown.
+
+The bridge can reopen earlier ledger snapshots. An older question is eligible only if its row carries the required author and scope evidence.
+
+#### Rollback after using /stop
+
+Keep the upgraded bridge state and the exact Home fence together, even after every stop has settled. Older binaries reject the updated ledger format used for stop commands, guarded non-admission proofs and accepted terminal results without a verified answer. Earlier stop builds may have written stop rows in the old format. Open those rows with the updated bridge before considering rollback. For an isolated rollback, stop the upgraded service, leave its state intact, and run the older binary with a separate `LARK_CHANNEL_HOME` and its own app and Orca Home. Changing `LARK_CHANNEL_HOME` leaves the Home fence under the OS user's `~/.lark-channel/registry/locks/orca-ask`. The updated bridge can later reopen its original root and resume that fence.
 
 ## First run with Claude Code or Codex CLI
 

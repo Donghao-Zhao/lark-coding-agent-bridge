@@ -134,6 +134,26 @@ it.each([
   expect(log).toHaveBeenCalledWith(`仅允许名单内用户私聊（${expected.length} 人），应用 owner 也须在名单内。`);
 });
 
+it('writes the requested group list and an empty DM allowlist on every write during legacy bootstrap', async () => {
+  await mkdir(root, { recursive: true });
+  const config = join(root, 'config.json');
+  await writeFile(config, JSON.stringify({
+    app: { id: account.appId, secret: account.appSecret, tenant: account.tenant },
+    preferences: { access: { allowedUsers: ['ou_legacy'] } },
+  }));
+  const writes = vi.spyOn(atomic, 'writeFileAtomic');
+  await runProfileCreate('office', {
+    ...account, rootDir: root, agent: 'orca', orcaSession: session, mentionGroup: ['oc_engineering'],
+  });
+  const versions = writes.mock.calls.filter(([path]) => path === config).map(([, body]) => body);
+  expect(versions.length).toBeGreaterThan(0);
+  for (const body of versions) {
+    const saved = JSON.parse(body.toString()).profiles.office;
+    expect(saved.orca).toEqual({ session, mentionGroups: ['oc_engineering'] });
+    expect(saved.access.allowedUsers).toEqual([]);
+  }
+});
+
 it('allows an explicit Orca user list without enabling DM-only mode', async () => {
   await runProfileCreate('listed', {
     ...account, rootDir: root, agent: 'orca', orcaSession: session, allowUser: ['ou_listed'],

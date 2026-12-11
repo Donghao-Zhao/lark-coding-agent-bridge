@@ -3,6 +3,7 @@ import { rm } from 'node:fs/promises';
 import { resolveAppPaths } from '../../config/app-paths';
 import { paths } from '../../config/paths';
 import {
+  isRootConfig,
   loadRootConfig,
   agentKindFromString,
   formatRootConfig,
@@ -15,7 +16,8 @@ import {
   withConfigFileLock,
   writeActiveProfile,
 } from '../../config/profile-store';
-import type { RootConfig } from '../../config/profile-schema';
+import { normalizeOrcaConfig, normalizeProfileConfig, type RootConfig } from '../../config/profile-schema';
+import { loadConfig } from '../../config/store';
 import { resolveAppSecret } from '../../config/secret-resolver';
 import { writeFileAtomic } from '../../platform/atomic-write';
 import { acquireProfileRuntimeLock, checkRuntimeLock } from '../../runtime/locks';
@@ -110,6 +112,9 @@ export async function runProfileCreate(
   const configFile = resolveAppPaths({ rootDir }).configFile;
   const { profileConfig } = await withConfigFileLock(configFile, async () => {
     const root = await loadRootConfig(configFile);
+    if (opts.pairOwner && !root && existsSync(configFile)) {
+      throw new Error('Create a new owner-pairing profile in a V2 config or an empty root.');
+    }
     const existing = root?.profiles[name];
     if (existing) {
       const requested = agentKindFromString(opts.agent);
@@ -131,17 +136,52 @@ export async function runProfileCreate(
       orcaSession: opts.orcaSession,
       dmOnly: opts.dmOnly,
       allowUser: opts.allowUser,
+      mentionGroup: opts.mentionGroup,
+      pairOwner: opts.pairOwner,
       workspace: opts.workspace,
       appId: opts.appId,
       appSecret: opts.appSecret,
       tenant: opts.tenant,
       allowBootstrap: true,
+      configLockHeld: true,
     });
   });
   console.log(`已创建 profile: ${name} (${displayAgentKind(profileConfig.agentKind)})`);
   if (profileConfig.orca?.dmOnly) {
     console.log(`仅允许名单内用户私聊（${profileConfig.access.allowedUsers.length} 人），应用 owner 也须在名单内。`);
+  } else if (profileConfig.orca?.mentionGroups !== undefined) {
+    console.log(`私聊名单 ${profileConfig.access.allowedUsers.length} 人，允许成员直接 @ 的群 ${profileConfig.orca.mentionGroups.length} 个。`);
   }
+}
+
+/** Replace group grants in the same write that switches a personal Orca profile to strict DM access. */
+export async function runProfileMentionGroups(
+  name: string,
+  chatIds: string[],
+  opts: ProfileCommandOptions & { clear?: boolean } = {},
+): Promise<void> {
+  if (opts.clear ? chatIds.length > 0 : chatIds.length === 0) {
+    throw new Error('Specify one or more chat IDs, or --clear to revoke all group access.');
+  }
+  const configFile = resolveAppPaths({ rootDir: opts.rootDir ?? paths.rootDir, profile: name }).configFile;
+  await withConfigFileLock(configFile, async () => {
+    const stored = await loadConfig(configFile);
+    if (!isRootConfig(stored) || !Object.hasOwn(stored.profiles, name)) throw new Error(`profile not found: ${name}`);
+    const target = stored.profiles[name]!;
+    const current = normalizeProfileConfig(target);
+    if (current.agentKind !== 'orca' || current.mode !== 'personal' || !current.orca) {
+      throw new Error('mention-groups requires a personal Orca profile.');
+    }
+    if (current.orca.ownerBinding) throw new Error('An owner-pairing profile requires DM-only access.');
+    const { dmOnly: _previous, ...orca } = current.orca;
+    const updated = normalizeOrcaConfig({ ...orca, mentionGroups: chatIds }, current.mode);
+    if (current.orca.mentionGroups !== undefined &&
+        JSON.stringify(current.orca.mentionGroups) === JSON.stringify(updated.mentionGroups)) return;
+    // Preserve the stored representation of sibling profiles and credentials.
+    target.orca = updated;
+    await writeFileAtomic(configFile, `${JSON.stringify(stored, null, 2)}\n`, { mode: 0o600 });
+  });
+  console.log(`已保存 ${name} 的群提及规则。正在运行的实例请重启该 profile 以加载配置。`);
 }
 
 export async function runProfileUse(
@@ -244,6 +284,10 @@ export async function runProfileExport(
   if (!selected) throw new Error(`profile not found: ${name}`);
 
   const profile = cloneJson(selected);
+  const binding = profile.orca?.ownerBinding;
+  if (profile.orca && (binding?.phase === 'pending' || binding?.phase === 'claimed')) {
+    profile.orca.ownerBinding = { profileId: binding.profileId, phase: 'cancelled' };
+  }
   if (opts.includeSecrets) {
     profile.accounts.app.secret = await resolveAppSecret(
       runtimeProfileConfig(root, name),

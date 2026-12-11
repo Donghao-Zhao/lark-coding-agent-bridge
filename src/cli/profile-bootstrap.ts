@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AgentPreflightError } from '../agent/preflight';
@@ -53,24 +54,37 @@ export async function createBootstrapProfileConfig(
 export interface OrcaProfileCreateFlags {
   dmOnly?: boolean;
   allowUser?: readonly string[];
+  mentionGroup?: readonly string[];
+  pairOwner?: boolean;
 }
 
 export function bootstrapOrcaConfig(
   kind: AgentKind | undefined,
   session: unknown,
-  { dmOnly, allowUser }: OrcaProfileCreateFlags = {},
+  { dmOnly, allowUser, mentionGroup, pairOwner }: OrcaProfileCreateFlags = {},
 ): OrcaBootstrapConfig | undefined {
   if (kind !== 'orca') {
     if (session !== undefined) throw new Error('--orca-session requires --agent orca.');
     if (dmOnly) throw new Error('--dm-only requires --agent orca.');
     if (allowUser !== undefined) throw new Error('--allow-user requires --agent orca.');
+    if (mentionGroup !== undefined) throw new Error('--mention-group requires --agent orca.');
+    if (pairOwner) throw new Error('--pair-owner requires --agent orca.');
     return undefined;
   }
-  const orca = normalizeOrcaConfig({ session, dmOnly });
+  if (pairOwner) {
+    if (allowUser !== undefined || mentionGroup !== undefined) {
+      throw new Error('--pair-owner requires an empty DM allowlist and no group grants.');
+    }
+    const orca = normalizeOrcaConfig({ session, dmOnly: true, ownerBinding: { phase: 'ready', profileId: randomUUID() } });
+    return { ...orca, allowedUsers: [] };
+  }
+  const orca = normalizeOrcaConfig({ session, dmOnly, mentionGroups: mentionGroup });
   if (allowUser?.some(id => !/^ou_\S+$/u.test(id))) {
     throw new Error('--allow-user requires a user open ID beginning with ou_.');
   }
-  if (dmOnly || allowUser !== undefined) return { ...orca, allowedUsers: [...new Set(allowUser)] };
+  if (dmOnly || allowUser !== undefined || mentionGroup !== undefined) {
+    return { ...orca, allowedUsers: [...new Set(allowUser)] };
+  }
   return orca;
 }
 

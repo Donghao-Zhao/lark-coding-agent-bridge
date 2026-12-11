@@ -13,6 +13,7 @@ import {
 } from '../cli/profile-bootstrap';
 import { promptPassword } from '../cli/prompt';
 import { setSecret } from '../config/keystore';
+import { assertDedicatedOwnerTarget } from '../config/orca-owner-binding';
 import { resolveAppPaths, type AppPaths } from '../config/app-paths';
 import {
   ActiveBridgeMigrationConflictError,
@@ -54,7 +55,7 @@ import { log } from '../core/logger';
 import { writeFileAtomic } from '../platform/atomic-write';
 import {
   hasLegacyLarkCliSourceOverlay,
-  recoverLegacyLarkCliSourceOverlay,
+  recoverLegacyLarkCliSourceOverlayUnlocked,
 } from '../lark-cli/legacy-source-overlay';
 import { validateAppCredentials } from '../utils/feishu-auth';
 
@@ -68,6 +69,8 @@ export interface ResolveProfileRuntimeOptions extends OrcaProfileCreateFlags {
   appSecret?: string;
   tenant?: string;
   allowBootstrap?: boolean;
+  /** Used by profile create, which also checks name uniqueness under this lock. */
+  configLockHeld?: boolean;
   selectAgent?: (detected: DetectedAgent[]) => AgentKind | undefined | Promise<AgentKind | undefined>;
   handleActiveBridgeMigrationConflict?: (
     err: ActiveBridgeMigrationConflictError,
@@ -103,10 +106,18 @@ export function createRuntimeProfileConfig(
 export async function resolveProfileRuntime(
   opts: ResolveProfileRuntimeOptions,
 ): Promise<ProfileRuntime> {
+  if (opts.configLockHeld) return resolveProfileRuntimeLocked(opts);
+  const configPath = opts.config ?? resolveAppPaths().configFile;
+  return withConfigFileLock(configPath, () => resolveProfileRuntimeLocked(opts));
+}
+
+async function resolveProfileRuntimeLocked(
+  opts: ResolveProfileRuntimeOptions,
+): Promise<ProfileRuntime> {
   const rootDir = opts.config ? dirname(opts.config) : undefined;
   const recoveryConfigFile = opts.config ?? resolveAppPaths({ rootDir }).configFile;
   if (await hasLegacyLarkCliSourceOverlay(recoveryConfigFile)) {
-    await recoverLegacyLarkCliSourceOverlay(recoveryConfigFile);
+    await recoverLegacyLarkCliSourceOverlayUnlocked(recoveryConfigFile);
   }
   const requestedAgent = agentKindFromString(opts.agent);
   const explicitProfile = opts.profile;
@@ -259,6 +270,7 @@ async function bootstrapProfileIntoExistingRoot(args: {
   const workspace = opts.workspace;
   const orca = bootstrapOrcaConfig(bootstrapAgent, opts.orcaSession, opts);
   const fresh = await resolveBootstrapAppConfig(opts);
+  if (orca?.ownerBinding) assertDedicatedOwnerTarget(rootConfig, profile, fresh.accounts.app.id, orca.session);
   const encrypted = await encryptedConfigForProfile(fresh, appPaths);
   const profileConfig = await createBootstrapProfileConfig({
     agentKind: bootstrapAgent,

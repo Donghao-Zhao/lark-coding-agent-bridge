@@ -597,3 +597,22 @@ describe('profile schema', () => {
     });
   });
 });
+
+describe('personal Orca mention groups', () => {
+  const base = { schemaVersion: 2, agentKind: 'orca', accounts: { app } };
+  const session = 'orca_session_id:offline_private_fixture';
+  it.each([null, 'oc_chat', [false], ['ou_user'], ['oc_'], ['oc_other room'], [' oc_other'], ['oc_a/b']].map(value => ({ value })))(
+    'rejects malformed mentionGroups $value', ({ value: mentionGroups }) => {
+      expect(() => normalizeProfileConfig({ ...base, orca: { session, mentionGroups } })).toThrow(/mentionGroups/);
+    });
+
+  it('rejects both empty and populated lists on incompatible profiles', () => {
+    for (const mentionGroups of [[], ['oc_a']]) {
+      const orca = { session, mentionGroups };
+      for (const other of [{ agentKind: 'claude' }, { agentKind: 'codex', codex: { binaryPath: 'test' } }, { mode: 'team' }]) {
+        expect(() => normalizeProfileConfig({ ...base, ...other, orca })).toThrow(/mentionGroups/);
+      }
+      expect(() => normalizeProfileConfig({ ...base, orca: { ...orca, dmOnly: true } })).toThrow(/mentionGroups/);
+    }
+  });
+});
