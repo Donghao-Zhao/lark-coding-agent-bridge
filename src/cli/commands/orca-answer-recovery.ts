@@ -31,7 +31,7 @@ export async function runOrcaAnswerRecovery(options: OrcaAnswerRecoveryOptions):
   if (config.agentKind !== 'orca' || config.accounts.app.id !== appId || !config.orca?.session) {
     throw new Error('profile, app ID and Orca Home do not match');
   }
-  const ownerBinding = (config.orca as typeof config.orca & { ownerBinding?: { phase?: string; profileId?: string } }).ownerBinding;
+  const ownerBinding = config.orca.ownerBinding;
   if (ownerBinding && (ownerBinding.phase !== 'bound' || !ownerBinding.profileId)) {
     throw new Error('Orca owner binding is not complete');
   }

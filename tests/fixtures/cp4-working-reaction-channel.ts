@@ -162,7 +162,7 @@ export class FeishuService {
   }
 }
 
-export function offlineChannel(opts: LarkChannelOptions, service: FeishuService) {
+export function offlineChannel(opts: LarkChannelOptions, service: FeishuService, pairing = false) {
   const messages = new Map<string, MessageLookup>();
   const deny = (url?: string): never => {
     service.log({ op: 'unexpected-http', reason: url });
@@ -179,9 +179,10 @@ export function offlineChannel(opts: LarkChannelOptions, service: FeishuService)
     },
     get: deny, put: deny, delete: deny, head: deny, options: deny, patch: deny,
   };
-  const sdk = new LarkChannel({ ...opts, transport: 'webhook', httpInstance: http as LarkChannelOptions['httpInstance'] });
+  const sdk = new LarkChannel({ ...opts, transport: 'webhook', httpInstance: http as LarkChannelOptions['httpInstance'],
+    ...(pairing ? { webhook: { encryptKey: 'synthetic-signature-fixture' } } : {}) });
   const { dispatcher } = sdk as unknown as {
-    dispatcher: { invoke(envelope: unknown, opts: { needCheck: false }): Promise<unknown> };
+    dispatcher: { invoke(envelope: unknown, opts: { needCheck: boolean }): Promise<unknown> };
   };
   const deliveries = new Map<string, Array<Promise<void>>>();
   function delivered(id: string, done: Promise<void>) {
@@ -250,12 +251,15 @@ export function offlineChannel(opts: LarkChannelOptions, service: FeishuService)
       },
     } } },
   };
+  async function invokeRaw(raw: RawMessageEvent, eventAppId = appId, needCheck = false) {
+    const header = { event_type: 'im.message.receive_v1', event_id: 'ev_' + randomUUID(), app_id: eventAppId };
+    await dispatcher.invoke({ schema: '2.0', header, event: raw, ...(needCheck ? { headers: {} } : {}) }, { needCheck });
+  }
   async function inject(raw: RawMessageEvent, eventAppId = appId) {
     const id = raw.message.message_id, index = deliveries.get(id)?.length ?? 0;
     const { message_id, chat_id, parent_id, thread_id } = raw.message;
     messages.set(id, { message_id, chat_id, parent_id, thread_id });
-    const header = { event_type: 'im.message.receive_v1', event_id: 'ev_' + randomUUID(), app_id: eventAppId };
-    await dispatcher.invoke({ schema: '2.0', header, event: raw }, { needCheck: false });
+    await invokeRaw(raw, eventAppId);
     await vi.waitFor(() => expect(deliveries.get(id)?.[index], 'SDK delivery of ' + id).toBeDefined());
     await deliveries.get(id)![index];
   }
@@ -278,5 +282,15 @@ export function offlineChannel(opts: LarkChannelOptions, service: FeishuService)
     });
     return client.handleEventData({ headers: [{ key: 'type', value: 'event' }] }) as Promise<void>;
   }
-  return { channel, inject, injectCard, injectCardViaWs, setMessageTransform: (transform: typeof transformMessage) => { transformMessage = transform; } };
+  // Retain the real SDK event dispatch methods with synthetic REST and socket I/O.
+  const pairingChannel = new Proxy(sdk, {
+    get(target, key) {
+      if (Object.hasOwn(channel, key)) return Reflect.get(channel, key);
+      return Reflect.get(target, key, target);
+    },
+  });
+  return {
+    channel, pairingChannel, inject, invokeRaw, injectCard, injectCardViaWs,
+    setMessageTransform: (transform: typeof transformMessage) => { transformMessage = transform; },
+  };
 }

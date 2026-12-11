@@ -112,6 +112,9 @@ export async function runProfileCreate(
   const configFile = resolveAppPaths({ rootDir }).configFile;
   const { profileConfig } = await withConfigFileLock(configFile, async () => {
     const root = await loadRootConfig(configFile);
+    if (opts.pairOwner && !root && existsSync(configFile)) {
+      throw new Error('Create a new owner-pairing profile in a V2 config or an empty root.');
+    }
     const existing = root?.profiles[name];
     if (existing) {
       const requested = agentKindFromString(opts.agent);
@@ -134,11 +137,13 @@ export async function runProfileCreate(
       dmOnly: opts.dmOnly,
       allowUser: opts.allowUser,
       mentionGroup: opts.mentionGroup,
+      pairOwner: opts.pairOwner,
       workspace: opts.workspace,
       appId: opts.appId,
       appSecret: opts.appSecret,
       tenant: opts.tenant,
       allowBootstrap: true,
+      configLockHeld: true,
     });
   });
   console.log(`已创建 profile: ${name} (${displayAgentKind(profileConfig.agentKind)})`);
@@ -167,6 +172,7 @@ export async function runProfileMentionGroups(
     if (current.agentKind !== 'orca' || current.mode !== 'personal' || !current.orca) {
       throw new Error('mention-groups requires a personal Orca profile.');
     }
+    if (current.orca.ownerBinding) throw new Error('An owner-pairing profile requires DM-only access.');
     const { dmOnly: _previous, ...orca } = current.orca;
     const updated = normalizeOrcaConfig({ ...orca, mentionGroups: chatIds }, current.mode);
     if (current.orca.mentionGroups !== undefined &&
@@ -278,6 +284,10 @@ export async function runProfileExport(
   if (!selected) throw new Error(`profile not found: ${name}`);
 
   const profile = cloneJson(selected);
+  const binding = profile.orca?.ownerBinding;
+  if (profile.orca && (binding?.phase === 'pending' || binding?.phase === 'claimed')) {
+    profile.orca.ownerBinding = { profileId: binding.profileId, phase: 'cancelled' };
+  }
   if (opts.includeSecrets) {
     profile.accounts.app.secret = await resolveAppSecret(
       runtimeProfileConfig(root, name),

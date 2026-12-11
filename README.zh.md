@@ -4,27 +4,29 @@
 
 ## 安装此分支
 
-**通过 GitHub Release 安装。** 从 [v0.8.1 发布页面](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/tag/v0.8.1)下载 [lark-channel-bridge-0.8.1.tgz](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.1/lark-channel-bridge-0.8.1.tgz)。预构建包需要 Node.js **≥20.12.0** 和 npm。在下载目录执行下面的命令。`./` 指向刚下载的本地文件，直接给 npm 同名包名会安装上游项目。
+如果你是第一次把飞书接到 Orca，直接按[中文版部署教程](./docs/orca-quickstart.zh.md)操作。它会帮你单独安装 Bridge、绑定自己的飞书账号，再用一条私聊确认消息来回都通了。
+
+**下载预构建包。** 从 [v0.8.2-orca.1 发布页](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/tag/v0.8.2-orca.1)下载 [安装包](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.2-orca.1/lark-channel-bridge-0.8.2-orca.1.tgz)和 [SHA256SUMS](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases/download/v0.8.2-orca.1/SHA256SUMS)。需要 Node.js **≥20.12.0** 和 npm。在下载目录执行：
 
 ```sh
-npm install --global ./lark-channel-bridge-0.8.1.tgz
+shasum -a 256 -c SHA256SUMS &&
+npm install --global ./lark-channel-bridge-0.8.2-orca.1.tgz &&
 lark-channel-bridge --version
-lark-channel-bridge --help
 ```
 
-**从源码安装。** 需要 Git、npm、**pnpm 10.33.0**，以及 **20.19.0 起的 Node 20.x 或 ≥22.12.0**（Vite 8 要求）。缺少 pnpm 时可执行 `npm install --global pnpm@10.33.0`。以下命令检出 0.8.1 发布标签，构建并安装生成的本地压缩包。
+**从源码安装。** 需要 Git、npm、**pnpm 10.33.0**，以及 **20.19.0 起的 Node 20.x 或 ≥22.12.0**（Vite 8 要求）。
 
 ```sh
-git clone --branch v0.8.1 https://github.com/Donghao-Zhao/lark-coding-agent-bridge.git
+git clone --branch v0.8.2-orca.1 https://github.com/Donghao-Zhao/lark-coding-agent-bridge.git
 cd lark-coding-agent-bridge
 pnpm install --frozen-lockfile
 pnpm build
-npm pack
-npm install --global ./lark-channel-bridge-0.8.1.tgz
+npm pack --ignore-scripts
+npm install --global ./lark-channel-bridge-0.8.2-orca.1.tgz
 lark-channel-bridge --version
 ```
 
-用 `command -v lark-channel-bridge` 查看 PATH 中的命令路径（PowerShell 用 `Get-Command lark-channel-bridge`）。升级时从[此分支的 Releases](https://github.com/Donghao-Zhao/lark-coding-agent-bridge/releases)下载并安装目标版本的压缩包，再重启使用它的服务。
+已有后台服务时，先核对服务使用的绝对安装路径和配置目录。升级和回退的边界见[使用 /stop 后的回退](#使用-stop-后的回退)。
 
 ## 选择后端
 
@@ -37,13 +39,13 @@ lark-channel-bridge --version
 
 ## 连接 Orca Home
 
-使用公开预发布版绑定本人飞书私聊，见 [Orca Home 中文快速开始](./docs/orca-quickstart.zh.md)。
+新建个人私聊入口，按[一次性绑定飞书账号](#一次性绑定飞书账号)操作。下面的手工名单适用于已持有该 App 下用户 ID 的配置。
 
 1. 自选一个 profile 名称（下文用 `orca`）并为它准备独立的飞书 / Lark 机器人 App ID。多个 profile 可以共用一个 `LARK_CHANNEL_HOME`，同时运行的每个 bot 应使用不同的 App ID。
 2. 在本机选择已有的**结构化、非群组 Home**。先在其中完成一轮对话，再将它专用于此 bridge。复制它的 `orca_session_id:…` 地址。bridge 调用本地 CLI 的 `agent send`、`agent wait`、`agent read`，核对请求和答案后才回传。等待超时后，原任务可能仍在 Orca 中运行。
 3. 在应用后台启用机器人，配置长连接并订阅 `im.message.receive_v1`，给应用开通接收机器人私聊和以机器人身份回复的权限。发布应用版本，并把目标用户纳入可用范围。获取该用户**在此 App ID 下**的 `open_id`，例如该应用收到的消息事件中的 `sender.sender_id.open_id`。App Secret 校验成功只说明应用能获取租户令牌。
 
-先用 `lark-channel-bridge profile create --help` 查看是否包含下面两个访问控制参数。若缺少，请使用下方的手工配置步骤。0.8.1 中可用以下命令在终端创建个人 profile。把引号中的占位值换成 Home 地址、App ID 和发送者的 `open_id`，按隐藏输入提示填写 App Secret。Lark 国际版应用需加 `--tenant lark`。这两个参数属于 `profile create`。`--allow-user` 接受 `ou_` 开头的 ID，可以重复填写。仅加 `--allow-user` 时仍使用常规访问规则，同时开启 `--dm-only` 才会严格限定名单。
+先用 `lark-channel-bridge profile create --help` 查看是否包含下面两个访问控制参数。若缺少，请使用下方的手工配置步骤。可以用以下命令在终端创建个人 profile。把引号中的占位值换成 Home 地址、App ID 和发送者的 `open_id`，按隐藏输入提示填写 App Secret。Lark 国际版应用需加 `--tenant lark`。这两个参数属于 `profile create`。`--allow-user` 接受 `ou_` 开头的 ID，可以重复填写。仅加 `--allow-user` 时仍使用常规访问规则，同时开启 `--dm-only` 才会严格限定名单。
 
 ```sh
 lark-channel-bridge profile create orca --agent orca --orca-session 'orca_session_id:<home-id>' --app-id '<app-id>' --dm-only --allow-user 'ou_<sender-id>'
@@ -62,6 +64,36 @@ lark-channel-bridge run --profile orca
 | `access.allowedUsers` | `["ou_<sender-id>"]`，填目标发送者的 ID。空数组会拒绝全部私聊。 |
 
 保留其他 profile、凭据及原有文件权限（POSIX 下为 0600）。保存后显式启动该 profile。`profile create` 用于新建，第一个 profile 自动成为活动项，再添加其他 profile 会保留原有选择。
+
+### 一次性绑定飞书账号
+
+按上文准备专用飞书 App、新的 profile 名称和本机结构化 Home。两个终端使用相同的 Bridge 程序路径和独立的 `LARK_CHANNEL_HOME`。以下命令适用于 Bash 或 zsh，先替换 App ID 和 Home 地址。
+
+```sh
+profile=orca-owner-test
+app_id='cli_<app-id>'
+orca_home='orca_session_id:<home-id>'
+lark-channel-bridge profile create "$profile" --agent orca --orca-session "$orca_home" --pair-owner --app-id "$app_id"
+lark-channel-bridge run --profile "$profile"
+```
+
+按隐藏输入提示填写 App Secret。扫码注册时，创建命令省略 `--app-id`，后续填写扫码时选择的 App ID。已有 Lark 国际版 App 的凭据向导需加 `--tenant lark`。新建的个人 profile 使用仅私聊模式和空白名单，绑定前普通消息不会触发 Home。
+
+在第二个本机终端依次使用以下命令，沿用相同的变量值：
+
+```sh
+lark-channel-bridge profile pair-owner "$profile" --app-id "$app_id" --orca-session "$orca_home"
+lark-channel-bridge profile pair-owner-status "$profile" --app-id "$app_id" --orca-session "$orca_home"
+lark-channel-bridge profile pair-owner-confirm "$profile" --app-id "$app_id" --orca-session "$orca_home"
+```
+
+发码命令在本机交互终端显示以 `/pair-owner` 开头的一行，含五分钟有效的一次性码。用自己的飞书账号向选定 App 私聊发送整行纯文本。避免传入 CLI 参数、截图或其他会话。桥接在普通消息处理前静默消费配对行，只接受 SDK 验证的该 App 首条有效真人私聊，并使用事件原始的 App 内 `open_id`。机器人不会回复。通过状态命令读取候选的 `open_id`、聊天 ID 和消息 ID，核对为自己的认领后，再在本机确认提示输入 `yes`。应用 owner 和管理员同样需经过这些检查。
+
+状态包括 `ready` 待开始、`pending` 待认领、`claimed` 待确认、`expired` 已过期、`cancelled` 已取消、`changed` 作用域有变、`bound` 已绑定。待认领时配置只保存码的哈希和到期时间。首次认领后移除哈希并保存候选供本机复核。确认在同一次原子写入内提交单人 DM 白名单和已绑定状态。重启或中断后以已提交状态为准，确认前始终没有新的权限。遇到选错候选、码过期或发码终端丢失时，执行 `profile pair-owner-cancel "$profile" --app-id "$app_id" --orca-session "$orca_home"`，再重新发码。绑定完成后以原 App、profile、Home 和状态根为准。给另一名用户绑定时新建专用 profile。
+
+授权在下一次完整重载该 profile 时生效。看到 `bound` 后，按 Ctrl-C 停止前台实例，再用 `run --profile "$profile"` 启动。已注册的单 profile 服务用 `restart --profile "$profile"`。Supervisor 管理的实例在本机控制台停止再启动该 profile。随后用自己的账号发普通私聊，检查原消息下的回复。
+
+若需常驻，先停止前台实例，用同一 Bridge 程序和配置目录运行 `start --profile "$profile"`。和已有服务一起运行时，给这套 Bridge 使用独立的安装路径、配置目录、服务标签、App 和 Home。
 
 ### 分开授权私聊和指定群提及（开发分支）
 

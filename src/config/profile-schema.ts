@@ -1,4 +1,5 @@
 import { validateOrcaSession } from '../agent/orca/send';
+import { normalizeOrcaOwnerBinding, type OrcaOwnerBinding } from './orca-owner-binding-schema';
 import type {
   AppCredentials,
   AppPreferences,
@@ -35,6 +36,8 @@ export interface OrcaConfig {
   dmLiveThought?: boolean;
   /** Deliver the formal reply as a separate source reply after the live card. */
   dmSplitAnswer?: boolean;
+  /** Local, single-owner pairing state for profiles created with --pair-owner. */
+  ownerBinding?: OrcaOwnerBinding;
 }
 
 /** Creation input only. The explicit list becomes access.allowedUsers in the saved profile. */
@@ -43,7 +46,7 @@ export interface OrcaBootstrapConfig extends OrcaConfig {
 }
 
 export function normalizeOrcaAccess(input: unknown, agentKind: AgentKind, mode: unknown): Pick<OrcaConfig, 'dmOnly' | 'mentionGroups'> {
-  const { dmOnly, mentionGroups } = (input ?? {}) as Partial<OrcaConfig>;
+  const { dmOnly, mentionGroups, ownerBinding } = (input ?? {}) as Partial<OrcaConfig>;
   const personal = agentKind === 'orca' && (mode === undefined || mode === 'personal');
   if (dmOnly !== undefined && typeof dmOnly !== 'boolean') throw new Error('orca.dmOnly must be a boolean.');
   if (mentionGroups !== undefined) {
@@ -54,6 +57,9 @@ export function normalizeOrcaAccess(input: unknown, agentKind: AgentKind, mode: 
     }
   }
   if (dmOnly && !personal) throw new Error('orca.dmOnly requires a personal Orca profile.');
+  if (ownerBinding !== undefined && (!personal || dmOnly !== true || mentionGroups !== undefined)) {
+    throw new Error('Orca owner binding requires a personal, DM-only profile.');
+  }
   return {
     ...(dmOnly === undefined ? {} : { dmOnly }),
     ...(mentionGroups === undefined ? {} : { mentionGroups: [...new Set(mentionGroups)] }),
@@ -95,6 +101,7 @@ export function normalizeOrcaConfig(input: unknown, mode?: unknown): OrcaConfig 
     ...(raw.dmLiveThought === undefined ? {} : { dmLiveThought: raw.dmLiveThought }),
     ...(raw.dmSplitAnswer === undefined ? {} : { dmSplitAnswer: raw.dmSplitAnswer }),
     ...access,
+    ...(raw.ownerBinding === undefined ? {} : { ownerBinding: normalizeOrcaOwnerBinding(raw.ownerBinding) }),
   };
 }
 export type SandboxMode = CodexSandboxMode;
