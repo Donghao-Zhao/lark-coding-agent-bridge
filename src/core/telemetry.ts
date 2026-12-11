@@ -25,7 +25,7 @@ export interface TelemetryEvent {
 
 /** Sink an external package provides to receive bridge telemetry. */
 export interface TelemetryAdapter {
-  /** Called for every `log.*` call (info / warn / error). */
+  /** Called for standard info, warning and error logs. */
   emit(event: TelemetryEvent): void;
   /** Capture an error/exception with its stack. */
   recordError(err: unknown, ctx?: Record<string, unknown>): void;

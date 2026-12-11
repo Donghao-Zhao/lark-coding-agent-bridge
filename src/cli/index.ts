@@ -2,6 +2,7 @@ import { Command } from 'commander';
 import pkg from '../../package.json';
 import { askOrcaText } from '../agent/orca/ask';
 import { sendOrcaText } from '../agent/orca/send';
+import { runOrcaAnswerRecovery } from './commands/orca-answer-recovery';
 import { formatAgentPreflightDiagnostic, getAgentPreflightDiagnostic } from '../agent/preflight';
 import { runMigrate } from './commands/migrate';
 import { runKillCli, runPs } from './commands/ps';
@@ -15,6 +16,7 @@ import {
   runProfileCreate,
   runProfileExport,
   runProfileList,
+  runProfileMentionGroups,
   runProfileRemove,
   runProfileUse,
 } from './commands/profile';
@@ -65,6 +67,27 @@ program
   .action(async (opts: { session: string; text: string; timeoutMs?: string }) => {
     console.log(JSON.stringify(await askOrcaText(opts.session, opts.text,
       opts.timeoutMs === undefined ? undefined : Number(opts.timeoutMs))));
+  });
+
+program
+  .command('orca-recover-answer')
+  .description('Ask the running bridge service to recover one exact Orca source message')
+  .requiredOption('--profile <name>', 'running Orca profile name')
+  .requiredOption('--app-id <id>', 'exact Feishu/Lark app ID for the ledger row')
+  .requiredOption('--source-message-id <id>', 'exact original Feishu/Lark message ID')
+  .option('--root-dir <path>', 'LARK_CHANNEL_HOME root used by the running service')
+  .option('--timeout-ms <milliseconds>', 'wait for the live service result (default 180000)')
+  .allowExcessArguments(false)
+  .addHelpText('after', [
+    '',
+    'This command only queues a single exact recovery request to a running matching profile.',
+    'The service resumes the accepted Orca request; it never submits a new request.',
+    'If the result is deferred, inspect the exact ledger row and Home lease before retrying.',
+  ].join('\n'))
+  .action(async (opts: { profile: string; appId: string; sourceMessageId: string; rootDir?: string; timeoutMs?: string }) => {
+    await runOrcaAnswerRecovery({ profile: opts.profile, appId: opts.appId, sourceMessageId: opts.sourceMessageId,
+      ...(opts.rootDir === undefined ? {} : { rootDir: opts.rootDir }),
+      ...(opts.timeoutMs === undefined ? {} : { timeoutMs: Number(opts.timeoutMs) }) });
   });
 
 program
@@ -123,13 +146,21 @@ profile
   .option('--agent <kind>', 'agent kind (claude, codex or orca)')
   .option('--orca-session <address>', 'fixed local Orca chat address for a new Orca profile')
   .option('--dm-only', 'admit only DMs from --allow-user entries, denying everyone if empty (Orca only)')
-  .option('--allow-user <open-id>', 'add a user open ID (Orca only, repeatable). Use --dm-only for exclusive DM access',
+  .option('--allow-user <open-id>', 'add a DM sender (Orca only, repeatable). Use --dm-only or --mention-group for strict DM access',
     (id: string, users: string[] = []) => [...users, id])
+  .option('--mention-group <chat-id>', 'allow direct mentions by members of this chat; DMs use only --allow-user (Orca only, repeatable)',
+    (id: string, groups: string[] = []) => [...groups, id])
   .option('--workspace <path>', 'initial working directory for this profile')
   .option('--app-id <id>', 'use an existing Lark/Feishu app instead of QR app creation')
   .option('--app-secret <secret>', 'App Secret for --app-id; prefer interactive input on shared machines')
   .option('--tenant <tenant>', 'tenant for --app-id (feishu or lark; default feishu)')
   .action(runProfileCreate);
+
+profile
+  .command('mention-groups <name> [chat-ids...]')
+  .description('Replace the personal Orca profile’s direct-mention groups, keeping its explicit DM allowlist')
+  .option('--clear', 'revoke all group access and keep strict DM access')
+  .action(runProfileMentionGroups);
 
 profile
   .command('use <name>')

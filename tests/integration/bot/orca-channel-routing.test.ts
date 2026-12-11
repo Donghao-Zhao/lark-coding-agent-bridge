@@ -75,6 +75,7 @@ function answerQuestions(agent: FakeAgentAdapter) {
     return Object.assign(run, { events: (async function* (): AsyncGenerator<AgentEvent> {
       const prepared = syntheticOrcaPreparation(cp.dispatchToken, 'orca_session_id:synthetictarget', opts.prompt);
       await cp.beforeSend(prepared);
+      await cp.claimSend?.(prepared.nonce);
       const accepted = { ...prepared, requestId: randomUUID(), orcaSessionId: 'synthetictarget', delivery: 'admitted_submitted' as const };
       await cp.onAccepted(accepted);
       await cp.onVerified({ text: 'synthetic answer', requestId: accepted.requestId, orcaSessionId: accepted.orcaSessionId });

@@ -33,7 +33,7 @@ Check the command on your PATH with `command -v lark-channel-bridge` (PowerShell
 | Local agent | Install and sign in to [Claude Code](https://docs.anthropic.com/en/docs/claude-code/quickstart) or [Codex CLI](https://developers.openai.com/codex/cli). | Run Orca locally with a dedicated structured Home chat and its CLI on the bridge’s PATH. |
 | Conversation | Each chat, topic or document comment thread keeps its own session. | All admitted messages for the profile go to one fixed Home and share its history, model, workspace and permissions. |
 | Input and replies | DMs, group mentions, attachments and document comments. Supports streaming cards, optional progress messages and interactive commands. | Plain IM text. The bridge verifies the Home’s answer and replies to the original message. In DM-only mode it ignores all groups. |
-| Controls | Batch rapid messages, queue input during a run, switch projects with `/cd` or `/ws` and manage runs from chat. | Manage the Home in Orca. Slash commands, cards, attachments and document comments do not operate the Home. |
+| Controls | Batch rapid messages, queue input during a run, switch projects with `/cd` or `/ws` and manage runs from chat. | Manage the Home in Orca. Use `/stop` to stop bridge delivery for one Feishu question. |
 
 ## Connect an Orca Home
 
@@ -60,6 +60,33 @@ Send the bot a short text DM from the listed account. In this mode even the owne
 | `access.allowedUsers` | `["ou_<sender-id>"]` for the designated sender. An empty array denies every DM. |
 
 Preserve the other profiles, credentials and file permissions (0600 on POSIX). Start this profile explicitly after saving. `profile create` creates a new profile. The first profile becomes active, and adding another leaves the existing selection in place.
+
+### Separate private access and direct group mentions (development branch)
+
+Builds with `profile mention-groups --help` let a personal Orca profile accept direct mentions from human members of selected groups. Only users in `access.allowedUsers` can submit DMs. Use the repeatable `--mention-group <chat-id>` option at profile creation. For an existing profile, replace the whole group list with:
+
+```sh
+lark-channel-bridge profile mention-groups orca 'oc_<group-chat-id>'
+lark-channel-bridge restart --profile orca
+```
+
+Use the chat ID for this Feishu application. Membership grants access only in the listed group. Other groups, ordinary group messages and mentions of everyone do not trigger Orca. Use `profile mention-groups orca --clear` and restart to revoke group access. An explicit empty `profiles.orca.orca.mentionGroups` list keeps the strict DM policy. Existing profiles without the field retain their previous policy. All admitted conversations use the profile's configured Home. Let requests accepted by an older release finish before switching. A pending receipt without original authorization evidence can keep the Home occupied until reconciled.
+
+### Separate execution records and answers in DMs
+
+With `dmLiveCard` enabled on a personal Orca profile, set `dmSplitAnswer: true` in that profile's `orca` configuration. New questions get a live execution card and a separate formal answer, both replying to the question. The Bridge records each receipt independently. Enabling this option writes a V6 ledger, which requires a Bridge that supports V6. Disable the option to return new questions to the combined card.
+
+### Stop delivery for a question
+
+In a Feishu DM, use Reply on your original question and send plain text `/stop` without an @mention. In a group, use Reply on the original question and send `/stop` with a direct @mention of the bot. The question and command must come from the same human account, app and chat, and from the same topic when present. A reply to a topic's root question is indistinguishable from an ordinary topic post in the available metadata. Use an explicit reply to a question inside the topic. For ordinary groups, ask the group administrator to verify the app can read the chat and both messages if lookup fails.
+
+The bridge cancels local sends that have yet to start and suppresses unclaimed replies. If a reply is in flight, the acknowledgment reports the available receipt evidence. On macOS with Orca Desktop 1.4.298, `/stop` and the execution card's Stop button can also request Desktop Stop for the current native turn when the original Feishu request is verified in that turn. Desktop Stop can interrupt other inputs in the same turn and pause queued work in the session. The bridge reports Orca's acceptance and verified turn cancellation as evidence becomes available. If it cannot verify the active turn, it continues to suppress the Feishu reply. If the original send receipt is lost, the Home can remain held while admission is unknown.
+
+The bridge can reopen earlier ledger snapshots. An older question is eligible only if its row carries the required author and scope evidence.
+
+#### Rollback after using /stop
+
+Keep the upgraded bridge state and the exact Home fence together, even after every stop has settled. Older binaries reject the updated ledger format used for stop commands, guarded non-admission proofs and accepted terminal results without a verified answer. Earlier stop builds may have written stop rows in the old format. Open those rows with the updated bridge before considering rollback. For an isolated rollback, stop the upgraded service, leave its state intact, and run the older binary with a separate `LARK_CHANNEL_HOME` and its own app and Orca Home. Changing `LARK_CHANNEL_HOME` leaves the Home fence under the OS user's `~/.lark-channel/registry/locks/orca-ask`. The updated bridge can later reopen its original root and resume that fence.
 
 ## First run with Claude Code or Codex CLI
 

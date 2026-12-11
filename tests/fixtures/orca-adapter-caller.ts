@@ -6,7 +6,7 @@ import { writeFileAtomic } from '../../src/platform/atomic-write';
 import { createDefaultProfileConfig } from '../../src/config/profile-schema';
 import { createRuntimeAgent } from '../../src/runtime/agent-runtime';
 import { releaseVerifiedOrcaHome } from '../../src/agent/orca/checkpoint';
-import type { OrcaAccepted, OrcaPrepared, OrcaRunCheckpoint, OrcaVerified } from '../../src/agent/orca/checkpoint';
+import type { OrcaAccepted, OrcaPrepared, OrcaRunCheckpoint, OrcaTerminal, OrcaVerified } from '../../src/agent/orca/checkpoint';
 
 const [mode, phase, target] = process.argv.slice(2);
 if (mode === 'cleanup') {
@@ -32,13 +32,13 @@ if (mode === 'cleanup') {
   process.exit(0);
 }
 const config = createDefaultProfileConfig({ agentKind: 'orca',
-  orca: { session: target!, timeoutMs: phase === 'deadline' ? 800 : 15_000 },
+  orca: { session: target!, timeoutMs: phase === 'deadline' ? 800 : phase === 'read-deadline' ? 1800 : 15_000 },
   accounts: { app: { id: 'fixture-app', secret: 'synthetic', tenant: 'feishu' } } });
 const agent = createRuntimeAgent(config, { profileDir: process.env.LARK_CHANNEL_HOME! });
 if (agent.id !== 'orca') throw new Error('wrong adapter');
 const dispatchToken = 'fixture-inbound-A';
 const prompt = '--id=another-home\nsynthetic question';
-async function checkpoint(name: string, data: OrcaPrepared | OrcaAccepted | OrcaVerified) {
+async function checkpoint(name: string, data: OrcaPrepared | OrcaAccepted | OrcaVerified | OrcaTerminal) {
   if (phase === name + '-before-crash') process.exit(44);
   if (phase === name + '-fail') throw new Error('private ledger contents');
   await writeFileAtomic(name + '.json', JSON.stringify(data), { mode: 0o600 });
@@ -49,9 +49,19 @@ async function checkpoint(name: string, data: OrcaPrepared | OrcaAccepted | Orca
 }
 const control = new AbortController();
 async function onVerified(answer: OrcaVerified) { await checkpoint('verified', answer); }
+async function onAnswerUnverifiable(proof: OrcaTerminal, persistHomeProof: () => Promise<void>) {
+  await writeFile('answer-terminal.json', JSON.stringify(proof));
+  if (phase === 'answer-terminal-before-home-crash') process.exit(44);
+  await persistHomeProof();
+  await writeFile('answer-home-proof.json', 'persisted');
+  if (phase === 'answer-terminal-after-home-crash') process.exit(44);
+  return true;
+}
 const ctx: OrcaRunCheckpoint = mode === 'new'
-  ? { mode, dispatchToken, onVerified, beforeSend: p => checkpoint('prepared', p), onAccepted: a => checkpoint('accepted', a) }
-  : { mode: 'resume', dispatchToken, onVerified, accepted: JSON.parse(await readFile('accepted.json', 'utf8')) };
+  ? { mode, dispatchToken, onVerified, onAnswerUnverifiable,
+    beforeSend: p => checkpoint('prepared', p), onAccepted: a => checkpoint('accepted', a) }
+  : { mode: 'resume', dispatchToken, onVerified, onAnswerUnverifiable,
+    accepted: JSON.parse(await readFile('accepted.json', 'utf8')) };
 if (phase === 'preabort') control.abort();
 const run = agent.run({ runId: 'fixture-run', prompt, orcaCheckpoint: ctx,
   signal: control.signal, model: 'untrusted-model', sessionId: 'untrusted-target' });

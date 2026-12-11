@@ -64,7 +64,9 @@ async function main() {
   }
   if (verb !== 'read' || args[0] !== session) throw Error('wrong read target');
   let entries = historyNow();
+  const postWait = calls.some(x => x.verb === 'wait');
   const after = calls.at(-2)?.verb === 'wait';
+  if (postWait && scenario === 'read deadline') await new Promise(resolve => setTimeout(resolve, 500));
   if (after) {
     const { text } = own();
     const nonce = text.match(/\[bridge-reply ([a-f0-9-]+)\]/)?.[1] ?? 'missing';
@@ -75,6 +77,27 @@ async function main() {
     const other = message('user', 'Synthetic interruption');
     let tail = [user, assistant];
     switch (scenario) {
+      case 'production shell tool': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'completed' }); break;
+      case 'multiple repeated tools': tail.splice(1, 0,
+        { kind: 'tool', name: 'shell', state: 'completed' },
+        { kind: 'tool', name: 'read', state: 'completed' },
+        { kind: 'tool', name: 'apply_patch', state: 'completed' },
+        { kind: 'tool', name: 'shell', state: 'completed' }); break;
+      case 'pending tool': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'pending' }); break;
+      case 'running tool': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'running' }); break;
+      case 'failed tool': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'failed' }); break;
+      case 'unknown tool state': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'mystery' }); break;
+      case 'missing tool state': tail.splice(1, 0, { kind: 'tool', name: 'shell' }); break;
+      case 'malformed tool name': tail.splice(1, 0, { kind: 'tool', name: '', state: 'completed' }); break;
+      case 'unsafe tool name': tail.splice(1, 0, { kind: 'tool', name: 'shell\nprivate output', state: 'completed' }); break;
+      case 'tool extra fields': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'completed', text: 'private output' }); break;
+      case 'tool input output': tail.splice(1, 0, { kind: 'tool', name: 'shell', state: 'completed',
+        input: 'SYNTHETIC_TOOL_INPUT_SENTINEL', output: 'SYNTHETIC_TOOL_OUTPUT_SENTINEL' }); break;
+      case 'tool before user': tail = [{ kind: 'tool', name: 'shell', state: 'completed' }, user, assistant]; break;
+      case 'tool after assistant': tail = [user, assistant, { kind: 'tool', name: 'shell', state: 'completed' }]; break;
+      case 'too many tools': tail.splice(1, 0, ...Array.from({ length: 25 }, () => ({ kind: 'tool', name: 'shell', state: 'completed' }))); break;
+      case 'too many distinct tools': tail.splice(1, 0, ...Array.from({ length: 9 }, (_, i) => ({ kind: 'tool', name: 'tool' + i, state: 'completed' }))); break;
+      case 'read deadline': assistant.shortened = true; break;
       case 'late B': tail.push(other, message('assistant', '[bridge-reply other]\nB\n[/bridge-reply other]')); break;
       case 'interposed': tail.splice(1, 0, other); break;
       case 'before own user': tail.unshift(other); break;
@@ -102,10 +125,12 @@ async function main() {
       case 'read runtime': runtimeId = 'other-host'; break;
     }
     entries = [...entries, ...tail];
+    if (scenario === 'empty after history') entries = [];
     fs.writeFileSync('history.json', JSON.stringify(entries));
   }
   const limit = Number(flag('limit'));
-  const limited = entries.length > limit || entries.some(entry => entry.shortened === true);
+  const limited = entries.length > limit || entries.some(entry => entry.shortened === true) ||
+    calls.some(x => x.verb === 'wait') && scenario === 'limited after history';
   const result = { kind: 'chat', agent: 'codex', source: 'chat', orcaSessionId: id, state: 'done',
     entries: entries.slice(-limit), limited };
   if (after && scenario === 'after working') result.state = 'working';

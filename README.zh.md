@@ -33,7 +33,7 @@ lark-channel-bridge --version
 | 本机 agent | 安装并登录 [Claude Code](https://docs.anthropic.com/en/docs/claude-code/quickstart) 或 [Codex CLI](https://developers.openai.com/codex/cli)。 | 在本机运行 Orca，准备一个专用的结构化 Home 聊天，确保 bridge 的 PATH 能找到 Orca CLI。 |
 | 会话 | 每个聊天、话题或文档评论线程有独立会话。 | 同一 profile 放行的消息都进入同一个固定 Home，共用其历史、模型、工作目录和权限。 |
 | 输入与回复 | 支持私聊、群内 @、附件和文档评论，可使用流式卡片、过程消息和交互命令。 | 支持普通 IM 文本，bridge 验证 Home 的答案后回复原消息。仅私聊模式忽略所有群消息。 |
-| 操作 | 短时间内的连续消息可合并，运行时可排队，用 `/cd` 或 `/ws` 切换项目，并在聊天中管理任务。 | 在 Orca 中管理 Home。斜杠命令、卡片、附件和文档评论均不能操控 Home。 |
+| 操作 | 短时间内的连续消息可合并，运行时可排队，用 `/cd` 或 `/ws` 切换项目，并在聊天中管理任务。 | 在 Orca 中管理 Home。用 `/stop` 停止一条飞书提问的桥接交付。 |
 
 ## 连接 Orca Home
 
@@ -62,6 +62,33 @@ lark-channel-bridge run --profile orca
 | `access.allowedUsers` | `["ou_<sender-id>"]`，填目标发送者的 ID。空数组会拒绝全部私聊。 |
 
 保留其他 profile、凭据及原有文件权限（POSIX 下为 0600）。保存后显式启动该 profile。`profile create` 用于新建，第一个 profile 自动成为活动项，再添加其他 profile 会保留原有选择。
+
+### 分开授权私聊和指定群提及（开发分支）
+
+在支持 `profile mention-groups --help` 的构建中，个人 Orca profile 可允许指定群内的真人成员直接 @机器人。私聊仍只放行 `access.allowedUsers` 中的用户。新建时使用可重复的 `--mention-group <chat-id>`，已有 profile 用下面的命令整体替换群名单：
+
+```sh
+lark-channel-bridge profile mention-groups orca 'oc_<group-chat-id>'
+lark-channel-bridge restart --profile orca
+```
+
+填写本飞书应用下的群 ID。群成员获得的提及权限只在所列群生效；其他群、普通消息和 @全员均不会触发 Orca。使用 `profile mention-groups orca --clear` 清空群名单，随后重启以应用撤权。配置保存在 `profiles.orca.orca.mentionGroups`；显式空数组仍严格限制私聊，旧 profile 缺少该字段时沿用原规则。所有放行的消息共用这个 profile 指定的 Home。首次切换前请让旧版已受理的请求完成。缺少原始授权证据的旧回执可能继续占用该 Home，需逐条对账。
+
+### 私聊的执行记录与正式回复
+
+个人 Orca profile 启用 `dmLiveCard` 后，可在 profile 的 `orca` 配置中设置 `dmSplitAnswer: true`。新提问会先收到实时执行卡，正式正文会作为第二条消息回复原提问。执行卡和正文各保存自己的回执。启用后写入的 V6 账本需要支持 V6 的 Bridge；可关闭此选项让后续提问恢复同卡显示。
+
+### 停止一条提问的交付
+
+私聊中点原提问的「回复」，只发纯文本 `/stop`，无需 @。群聊中回复原提问，直接 @ 机器人并发送 `/stop`。提问和命令必须来自同一真人、同一应用和同一会话，有话题时也需在同一话题内。仅指向话题根消息时，飞书提供的信息无法区分显式引用和普通话题消息。请在话题内用「回复」引用一条非根提问。普通群查不到目标时，请群管理员确认应用可读取该群、指令消息和原提问。
+
+桥接会取消尚未开始的本地发送，并拦截尚未认领的飞书回复。已进入发送流程的回复按回执证据确认。在 macOS 的 Orca Desktop 1.4.298 上，原飞书请求确认已进入当前原生轮次时，文本 `/stop` 和执行卡的「停答」也可向该轮次发出桌面 Stop。桌面 Stop 可能中止同轮其他输入，也可能暂停会话队列。桥接根据 Orca 的回执和轮次终态分别报告接纳与核实结果。当前轮次归属未获确认时，桥接继续拦截飞书回复。原请求的受理回执丢失时，Home 可能保持占用，直到有证据确认该请求的状态。
+
+新版可读取旧账本。旧提问能否被选为目标取决于账本是否已保存所需的发送者和会话证据。
+
+#### 使用 /stop 后的回退
+
+即使所有停止请求都已结算，也要一同保留新版桥接状态和原 Home 锁。新版格式保存停止指令、受保护发送的未受理凭据，以及已受理但没有验证答案的终态结果，旧版二进制会拒绝该格式。早期停止功能可能把停止记录写入旧格式，请先用新版打开账本完成格式升级。隔离回退时，停止新版服务、原样保留状态，再用独立的 `LARK_CHANNEL_HOME`、应用和 Orca Home 运行旧版。更换 `LARK_CHANNEL_HOME` 后，Home 锁仍位于系统用户的 `~/.lark-channel/registry/locks/orca-ask`。之后可用新版打开原状态目录并继续恢复原 Home。
 
 ## 首次启动 Claude Code 或 Codex CLI
 

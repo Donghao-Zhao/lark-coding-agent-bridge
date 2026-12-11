@@ -5,7 +5,6 @@ import type {
   RawMessageEvent,
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
-import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
@@ -42,6 +41,7 @@ import {
 } from '../config/schema';
 import { resolveAppSecret } from '../config/secret-resolver';
 import { log, reportMetric, withTrace } from '../core/logger';
+import type { OrcaAnswerRecoveryResult } from './orca-recovery-control';
 import { MediaCache, type LocalAttachment } from '../media/cache';
 import {
   toPolicyAttachment,
@@ -65,7 +65,7 @@ import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
 import { PendingQueue } from './pending-queue';
 import { OrcaImDispatcher } from './orca-im-dispatcher';
-import { createOrcaMessageLedger, type OrcaLedgerSource } from './orca-ledger';
+import { createOrcaMessageLedger, orcaLedgerRootDir, type OrcaLedgerSource } from './orca-ledger';
 import { createOrcaSdkCache } from './orca-sdk-cache';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
@@ -176,6 +176,7 @@ export interface BridgeChannel {
   channel: LarkChannel;
   disconnect(): Promise<void>;
   activateOrcaDispatch?(): Promise<void>;
+  recoverOrcaAnswerOnce?(appId: string, sourceMessageId: string): Promise<OrcaAnswerRecoveryResult>;
 }
 
 export interface StartChannelDeps {
@@ -185,7 +186,7 @@ export interface StartChannelDeps {
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
   controls: Controls;
-  appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'> & Partial<Pick<AppPaths, 'rootDir'>>;
+  appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'> & Partial<Pick<AppPaths, 'rootDir' | 'profile'>>;
   /** On a connect-before-disconnect handoff, receive now and drain after the old connection closes. */
   deferOrcaDispatch?: boolean;
 }
@@ -290,13 +291,28 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   const channel = createLarkChannel(opts);
   const appId = cfg.accounts.app.id;
+  const orcaSession = controls.profileConfig.orca?.session;
+  const currentOrcaBinding = () => controls.profileConfig.accounts.app.id === appId &&
+    controls.profileConfig.orca?.session === orcaSession;
   const orca = isOrca ? new OrcaImDispatcher({
-    agent, channel, appId, session: controls.profileConfig.orca!.session,
-    ledger: createOrcaMessageLedger({ rootDir: join(
-      deps.appPaths?.rootDir ?? dirname(controls.configPath), 'orca-inbox',
-      createHash('sha256').update(appId).digest('hex'),
-    ) }),
-    allowed: source => !!source.senderId && imAccess(controls, source).ok,
+    agent, channel, appId, session: orcaSession!,
+    ledger: createOrcaMessageLedger({ rootDir: orcaLedgerRootDir(deps.appPaths?.rootDir ?? dirname(controls.configPath), appId) }),
+    allowed: source => currentOrcaBinding() && !!source.senderId && imAccess(controls, source, channel.botIdentity?.openId).ok,
+    allowedStop: source => {
+      const bot = channel.botIdentity?.openId;
+      const origin = source.original ?? source.stopOrigin;
+      return currentOrcaBinding() && origin?.appId === appId && origin.senderOpenId !== bot &&
+        (source.chatType === 'p2p' || !!bot && origin.mentionedOpenId === bot) &&
+        imAccess(controls, source, bot).ok;
+    },
+    strictPolicy: () => controls.profileConfig.orca?.mentionGroups !== undefined,
+    dmFinalCard: () => controls.profileConfig.orca?.dmFinalCard === true,
+    dmLiveCard: () => controls.profileConfig.mode === 'personal' && controls.profileConfig.orca?.dmLiveCard === true,
+    dmLiveThought: () => controls.profileConfig.orca?.dmLiveThought === true,
+    splitAnswer: () => controls.profileConfig.orca?.dmSplitAnswer === true,
+    toolTrialProfile: () => deps.appPaths?.profile === controls.profile ? deps.appPaths?.profile : undefined,
+    toolTrialOwner: source => controls.ownerRefreshState === 'ok' && !!controls.botOwnerId &&
+      controls.botOwnerId === source.original?.senderOpenId,
   }) : undefined;
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 
@@ -395,7 +411,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       log.info('intake', 'reject', { chatId: evt.chatId, reason: evt.reason });
     },
     cardAction: async (evt) => {
-      if (orca) return;
+      if (orca) {
+        if (!transportClosed) return orca.cardAction(evt);
+        log.localInfo('orca', 'card-callback-ingress', { outcome: 'connection_closed' });
+        return;
+      }
       await withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
         await handleCardAction({
           channel,
@@ -432,6 +452,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       }).catch((err) => log.fail('comment', err));
     },
     reconnecting: () => {
+      orca?.setConnected(false);
       consecutiveReconnects++;
       log.warn('ws', 'reconnecting', { consecutive: consecutiveReconnects });
       reportMetric('ws_reconnect', 1, { kind: 'ws' });
@@ -443,6 +464,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       }
     },
     reconnected: () => {
+      orca?.setConnected(true);
       if (consecutiveReconnects > 1) {
         log.info('ws', 'recovered', { afterAttempts: consecutiveReconnects });
       } else {
@@ -556,6 +578,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   return {
     channel,
     ...(orca && deps.deferOrcaDispatch ? { activateOrcaDispatch: () => orca.start(true) } : {}),
+    ...(orca ? { recoverOrcaAnswerOnce: (appId: string, sourceMessageId: string) =>
+      orca.recoverAnswerOnce(appId, sourceMessageId) } : {}),
     disconnect: async () => {
       const orcaStopped = orca?.stop();
       activeRuns.pauseNewRuns('bridge-disconnect');
@@ -682,7 +706,31 @@ type LogThreadModeOverride = (input: {
   threadId: string;
 }) => void;
 
-type ImSource = Pick<OrcaLedgerSource, 'appId' | 'chatType' | 'chatId' | 'senderId' | 'senderIdType'>;
+type ImSource = Pick<OrcaLedgerSource, 'appId' | 'chatType' | 'chatId' | 'senderId' | 'senderIdType' | 'original'>;
+
+function originalImSource(msg: NormalizedMessage, botOpenId?: string): ImSource['original'] {
+  // The Feishu dispatcher flattens the V2 header (including app_id) onto the event.
+  // normalize({ includeRaw: true }) keeps that event, although RawMessageEvent types only its body.
+  const raw = msg.raw as (RawMessageEvent & { app_id?: unknown }) | undefined;
+  const sender = raw?.sender;
+  const message = raw?.message;
+  const openId = sender?.sender_id?.open_id;
+  if (!raw || typeof raw.app_id !== 'string' || !raw.app_id || sender?.sender_type !== 'user' ||
+      typeof openId !== 'string' || !/^ou_[A-Za-z0-9_-]+$/u.test(openId) || openId !== msg.senderId ||
+      !message || message.message_type !== 'text' || message.message_id !== msg.messageId || message.chat_id !== msg.chatId ||
+      (message.chat_type !== 'group' && message.chat_type !== 'p2p') || message.chat_type !== msg.chatType) return;
+
+  const original: NonNullable<ImSource['original']> = { appId: raw.app_id, chatId: message.chat_id,
+    chatType: message.chat_type, senderOpenId: openId, senderType: sender.sender_type };
+  if (message.chat_type === 'p2p') return original;
+  if (!botOpenId || !Array.isArray(message.mentions) || message.mentions.some(m => m?.key === '@_all')) return;
+  let text: unknown;
+  try { text = JSON.parse(message.content)?.text; } catch { return; }
+  if (typeof text !== 'string' || /@_all\b/u.test(text)) return;
+  const placeholders = new Set(text.match(/@_user_\d+\b/gu));
+  const target = message.mentions.find(m => placeholders.has(m?.key) && m.id?.open_id === botOpenId);
+  if (target) return { ...original, mentionedOpenId: target.id.open_id };
+}
 
 function dmSenderIdType(msg: NormalizedMessage): ImSource['senderIdType'] {
   if (msg.chatType !== 'p2p') return;
@@ -695,9 +743,22 @@ function dmSenderIdType(msg: NormalizedMessage): ImSource['senderIdType'] {
   }
 }
 
-function imAccess(controls: Controls, source: ImSource): AccessDecision {
+function imAccess(controls: Controls, source: ImSource, botOpenId?: string): AccessDecision {
   const cfg = controls.profileConfig;
   const { chatType, chatId, senderId = '' } = source;
+  const groups = cfg.orca?.mentionGroups;
+  if (cfg.agentKind === 'orca' && groups !== undefined) {
+    const original = source.original;
+    const human = cfg.mode === 'personal' && !!original && original.appId === cfg.accounts.app.id && original.appId === source.appId &&
+      original.senderType === 'user' && original.senderOpenId === senderId && senderId !== botOpenId &&
+      original.chatId === chatId && original.chatType === (chatType === 'topic' ? 'group' : chatType);
+    if (chatType === 'p2p') {
+      const ok = human && cfg.access.allowedUsers.includes(senderId);
+      return { ok, reason: ok ? 'allowed-user' : 'denied-user' };
+    }
+    const ok = human && !!botOpenId && original.mentionedOpenId === botOpenId && groups.includes(chatId);
+    return { ok, reason: ok ? 'allowed-chat' : 'denied-chat' };
+  }
   if (cfg.agentKind === 'orca' && cfg.orca?.dmOnly) {
     if (chatType !== 'p2p') return { ok: false, reason: 'denied-chat' };
     if (source.appId === cfg.accounts.app.id && source.senderIdType === 'open_id' && cfg.access.allowedUsers.includes(senderId)) {
@@ -732,9 +793,17 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   } = deps;
   if (deps.orca && (msg.senderId === channel.botIdentity?.openId || msg.senderId === controls.profileConfig.accounts.app.id)) return;
   const senderIdType = deps.orca ? dmSenderIdType(msg) : undefined;
+  const strict = !!deps.orca && controls.profileConfig.orca?.mentionGroups !== undefined;
+  const botOpenId = channel.botIdentity?.openId;
+  const provenance = deps.orca ? originalImSource(msg, botOpenId) : undefined;
+  const trusted = provenance?.appId === deps.appId ? provenance : undefined;
+  const orcaPolicy = controls.profileConfig.orca;
+  const liveDm = controls.profileConfig.mode === 'personal' && orcaPolicy?.dmLiveCard === true;
+  if (deps.orca && (liveDm || orcaPolicy?.dmFinalCard === true) && msg.chatType === 'p2p' && !trusted) return;
+  const original = strict ? trusted : undefined;
   const accessDecision = imAccess(controls, {
-    appId: deps.appId, chatType: msg.chatType, chatId: msg.chatId, senderId: msg.senderId, senderIdType,
-  });
+    appId: deps.appId, chatType: msg.chatType, chatId: msg.chatId, senderId: msg.senderId, senderIdType, original,
+  }, botOpenId);
   if (!accessDecision.ok) {
     log.info('intake', 'skip-not-allowed-user', {
       chatId: msg.chatId,
@@ -759,7 +828,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   // (`respondToMentionAll: false`), so any event reaching here is either
   // targeted or undirected chatter.
   if (
-    msg.chatType !== 'p2p' &&
+    !strict && msg.chatType !== 'p2p' &&
     requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId) &&
     !msg.mentionedBot
   ) {
@@ -769,7 +838,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
 
   // Resolve scope (and underlying chat mode) once at intake — every
   // downstream consumer keys off these.
-  const resolvedMode = await chatModeCache.resolve(channel, msg.chatId);
+  const resolvedMode = deps.orca && liveDm && trusted?.chatType === 'p2p'
+    ? 'p2p' : await chatModeCache.resolve(channel, msg.chatId);
   // Feishu delivers a sizable fraction of topic-group message events without a
   // `thread_id` (notably the message that opens a new topic). We route topic
   // replies (`replyInThread`) and isolate per-topic session scope off it, so a
@@ -824,7 +894,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       log.info('orca', 'skip-non-text');
       return;
     }
-    await deps.orca.receive(emsg, scope, chatMode, senderIdType);
+    await deps.orca.receive(emsg, scope, chatMode, senderIdType, original, strict ? undefined : trusted);
     return;
   }
 

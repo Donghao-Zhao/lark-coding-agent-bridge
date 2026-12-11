@@ -53,24 +53,28 @@ export async function createBootstrapProfileConfig(
 export interface OrcaProfileCreateFlags {
   dmOnly?: boolean;
   allowUser?: readonly string[];
+  mentionGroup?: readonly string[];
 }
 
 export function bootstrapOrcaConfig(
   kind: AgentKind | undefined,
   session: unknown,
-  { dmOnly, allowUser }: OrcaProfileCreateFlags = {},
+  { dmOnly, allowUser, mentionGroup }: OrcaProfileCreateFlags = {},
 ): OrcaBootstrapConfig | undefined {
   if (kind !== 'orca') {
     if (session !== undefined) throw new Error('--orca-session requires --agent orca.');
     if (dmOnly) throw new Error('--dm-only requires --agent orca.');
     if (allowUser !== undefined) throw new Error('--allow-user requires --agent orca.');
+    if (mentionGroup !== undefined) throw new Error('--mention-group requires --agent orca.');
     return undefined;
   }
-  const orca = normalizeOrcaConfig({ session, dmOnly });
+  const orca = normalizeOrcaConfig({ session, dmOnly, mentionGroups: mentionGroup });
   if (allowUser?.some(id => !/^ou_\S+$/u.test(id))) {
     throw new Error('--allow-user requires a user open ID beginning with ou_.');
   }
-  if (dmOnly || allowUser !== undefined) return { ...orca, allowedUsers: [...new Set(allowUser)] };
+  if (dmOnly || allowUser !== undefined || mentionGroup !== undefined) {
+    return { ...orca, allowedUsers: [...new Set(allowUser)] };
+  }
   return orca;
 }
 
